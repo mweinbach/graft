@@ -5,9 +5,11 @@
 //! demo repository (`web_git.rs`, over the model in `demo.rs`).
 
 mod changes;
+mod command_palette;
 mod demo;
 mod dialogs;
 mod diff_view;
+mod file_tree;
 mod foldouts;
 mod history;
 mod icons;
@@ -25,14 +27,12 @@ use git_core::*;
 use rune::{App, AppSpec, MenuItem, Shortcut, Waker};
 use rune::{Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Transition, Tx, col, el, row, text};
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::state::BgCommand;
 use crate::state::{
-    AppState, ContextMenuAction, Dialog, Foldout, MergeDialogMode, SettingsTab, SidebarTab,
+    AppState, BgCommand, ContextMenuAction, Dialog, Foldout, MergeDialogMode, SettingsTab,
+    SidebarTab,
 };
 use crate::theme::{
-    FONT_SM_MEDIUM, FONT_SM_SEMIBOLD, FONT_UI_SEMIBOLD, HOVER_IN, HOVER_OUT, SIDEBAR_MAX_W,
-    SIDEBAR_MIN_W, SPRING_TAB, TAB_BAR_HEIGHT,
+    FONT_SM_SEMIBOLD, HOVER_IN, HOVER_OUT, SIDEBAR_MAX_W, SIDEBAR_MIN_W, SPRING_TAB, TAB_BAR_HEIGHT,
 };
 
 /// The window's size when it opens, and the smallest it can be, in points. The browser build lays
@@ -101,16 +101,105 @@ const SCENES: &[SceneEntry] = &[
     }),
     ("settings", |s| {
         s.load_demo_fixture(true);
-        s.dialog = Dialog::Preferences { tab: SettingsTab::Appearance };
+        s.dialog = Dialog::Preferences {
+            tab: SettingsTab::Appearance,
+        };
+    }),
+    ("settings-ai", |s| {
+        s.load_demo_fixture(false);
+        s.opencode_models = vec![
+            OpenCodeModelInfo {
+                provider_id: "opencode".into(),
+                model_id: "deepseek-v4.1-flash-ultra-fast".into(),
+                name: "DeepSeek V4.1 Flash Ultra Fast".into(),
+                variants: vec!["low".into(), "medium".into(), "high".into()],
+            },
+            OpenCodeModelInfo {
+                provider_id: "opencode".into(),
+                model_id: "deepseek-v4.1-flash-free".into(),
+                name: "DeepSeek V4.1 Flash Free".into(),
+                variants: vec!["low".into(), "medium".into(), "high".into()],
+            },
+            OpenCodeModelInfo {
+                provider_id: "opencode-go".into(),
+                model_id: "deepseek-v4.1-flash-fast".into(),
+                name: "DeepSeek V4.1 Flash Fast".into(),
+                variants: vec!["low".into(), "medium".into(), "high".into()],
+            },
+            OpenCodeModelInfo {
+                provider_id: "google".into(),
+                model_id: "gemini-4-helium-eap".into(),
+                name: "Gemini 4 Helium EAP".into(),
+                variants: vec!["low".into(), "medium".into(), "high".into()],
+            },
+        ];
+        s.dialog = Dialog::Preferences {
+            tab: SettingsTab::Ai,
+        };
     }),
     ("stash-diff", |s| {
         s.load_demo_fixture(true);
         s.viewing_stash = true;
         s.active_stash_file = Some("apps/desktop/src/theme.rs".into());
+        if let Some(d) = s.active_diff.as_mut() {
+            d.path = "apps/desktop/src/theme.rs".into();
+        }
     }),
     ("shortcuts", |s| {
         s.load_demo_fixture(true);
         s.dialog = Dialog::KeyboardShortcuts;
+    }),
+    ("command-palette", |s| {
+        s.load_demo_fixture(true);
+        s.dialog = Dialog::CommandPalette { selected_index: 0 };
+    }),
+    ("changes-tree", |s| {
+        s.load_demo_fixture(true);
+        s.store.prefs.changes_tree_view = true;
+    }),
+    ("reflog", |s| {
+        s.load_demo_fixture(true);
+        s.dialog = Dialog::Reflog;
+    }),
+    ("command-log", |s| {
+        s.load_demo_fixture(true);
+        s.dialog = Dialog::CommandLog;
+    }),
+    ("create-pr", |s| {
+        s.load_demo_fixture(true);
+        s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+    }),
+    ("origin-clone", |s| {
+        s.load_demo_fixture(true);
+        s.dialog = Dialog::CloneRepository {
+            tab: state::CloneTab::Origin,
+            selected_url: None,
+        };
+    }),
+    ("origin-accounts", |s| {
+        s.load_demo_fixture(true);
+        s.dialog = Dialog::Preferences {
+            tab: SettingsTab::Accounts,
+        };
+    }),
+    ("origin-pr", |s| {
+        s.load_demo_fixture(true);
+        if let Some(r) = s.store.repositories.iter().find(|r| r.is_origin()) {
+            s.store.selected_repo_id = Some(r.id.clone());
+        }
+        s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+    }),
+    ("no-changes-light", |s| {
+        s.load_demo_fixture(false);
+        s.status.files.clear();
+        s.status.stashes.clear();
+        s.status.current_branch = Some("main".into());
+        s.status.ahead_behind = AheadBehind::default();
+        s.pull_requests.clear();
+        s.worktrees.truncate(1);
+        s.active_change_path = None;
+        s.active_diff = None;
+        s.undo_commit = None;
     }),
     // What rune.recipes shows (its stills), in the dark and light appearances: the demo
     // repository the browser build runs on.
@@ -131,11 +220,13 @@ fn init() -> AppState {
 fn setup(s: &mut AppState, waker: Waker) {
     if !s.fixture_mode {
         worker::start_worker(s, waker);
-        let initial_path = rune::extra_args()
-            .first()
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
-        s.send_bg(BgCommand::BootstrapApp { initial_path });
+        let cli_arg = rune::extra_args().first().map(std::path::PathBuf::from);
+        let explicit = cli_arg.is_some();
+        let initial_path = cli_arg.or_else(|| std::env::current_dir().ok());
+        s.send_bg(BgCommand::BootstrapApp {
+            initial_path,
+            explicit,
+        });
     }
 }
 
@@ -171,8 +262,17 @@ enum AppCommand {
     RepositorySettings,
     NewBranch,
     MergeIntoCurrentBranch,
+    CreatePullRequest,
+    GenerateCommitMessage,
     StashAllChanges,
     DiscardAllChanges,
+    CommandPalette,
+    ToggleSplitDiff,
+    ToggleAllBranches,
+    OpenReflog,
+    OpenCommandLog,
+    RefreshRepository,
+    PruneWorktrees,
     KeyboardShortcuts,
 }
 
@@ -182,6 +282,7 @@ fn chord_command(c: char, shift: bool) -> Option<AppCommand> {
     use AppCommand::*;
     Some(match (c, shift) {
         (',', false) => Preferences,
+        ('k', false) => CommandPalette,
         ('n', false) => NewRepository,
         ('n', true) => NewBranch,
         ('o', false) => AddLocalRepository,
@@ -190,25 +291,64 @@ fn chord_command(c: char, shift: bool) -> Option<AppCommand> {
         ('2', false) => ShowHistory,
         ('t', false) => ShowRepositoryList,
         ('b', false) => ShowBranchesList,
+        ('b', true) => ToggleAllBranches,
         ('w', true) => ShowWorktreesList,
         ('f', false) => FilterChangedFiles,
         ('f', true) => Fetch,
         ('p', false) => Push,
         ('p', true) => Pull,
+        ('r', false) => CreatePullRequest,
+        ('r', true) => RefreshRepository,
+        ('\\', false) => ToggleSplitDiff,
+        ('l', false) => OpenReflog,
+        ('l', true) => OpenCommandLog,
         ('a', true) => OpenInEditor,
         ('g', true) => ViewOnGitHub,
         ('m', true) => MergeIntoCurrentBranch,
+        ('i', true) => GenerateCommitMessage,
         ('s', true) => StashAllChanges,
         ('/', false) | ('?', _) => KeyboardShortcuts,
         _ => return None,
     })
 }
 
+pub(crate) fn open_merge_dialog(s: &mut AppState) {
+    s.merge_preview = None;
+    s.merge_filter.clear();
+    let current = s.current_branch_name().to_string();
+    let default_branch = s
+        .selected_repo()
+        .map(|r| r.default_branch.clone())
+        .unwrap_or_else(|| "main".to_string());
+    let selected_branch =
+        if default_branch != current && s.branches.iter().any(|b| b.name == default_branch) {
+            Some(default_branch)
+        } else {
+            s.branches
+                .iter()
+                .find(|b| b.is_default && b.name != current)
+                .map(|b| b.name.clone())
+        };
+    s.dialog = Dialog::MergeOrRebase {
+        mode: MergeDialogMode::Merge,
+        selected_branch: selected_branch.clone(),
+    };
+    if let (Some(repo_path), Some(source_branch)) = (s.active_repo_path(), selected_branch) {
+        s.send_bg(BgCommand::PreviewMerge {
+            repo_path,
+            source_branch,
+        });
+    }
+}
+
 /// Runs `command` if it applies to the current state; returns whether it did. Like GitHub
-/// Desktop's disabled menu items, nothing runs while a dialog is open.
+/// Desktop's disabled menu items, nothing runs while a dialog is open (except `⌘K`, which toggles
+/// the command palette closed).
 fn run_command(s: &mut AppState, command: AppCommand) -> bool {
     use AppCommand::*;
-    if s.dialog != Dialog::None {
+    if s.dialog != Dialog::None
+        && !(command == CommandPalette && matches!(s.dialog, Dialog::CommandPalette { .. }))
+    {
         return false;
     }
     let repo = s.selected_repo();
@@ -225,7 +365,9 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             true
         }
         Preferences => {
-            s.dialog = Dialog::Preferences { tab: SettingsTab::Accounts };
+            s.dialog = Dialog::Preferences {
+                tab: SettingsTab::Accounts,
+            };
             true
         }
         NewRepository => {
@@ -285,10 +427,8 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             true
         }
         OpenInEditor if has_repo => {
-            if let (Some(path), Some(editor)) = (s.active_repo_path(), s.selected_editor().cloned())
-                && let Err(err) = persist::open_in_editor(&editor, &path)
-            {
-                s.push_toast(format!("Couldn't open {}: {err}", editor.name), true);
+            if let Some(path) = s.active_repo_path() {
+                s.open_path_in_editor(&path);
             }
             true
         }
@@ -320,15 +460,59 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
         },
         NewBranch if has_repo => {
             s.clear_modal_fields();
-            s.dialog = Dialog::CreateBranch { from_commit: None, use_default_branch: false };
+            s.dialog = Dialog::CreateBranch {
+                from_commit: None,
+                use_default_branch: false,
+            };
             true
         }
         MergeIntoCurrentBranch if has_repo => {
-            s.merge_preview = None;
-            s.dialog = Dialog::MergeOrRebase {
-                mode: MergeDialogMode::Merge,
-                selected_branch: None,
+            open_merge_dialog(s);
+            true
+        }
+        CreatePullRequest if has_github => {
+            s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+            true
+        }
+        GenerateCommitMessage
+            if has_repo && s.selected_file_count() > 0 && !s.generating_commit_message =>
+        {
+            s.set_tab(SidebarTab::Changes);
+            s.trigger_generate_commit_message();
+            true
+        }
+        CommandPalette => {
+            s.toggle_command_palette();
+            true
+        }
+        ToggleSplitDiff => {
+            s.store.prefs.diff_mode = match s.store.prefs.diff_mode {
+                DiffLayoutMode::Unified => DiffLayoutMode::Split,
+                DiffLayoutMode::Split => DiffLayoutMode::Unified,
             };
+            s.save_prefs();
+            true
+        }
+        ToggleAllBranches => {
+            s.store.prefs.history_all_branches = !s.store.prefs.history_all_branches;
+            s.save_prefs();
+            s.request_refresh();
+            true
+        }
+        OpenReflog if has_repo => {
+            s.execute_context_action(ContextMenuAction::OpenReflog);
+            true
+        }
+        OpenCommandLog => {
+            s.execute_context_action(ContextMenuAction::OpenCommandLog);
+            true
+        }
+        RefreshRepository if has_repo => {
+            s.request_refresh();
+            true
+        }
+        PruneWorktrees if has_repo => {
+            s.execute_context_action(ContextMenuAction::PruneWorktrees);
             true
         }
         StashAllChanges if has_repo && has_changes && idle && !s.stash_in_flight => {
@@ -383,47 +567,179 @@ fn with_menus(app: App<AppState>) -> App<AppState> {
         MenuItem::about("About Graft", |s, _| {
             run_command(s, AppCommand::About);
         }),
-        command_item("Settings…", "app.settings", None, Some("mod+comma"), |s, _| {
-            run_command(s, AppCommand::Preferences);
-        }),
-        command_item("New Repository…", "file.new-repository", Some("File"), Some("mod+n"), |s, _| {
-            run_command(s, AppCommand::NewRepository);
-        }),
-        command_item("Add Local Repository…", "file.add-local", Some("File"), Some("mod+o"), |s, _| {
-            run_command(s, AppCommand::AddLocalRepository);
-        }),
-        command_item("Clone Repository…", "file.clone", Some("File"), Some("mod+shift+o"), |s, _| {
-            run_command(s, AppCommand::CloneRepository);
-        }),
-        command_item("Show Changes", "view.changes", Some("View"), Some("mod+1"), |s, _| {
-            run_command(s, AppCommand::ShowChanges);
-        }),
-        command_item("Show History", "view.history", Some("View"), Some("mod+2"), |s, _| {
-            run_command(s, AppCommand::ShowHistory);
-        }),
+        command_item(
+            "Settings…",
+            "app.settings",
+            None,
+            Some("mod+comma"),
+            |s, _| {
+                run_command(s, AppCommand::Preferences);
+            },
+        ),
+        command_item(
+            "New Repository…",
+            "file.new-repository",
+            Some("File"),
+            Some("mod+n"),
+            |s, _| {
+                run_command(s, AppCommand::NewRepository);
+            },
+        ),
+        command_item(
+            "Add Local Repository…",
+            "file.add-local",
+            Some("File"),
+            Some("mod+o"),
+            |s, _| {
+                run_command(s, AppCommand::AddLocalRepository);
+            },
+        ),
+        command_item(
+            "Clone Repository…",
+            "file.clone",
+            Some("File"),
+            Some("mod+shift+o"),
+            |s, _| {
+                run_command(s, AppCommand::CloneRepository);
+            },
+        ),
+        command_item(
+            "Show Changes",
+            "view.changes",
+            Some("View"),
+            Some("mod+1"),
+            |s, _| {
+                run_command(s, AppCommand::ShowChanges);
+            },
+        ),
+        command_item(
+            "Show History",
+            "view.history",
+            Some("View"),
+            Some("mod+2"),
+            |s, _| {
+                run_command(s, AppCommand::ShowHistory);
+            },
+        ),
+        command_item(
+            "Command Palette…",
+            "view.command-palette",
+            Some("View"),
+            Some("mod+k"),
+            |s, _| {
+                run_command(s, AppCommand::CommandPalette);
+            },
+        ),
+        command_item(
+            "Toggle Split Diff",
+            "view.toggle-split-diff",
+            Some("View"),
+            Some("mod+backslash"),
+            |s, _| {
+                run_command(s, AppCommand::ToggleSplitDiff);
+            },
+        ),
+        command_item(
+            "Show All Branches",
+            "view.all-branches",
+            Some("View"),
+            Some("mod+shift+b"),
+            |s, _| {
+                run_command(s, AppCommand::ToggleAllBranches);
+            },
+        ),
+        command_item(
+            "Git Command Log…",
+            "view.command-log",
+            Some("View"),
+            Some("mod+shift+l"),
+            |s, _| {
+                run_command(s, AppCommand::OpenCommandLog);
+            },
+        ),
         MenuItem::separator().menu("View"),
-        command_item("Show Repository List", "view.repositories", Some("View"), Some("mod+t"), |s, _| {
-            run_command(s, AppCommand::ShowRepositoryList);
-        }),
-        command_item("Show Branches List", "view.branches", Some("View"), Some("mod+b"), |s, _| {
-            run_command(s, AppCommand::ShowBranchesList);
-        }),
-        command_item("Show Worktrees List", "view.worktrees", Some("View"), Some("mod+shift+w"), |s, _| {
-            run_command(s, AppCommand::ShowWorktreesList);
-        }),
+        command_item(
+            "Show Repository List",
+            "view.repositories",
+            Some("View"),
+            Some("mod+t"),
+            |s, _| {
+                run_command(s, AppCommand::ShowRepositoryList);
+            },
+        ),
+        command_item(
+            "Show Branches List",
+            "view.branches",
+            Some("View"),
+            Some("mod+b"),
+            |s, _| {
+                run_command(s, AppCommand::ShowBranchesList);
+            },
+        ),
+        command_item(
+            "Show Worktrees List",
+            "view.worktrees",
+            Some("View"),
+            Some("mod+shift+w"),
+            |s, _| {
+                run_command(s, AppCommand::ShowWorktreesList);
+            },
+        ),
         MenuItem::separator().menu("View"),
-        command_item("Filter Changed Files", "view.filter-changes", Some("View"), Some("mod+f"), |s, _| {
-            run_command(s, AppCommand::FilterChangedFiles);
-        }),
-        command_item("Push", "repository.push", Some("Repository"), Some("mod+p"), |s, _| {
-            run_command(s, AppCommand::Push);
-        }),
-        command_item("Pull", "repository.pull", Some("Repository"), Some("mod+shift+p"), |s, _| {
-            run_command(s, AppCommand::Pull);
-        }),
-        command_item("Fetch", "repository.fetch", Some("Repository"), Some("mod+shift+f"), |s, _| {
-            run_command(s, AppCommand::Fetch);
-        }),
+        command_item(
+            "Filter Changed Files",
+            "view.filter-changes",
+            Some("View"),
+            Some("mod+f"),
+            |s, _| {
+                run_command(s, AppCommand::FilterChangedFiles);
+            },
+        ),
+        command_item(
+            "Push",
+            "repository.push",
+            Some("Repository"),
+            Some("mod+p"),
+            |s, _| {
+                run_command(s, AppCommand::Push);
+            },
+        ),
+        command_item(
+            "Pull",
+            "repository.pull",
+            Some("Repository"),
+            Some("mod+shift+p"),
+            |s, _| {
+                run_command(s, AppCommand::Pull);
+            },
+        ),
+        command_item(
+            "Fetch",
+            "repository.fetch",
+            Some("Repository"),
+            Some("mod+shift+f"),
+            |s, _| {
+                run_command(s, AppCommand::Fetch);
+            },
+        ),
+        command_item(
+            "Refresh",
+            "repository.refresh",
+            Some("Repository"),
+            Some("mod+shift+r"),
+            |s, _| {
+                run_command(s, AppCommand::RefreshRepository);
+            },
+        ),
+        command_item(
+            "Reflog / Recovery…",
+            "repository.reflog",
+            Some("Repository"),
+            Some("mod+l"),
+            |s, _| {
+                run_command(s, AppCommand::OpenReflog);
+            },
+        ),
         MenuItem::separator().menu("Repository"),
         command_item(
             "Open in External Editor",
@@ -434,22 +750,70 @@ fn with_menus(app: App<AppState>) -> App<AppState> {
                 run_command(s, AppCommand::OpenInEditor);
             },
         ),
-        command_item("Open in Terminal", "repository.open-terminal", Some("Repository"), Some("ctrl+backquote"), |s, _| {
-            run_command(s, AppCommand::OpenInTerminal);
-        }),
-        command_item("View on GitHub", "repository.view-on-github", Some("Repository"), Some("mod+shift+g"), |s, _| {
-            run_command(s, AppCommand::ViewOnGitHub);
-        }),
+        command_item(
+            "Open in Terminal",
+            "repository.open-terminal",
+            Some("Repository"),
+            Some("ctrl+backquote"),
+            |s, _| {
+                run_command(s, AppCommand::OpenInTerminal);
+            },
+        ),
+        command_item(
+            "View on GitHub / Origin",
+            "repository.view-on-github",
+            Some("Repository"),
+            Some("mod+shift+g"),
+            |s, _| {
+                run_command(s, AppCommand::ViewOnGitHub);
+            },
+        ),
         MenuItem::separator().menu("Repository"),
-        command_item("New Worktree…", "repository.new-worktree", Some("Repository"), None, |s, _| {
-            run_command(s, AppCommand::NewWorktree);
-        }),
-        command_item("Repository Settings…", "repository.settings", Some("Repository"), None, |s, _| {
-            run_command(s, AppCommand::RepositorySettings);
-        }),
-        command_item("New Branch…", "branch.new", Some("Branch"), Some("mod+shift+n"), |s, _| {
-            run_command(s, AppCommand::NewBranch);
-        }),
+        command_item(
+            "New Worktree…",
+            "repository.new-worktree",
+            Some("Repository"),
+            None,
+            |s, _| {
+                run_command(s, AppCommand::NewWorktree);
+            },
+        ),
+        command_item(
+            "Prune Worktrees",
+            "repository.prune-worktrees",
+            Some("Repository"),
+            None,
+            |s, _| {
+                run_command(s, AppCommand::PruneWorktrees);
+            },
+        ),
+        command_item(
+            "Repository Settings…",
+            "repository.settings",
+            Some("Repository"),
+            None,
+            |s, _| {
+                run_command(s, AppCommand::RepositorySettings);
+            },
+        ),
+        command_item(
+            "New Branch…",
+            "branch.new",
+            Some("Branch"),
+            Some("mod+shift+n"),
+            |s, _| {
+                run_command(s, AppCommand::NewBranch);
+            },
+        ),
+        command_item(
+            "Create Pull Request…",
+            "branch.create-pr",
+            Some("Branch"),
+            Some("mod+r"),
+            |s, _| {
+                run_command(s, AppCommand::CreatePullRequest);
+            },
+        ),
         command_item(
             "Merge into Current Branch…",
             "branch.merge",
@@ -460,15 +824,42 @@ fn with_menus(app: App<AppState>) -> App<AppState> {
             },
         ),
         MenuItem::separator().menu("Branch"),
-        command_item("Stash All Changes", "branch.stash-all", Some("Branch"), Some("mod+shift+s"), |s, _| {
-            run_command(s, AppCommand::StashAllChanges);
-        }),
-        command_item("Discard All Changes…", "branch.discard-all", Some("Branch"), None, |s, _| {
-            run_command(s, AppCommand::DiscardAllChanges);
-        }),
-        command_item("Keyboard Shortcuts", "help.shortcuts", Some("Help"), Some("mod+slash"), |s, _| {
-            run_command(s, AppCommand::KeyboardShortcuts);
-        }),
+        command_item(
+            "Generate Commit Message",
+            "branch.generate-commit-message",
+            Some("Branch"),
+            Some("mod+shift+i"),
+            |s, _| {
+                run_command(s, AppCommand::GenerateCommitMessage);
+            },
+        ),
+        command_item(
+            "Stash All Changes",
+            "branch.stash-all",
+            Some("Branch"),
+            Some("mod+shift+s"),
+            |s, _| {
+                run_command(s, AppCommand::StashAllChanges);
+            },
+        ),
+        command_item(
+            "Discard All Changes…",
+            "branch.discard-all",
+            Some("Branch"),
+            None,
+            |s, _| {
+                run_command(s, AppCommand::DiscardAllChanges);
+            },
+        ),
+        command_item(
+            "Keyboard Shortcuts",
+            "help.shortcuts",
+            Some("Help"),
+            Some("mod+slash"),
+            |s, _| {
+                run_command(s, AppCommand::KeyboardShortcuts);
+            },
+        ),
     ];
     items
         .into_iter()
@@ -491,6 +882,8 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
                 && s.active_tab == SidebarTab::Changes
                 && s.dialog == Dialog::None
                 && s.foldout == Foldout::None
+                && s.context_menu.is_none()
+                && !s.diff_options_open
             {
                 s.execute_context_action(ContextMenuAction::UndoCommit);
                 return true;
@@ -511,7 +904,7 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             Some(command) => run_command(s, command),
             None => false,
         },
-        Key::Enter if key.mods.cmd => {
+        Key::Enter if key.mods.cmd || (!cfg!(target_os = "macos") && key.mods.ctrl) => {
             if s.active_tab == SidebarTab::Changes
                 && s.dialog == Dialog::None
                 && s.foldout == Foldout::None
@@ -524,6 +917,82 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             }
             false
         }
+        Key::Down | Key::Up
+            if s.dialog == Dialog::None
+                && s.foldout == Foldout::None
+                && s.context_menu.is_none()
+                && !s.diff_options_open
+                && !key.mods.cmd
+                && !key.mods.ctrl
+                && !key.mods.alt =>
+        {
+            let forward = key.key == Key::Down;
+            match s.active_tab {
+                SidebarTab::Changes => {
+                    if s.status.files.is_empty() {
+                        return false;
+                    }
+                    let cur = s
+                        .active_change_path
+                        .as_deref()
+                        .and_then(|p| s.status.files.iter().position(|f| f.path == p));
+                    let next = match (cur, forward) {
+                        (Some(i), true) => (i + 1).min(s.status.files.len() - 1),
+                        (Some(i), false) => i.saturating_sub(1),
+                        (None, true) => 0,
+                        (None, false) => s.status.files.len() - 1,
+                    };
+                    let next_path = s.status.files[next].path.clone();
+                    if s.active_change_path.as_deref() != Some(next_path.as_str()) {
+                        s.select_change_file(next_path);
+                        return true;
+                    }
+                    false
+                }
+                SidebarTab::History => {
+                    if s.commits.is_empty() {
+                        return false;
+                    }
+                    let cur = s
+                        .selected_commit_shas
+                        .first()
+                        .and_then(|sha| s.commits.iter().position(|c| &c.sha == sha));
+                    let next = match (cur, forward) {
+                        (Some(i), true) => (i + 1).min(s.commits.len() - 1),
+                        (Some(i), false) => i.saturating_sub(1),
+                        (None, true) => 0,
+                        (None, false) => s.commits.len() - 1,
+                    };
+                    let next_sha = s.commits[next].sha.clone();
+                    if s.selected_commit_shas.len() != 1
+                        || s.selected_commit_shas.first().map(String::as_str)
+                            != Some(next_sha.as_str())
+                    {
+                        s.select_commit(next_sha, false, false);
+                        return true;
+                    }
+                    false
+                }
+            }
+        }
+        Key::Text(t_str)
+            if s.dialog == Dialog::None
+                && s.foldout == Foldout::None
+                && s.context_menu.is_none()
+                && !s.diff_options_open
+                && !key.mods.cmd
+                && !key.mods.ctrl
+                && !key.mods.alt
+                && matches!(t_str.as_str(), "]" | "[" | "/") =>
+        {
+            match t_str.as_str() {
+                "]" => diff_view::jump_hunk(s, tx, true),
+                "[" => diff_view::jump_hunk(s, tx, false),
+                "/" => s.diff_search_open = true,
+                _ => return false,
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -533,17 +1002,20 @@ fn sidebar_tab_bar(s: &AppState, t: &theme::GitTheme) -> El {
     let history_selected = s.active_tab == SidebarTab::History;
     let count = s.status.files.len();
 
-    let tab_item = |key: &str, label: &str, badge: Option<usize>, selected: bool, target: SidebarTab| -> El {
-        let mut inner = row()
-            .center()
-            .gap(6.0)
-            .child(
+    let tab_item =
+        |key: &str, label: &str, badge: Option<usize>, selected: bool, target: SidebarTab| -> El {
+            let mut inner = row().center().gap(6.0).child(
                 text(label)
-                    .font(if selected { FONT_UI_SEMIBOLD } else { theme::FONT_UI })
+                    .font(if selected {
+                        theme::FONT_UI_MEDIUM
+                    } else {
+                        theme::FONT_UI
+                    })
                     .color(if selected { t.text } else { t.text_secondary }),
             );
-        if let Some(n) = badge
-            && n > 0 {
+            if let Some(n) = badge
+                && n > 0
+            {
                 inner = inner.child(
                     row()
                         .h(16.0)
@@ -554,34 +1026,47 @@ fn sidebar_tab_bar(s: &AppState, t: &theme::GitTheme) -> El {
                         .child(text(n.to_string()).font(FONT_SM_SEMIBOLD).color(t.text)),
                 );
             }
-        let bar = el()
-            .key(format!("{key}-bar"))
-            .w_full()
-            .h(if selected { 3.0 } else { 0.0 })
-            .fill(t.tab_active_bar)
-            .motion(SPRING_TAB);
+            let bar = el()
+                .key(format!("{key}-bar"))
+                .w_full()
+                .h(if selected { 2.5 } else { 0.0 })
+                .fill(t.tab_active_bar)
+                .motion(SPRING_TAB);
 
-        col()
-            .key(key)
-            .grow(1.0)
-            .h(TAB_BAR_HEIGHT)
-            .fill(t.tab_bg)
-            .hover_fill(t.tab_hover_bg)
-            .hover_motion(HOVER_IN, HOVER_OUT)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.set_tab(target))
-            .child(row().grow(1.0).w_full().center().child(inner))
-            .child(bar)
-    };
+            col()
+                .key(key)
+                .grow(1.0)
+                .h(TAB_BAR_HEIGHT)
+                .fill(t.tab_bg)
+                .hover_fill(t.tab_hover_bg)
+                .press_fill(t.tab_hover_bg.mix(t.text, 0.06))
+                .hover_motion(HOVER_IN, HOVER_OUT)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| s.set_tab(target))
+                .child(row().grow(1.0).w_full().center().child(inner))
+                .child(bar)
+        };
 
     row()
         .key("sidebar-tab-bar")
         .w_full()
         .h(TAB_BAR_HEIGHT)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .child(tab_item("tab-changes", "Changes", Some(count), changes_selected, SidebarTab::Changes))
+        .child(tab_item(
+            "tab-changes",
+            "Changes",
+            Some(count),
+            changes_selected,
+            SidebarTab::Changes,
+        ))
         .child(theme::v_divider(t))
-        .child(tab_item("tab-history", "History", None, history_selected, SidebarTab::History))
+        .child(tab_item(
+            "tab-history",
+            "History",
+            None,
+            history_selected,
+            SidebarTab::History,
+        ))
 }
 
 fn empty_no_repositories(t: &theme::GitTheme) -> El {
@@ -593,7 +1078,11 @@ fn empty_no_repositories(t: &theme::GitTheme) -> El {
         .gap(16.0)
         .fill(t.bg)
         .child(rune::icon(&icons::REPO, 44.0).color(t.text_muted))
-        .child(text("Let's get started!").font(theme::FONT_LG).color(t.text))
+        .child(
+            text("Let's get started!")
+                .font(theme::FONT_LG)
+                .color(t.text),
+        )
         .child(
             text("Add a local Git repository, clone one from GitHub, or create a new repository.")
                 .font(theme::FONT_UI)
@@ -607,21 +1096,27 @@ fn empty_no_repositories(t: &theme::GitTheme) -> El {
                     "empty-clone",
                     "Clone a repository…",
                     true,
-                    |s: &mut AppState, _| s.execute_context_action(ContextMenuAction::OpenCloneDialog),
+                    |s: &mut AppState, _| {
+                        s.execute_context_action(ContextMenuAction::OpenCloneDialog)
+                    },
                 ))
                 .child(theme::secondary_button(
                     t,
                     "empty-create",
                     "Create a new repository…",
                     true,
-                    |s: &mut AppState, _| s.execute_context_action(ContextMenuAction::OpenCreateRepoDialog),
+                    |s: &mut AppState, _| {
+                        s.execute_context_action(ContextMenuAction::OpenCreateRepoDialog)
+                    },
                 ))
                 .child(theme::secondary_button(
                     t,
                     "empty-add",
                     "Add an existing repository…",
                     true,
-                    |s: &mut AppState, _| s.execute_context_action(ContextMenuAction::OpenAddLocalDialog),
+                    |s: &mut AppState, _| {
+                        s.execute_context_action(ContextMenuAction::OpenAddLocalDialog)
+                    },
                 )),
         )
 }
@@ -646,44 +1141,35 @@ fn tab_pane_transition(tab: SidebarTab) -> Transition {
 /// GitHub Desktop's 28px titlebar strip above the toolbar on macOS and Windows: it holds the
 /// traffic lights (or Rune's caption buttons) and moves the window. The title is centred in the
 /// window and kept clear of the controls at both ends.
-fn titlebar_strip(s: &AppState, t: &theme::GitTheme, cx: &Cx<AppState>) -> Option<El> {
+fn titlebar_strip(_s: &AppState, t: &theme::GitTheme, _cx: &Cx<AppState>) -> Option<El> {
     let height = theme::titlebar_strip_height();
     if height <= 0.0 {
         return None;
     }
-    let insets = cx.chrome_insets();
-    let clear = insets.leading.max(insets.trailing);
-    let title = match s.selected_repo() {
-        Some(repo) => format!("{} — Graft", repo.display_name()),
-        None => "Graft".to_string(),
+    let strip_bg = if t.dark {
+        t.toolbar_bg
+    } else {
+        rune::Color::srgb(0x2b3137)
     };
     Some(
         row()
             .key("titlebar-strip")
             .w_full()
             .h(height)
-            .px(clear)
-            .center()
-            .fill(t.toolbar_bg)
+            .fill(strip_bg)
             .border_sides([0.0, 0.0, 1.0, 0.0], t.toolbar_border)
-            .window_drag()
-            .child(
-                text(title)
-                    .font(FONT_SM_MEDIUM)
-                    .color(t.toolbar_secondary)
-                    .truncate(),
-            ),
+            .window_drag(),
     )
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Web-style focus: every button, tab and checkbox is a Tab stop and takes focus on click.
     cx.web_focus();
-    let t = s.theme();
-    let inset = cx.titlebar_inset();
+    let t = s.theme_for(cx.system_dark());
+    let branch_rect = cx.layout("toolbar-branch");
 
     let strip = titlebar_strip(s, &t, cx);
-    let top_bar = toolbar::view(s, &t, inset);
+    let top_bar = toolbar::view(s, &t, cx);
 
     let main_body = if s.selected_repo().is_none() {
         empty_no_repositories(&t)
@@ -693,7 +1179,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .key("sidebar-changes-pane")
                 .transition(tab_pane_transition(SidebarTab::Changes))
                 .transition_motion(SPRING_TAB, SPRING_TAB),
-            SidebarTab::History => history::sidebar(s, &t)
+            SidebarTab::History => history::sidebar(s, &t, branch_rect)
                 .key("sidebar-history-pane")
                 .transition(tab_pane_transition(SidebarTab::History))
                 .transition_motion(SPRING_TAB, SPRING_TAB),
@@ -712,6 +1198,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
         let resize_handle = el()
             .key("sidebar-resize-grip")
+            .label("Resize sidebar")
             .w(4.0)
             .h_full()
             .cursor(Cursor::ResizeColumn)
@@ -746,12 +1233,12 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let right_pane = match s.active_tab {
             SidebarTab::Changes => {
                 if s.viewing_stash || !s.status.files.is_empty() {
-                    diff_view::changes_diff_pane(s, &t)
+                    diff_view::changes_diff_pane(s, &t, cx)
                 } else {
                     changes::no_changes_view(s, &t)
                 }
             }
-            SidebarTab::History => history::detail_pane(s, &t),
+            SidebarTab::History => history::detail_pane(s, &t, cx),
         };
 
         row()
@@ -783,7 +1270,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(t.bg)
         .child(shell);
 
-    if let Some(foldout) = foldouts::view(s, &t, inset) {
+    if let Some(foldout) = foldouts::view(s, &t, cx) {
         root = root.child(foldout);
     }
     if let Some(dialog) = dialogs::dialog_overlay(s, &t) {

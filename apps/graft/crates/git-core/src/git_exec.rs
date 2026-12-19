@@ -1,15 +1,17 @@
 //! Bounded Git subprocess runner with timeout, progress parsing, and safe environment.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::model::{GitError, GitProgress, RepoHost, Result};
+use crate::model::{GitCommandLog, GitError, GitProgress, RepoHost, Result};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -23,6 +25,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Argument substrings that make an argument secret, and must not reach error messages.
 const SENSITIVE_ARG_MARKERS: &[&str] = &["extraheader", "authorization", "credential", "token"];
+
+const MAX_COMMAND_LOGS: usize = 200;
+const MAX_LOG_STDERR_CHARS: usize = 2000;
+const MAX_LOG_STDOUT_CHARS: usize = 400;
+
+static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
+static COMMAND_LOGS: OnceLock<Mutex<VecDeque<GitCommandLog>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct GitOutput {
@@ -59,7 +68,7 @@ pub fn run_git_with_stdin_env(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<GitOutput> {
-    let output = exec_git(repo_path, args, stdin_bytes, extra_env, timeout)?;
+    let output = run_git_with_stdin_env_allow_fail(repo_path, args, stdin_bytes, extra_env, timeout)?;
     if output.exit_code != 0 {
         return Err(GitError::CommandFailed {
             args: arg_list(args),
@@ -70,6 +79,17 @@ pub fn run_git_with_stdin_env(
     Ok(output)
 }
 
+/// Run a git command with optional stdin and extra env vars, allowing non-zero exit codes.
+pub fn run_git_with_stdin_env_allow_fail(
+    repo_path: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<GitOutput> {
+    exec_git(repo_path, args, stdin_bytes, extra_env, timeout)
+}
+
 /// Run a network git command streaming stderr progress lines to `on_progress`.
 pub fn run_git_with_progress(
     repo_path: Option<&Path>,
@@ -78,6 +98,7 @@ pub fn run_git_with_progress(
     timeout: Duration,
     mut on_progress: impl FnMut(GitProgress),
 ) -> Result<GitOutput> {
+    let started_at = Instant::now();
     let mut cmd = git_command(args, extra_env);
     if let Some(repo_path) = repo_path {
         cmd.current_dir(repo_path);
@@ -111,6 +132,14 @@ pub fn run_git_with_progress(
         stderr,
         exit_code: status.code().unwrap_or(-1),
     };
+    record_command_log(
+        repo_path,
+        args,
+        output.exit_code,
+        started_at.elapsed().as_millis() as u64,
+        &output.stderr,
+        &output.stdout,
+    );
     if output.exit_code != 0 {
         return Err(classify_failure(args, &output));
     }
@@ -168,6 +197,166 @@ pub fn set_config(repo_path: Option<&Path>, key: &str, value: &str) -> Result<()
     Ok(())
 }
 
+/// Unset all values for a git config key (repo or global).
+/// Exit code 5 (key does not exist) is ignored.
+pub fn unset_config(repo_path: Option<&Path>, key: &str) -> Result<()> {
+    let mut args = vec!["config"];
+    if repo_path.is_none() {
+        args.push("--global");
+    }
+    args.push("--unset-all");
+    args.push(key);
+
+    let dir = repo_path.unwrap_or(Path::new("."));
+    let output = run_git_allow_fail(dir, &args, DEFAULT_TIMEOUT)?;
+    if output.exit_code != 0 && output.exit_code != 5 {
+        return Err(classify_failure(&args, &output));
+    }
+    Ok(())
+}
+
+/// Validate a Git ref or branch name to reject flag injection and illegal ref syntax.
+pub fn validate_ref_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(GitError::InvalidInput("ref name cannot be empty".to_string()));
+    }
+    if name == "@" {
+        return Err(GitError::InvalidInput(
+            "ref name cannot be '@'".to_string(),
+        ));
+    }
+    if name.starts_with('-') {
+        return Err(GitError::InvalidInput(format!(
+            "ref name cannot start with '-': {name}"
+        )));
+    }
+    if name.starts_with('.') || name.ends_with('.') {
+        return Err(GitError::InvalidInput(format!(
+            "ref name cannot start or end with '.': {name}"
+        )));
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err(GitError::InvalidInput(format!(
+            "ref name cannot start or end with '/': {name}"
+        )));
+    }
+    if name.ends_with(".lock") {
+        return Err(GitError::InvalidInput(format!(
+            "ref name cannot end with '.lock': {name}"
+        )));
+    }
+    if name.contains("..") || name.contains("@{") || name.contains("//") {
+        return Err(GitError::InvalidInput(format!(
+            "ref name contains invalid sequence: {name}"
+        )));
+    }
+    if name.bytes().any(|b| {
+        b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
+    }) {
+        return Err(GitError::InvalidInput(format!(
+            "ref name contains invalid character: {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Return recent recorded git commands, newest first.
+pub fn recent_command_logs() -> Vec<GitCommandLog> {
+    let logs = command_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    logs.iter().rev().cloned().collect()
+}
+
+/// Clear all recorded git commands from the in-memory ring buffer.
+pub fn clear_command_logs() {
+    let mut logs = command_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    logs.clear();
+}
+
+fn command_logs() -> &'static Mutex<VecDeque<GitCommandLog>> {
+    COMMAND_LOGS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_COMMAND_LOGS)))
+}
+
+fn should_log_command(args: &[&str], exit_code: i32) -> bool {
+    if exit_code != 0 {
+        return true;
+    }
+    match args.first().copied() {
+        Some("rev-parse") => false,
+        Some("config") if args.contains(&"--get") => false,
+        _ => true,
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Record an external forge CLI command (e.g. `origin`) into the shared command log ring buffer.
+pub fn record_external_command_log(
+    repo_name: &str,
+    command: &str,
+    exit_code: i32,
+    duration_ms: u64,
+    stdout: &str,
+    stderr: &str,
+) {
+    let entry = GitCommandLog {
+        id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
+        command: command.to_string(),
+        repo_name: repo_name.to_string(),
+        exit_code,
+        duration_ms,
+        stderr: truncate_chars(stderr, MAX_LOG_STDERR_CHARS),
+        stdout_preview: truncate_chars(stdout, MAX_LOG_STDOUT_CHARS),
+        timestamp_epoch: jiff::Timestamp::now().as_second(),
+    };
+    push_command_log(entry);
+}
+
+fn push_command_log(entry: GitCommandLog) {
+    let mut logs = command_logs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if logs.len() >= MAX_COMMAND_LOGS {
+        logs.pop_front();
+    }
+    logs.push_back(entry);
+}
+
+fn record_command_log(
+    repo_path: Option<&Path>,
+    args: &[&str],
+    exit_code: i32,
+    duration_ms: u64,
+    stderr: &str,
+    stdout: &[u8],
+) {
+    if !should_log_command(args, exit_code) {
+        return;
+    }
+    let repo_name = repo_path
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let preview_bytes = &stdout[..stdout.len().min(MAX_LOG_STDOUT_CHARS * 4)];
+    let stdout_text = String::from_utf8_lossy(preview_bytes);
+    let entry = GitCommandLog {
+        id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
+        command: command_label(args),
+        repo_name,
+        exit_code,
+        duration_ms,
+        stderr: truncate_chars(stderr, MAX_LOG_STDERR_CHARS),
+        stdout_preview: truncate_chars(&stdout_text, MAX_LOG_STDOUT_CHARS),
+        timestamp_epoch: jiff::Timestamp::now().as_second(),
+    };
+    push_command_log(entry);
+}
+
 /// Resolve the git common directory / .git path for a working tree (supports worktrees).
 pub fn resolve_git_dir(repo_path: &Path) -> Result<std::path::PathBuf> {
     let output = run_git(repo_path, &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT)?;
@@ -198,11 +387,45 @@ pub fn resolve_toplevel(path: &Path) -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(toplevel))
 }
 
-/// Parse owner/repo from a GitHub HTTPS or SSH remote URL.
+/// Return `true` when `host` is a Cursor Origin forge hostname (production, staging, test,
+/// or a subdomain under any of them).
+pub fn is_origin_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    const BASES: &[&str] = &[
+        "origin.cursor.com",
+        "origin-staging.cursor.com",
+        "origin-test.cursor.com",
+    ];
+    BASES.iter().any(|base| {
+        lower == *base
+            || lower
+                .strip_suffix(base)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Parse owner/repo from a GitHub or Cursor Origin HTTPS/SSH remote URL.
 pub fn parse_github_remote(url: &str) -> crate::model::RepoHost {
     let Some((host, path)) = split_remote_url(url.trim()) else {
         return RepoHost::Other;
     };
+    if is_origin_host(host) {
+        let path = path.trim_start_matches('/');
+        let path = path.strip_prefix("git/").unwrap_or(path);
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix("/local").unwrap_or(path);
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        let (Some(owner), Some(name), None) = (segments.next(), segments.next(), segments.next())
+        else {
+            return RepoHost::Other;
+        };
+        return RepoHost::Origin {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            host: host.to_ascii_lowercase(),
+        };
+    }
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
@@ -248,6 +471,7 @@ fn exec_git(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<GitOutput> {
+    let started_at = Instant::now();
     let mut cmd = git_command(args, extra_env);
     cmd.current_dir(repo_path);
     if stdin_bytes.is_some() {
@@ -262,7 +486,21 @@ fn exec_git(
         _ => None,
     };
 
-    let status = wait_for_child(&mut child, timeout, args)?;
+    let status = match wait_for_child(&mut child, timeout, args) {
+        Ok(status) => status,
+        Err(err) => {
+            if let Some(handle) = stdout {
+                drop(handle.join());
+            }
+            if let Some(handle) = stderr {
+                drop(handle.join());
+            }
+            if let Some(handle) = stdin {
+                drop(handle.join());
+            }
+            return Err(err);
+        }
+    };
 
     let stdout = match stdout {
         Some(handle) => join_thread(handle)?,
@@ -276,11 +514,20 @@ fn exec_git(
         join_thread(handle)?;
     }
 
-    Ok(GitOutput {
+    let output = GitOutput {
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         exit_code: status.code().unwrap_or(-1),
-    })
+    };
+    record_command_log(
+        Some(repo_path),
+        args,
+        output.exit_code,
+        started_at.elapsed().as_millis() as u64,
+        &output.stderr,
+        &output.stdout,
+    );
+    Ok(output)
 }
 
 /// Poll until the child exits, killing and reaping it once `timeout` elapses.
@@ -426,13 +673,17 @@ fn join_thread<T>(handle: JoinHandle<std::io::Result<T>>) -> Result<T> {
 /// Map a failed command to a specific error, falling back to `CommandFailed`.
 fn classify_failure(args: &[&str], output: &GitOutput) -> GitError {
     let lower = output.stderr.to_lowercase();
-    let rejected = lower.contains("non-fast-forward")
-        || lower.contains("fetch first")
-        || lower.contains("rejected");
-    if rejected {
-        return GitError::PushRejectedNeedsPull {
-            stderr: output.stderr.clone(),
-        };
+    if args.first().copied() == Some("push") {
+        let rejected = lower.contains("non-fast-forward")
+            || lower.contains("fetch first")
+            || lower.contains("failed to push")
+            || lower.contains("rejected")
+            || lower.contains("stale info");
+        if rejected {
+            return GitError::PushRejectedNeedsPull {
+                stderr: output.stderr.clone(),
+            };
+        }
     }
     if lower.contains("authentication failed") || lower.contains("could not read username") {
         return GitError::AuthRequired {
@@ -478,10 +729,11 @@ fn parse_percentage(detail: &str) -> Option<f32> {
     Some(percent / 100.0)
 }
 
-/// Split a remote URL into host and path, supporting `https://`, `ssh://` and scp-like forms.
+/// Split a remote URL into host and path, supporting `https://`, `http://`, `ssh://` and scp-like forms.
 fn split_remote_url(url: &str) -> Option<(&str, &str)> {
     let (authority, path) = if let Some(rest) = url
         .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
         .or_else(|| url.strip_prefix("ssh://"))
     {
         rest.split_once('/')?

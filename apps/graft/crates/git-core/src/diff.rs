@@ -38,14 +38,16 @@ pub fn read_working_tree_diff(
     }
 
     let raw_patch = match (file.status, file.old_path.as_deref()) {
-        // A renamed file needs both names in the pathspec to produce its rename diff.
-        (FileStatusKind::Renamed, Some(old_path)) => read_working_tree_patch(
-            repo_path,
-            &[old_path, file.path.as_str()],
-            true,
-            hide_whitespace,
-            context_lines,
-        )?,
+        // A renamed or copied file needs both names in the pathspec to produce its diff.
+        (FileStatusKind::Renamed | FileStatusKind::Copied, Some(old_path)) => {
+            read_working_tree_patch(
+                repo_path,
+                &[old_path, file.path.as_str()],
+                true,
+                hide_whitespace,
+                context_lines,
+            )?
+        }
         _ => read_working_tree_patch(
             repo_path,
             &[file.path.as_str()],
@@ -54,7 +56,10 @@ pub fn read_working_tree_diff(
             context_lines,
         )?,
     };
-    Ok(build_text_diff(file, raw_patch, force_large))
+    let new_total_lines = (file.status != FileStatusKind::Deleted)
+        .then(|| count_file_lines(&repo_path.join(&file.path)))
+        .flatten();
+    Ok(build_text_diff(file, raw_patch, force_large, new_total_lines))
 }
 
 /// Load diff for a single file in a commit (or across a range of commits) in History tab.
@@ -84,7 +89,7 @@ pub fn read_commit_file_diff(
 
     let raw_patch =
         read_commit_patch(repo_path, commit_shas, file, hide_whitespace, context_lines)?;
-    Ok(build_text_diff(file, raw_patch, force_large))
+    Ok(build_text_diff(file, raw_patch, force_large, None))
 }
 
 /// Load diff for a file inside a stash entry (e.g. `stash@{0}`).
@@ -94,23 +99,37 @@ pub fn read_stash_file_diff(
     file: &FileChange,
     hide_whitespace: bool,
 ) -> Result<FileDiffData> {
-    // `git stash show` has no path limiting, so the whole stash patch is read and
-    // the requested file's section is kept.
+    if file.status == FileStatusKind::Untracked {
+        return read_stash_untracked_diff(repo_path, stash_ref, file);
+    }
+
     let mut args = vec![
-        "stash".to_string(),
-        "show".to_string(),
-        "-p".to_string(),
-        format!("--unified={DEFAULT_CONTEXT_LINES}"),
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+        format!("-U{DEFAULT_CONTEXT_LINES}"),
     ];
     if hide_whitespace {
         args.push("-w".to_string());
     }
+    args.push(format!("{stash_ref}^1"));
     args.push(stash_ref.to_string());
+    args.push("--".to_string());
+    if let (FileStatusKind::Renamed | FileStatusKind::Copied, Some(old_path)) =
+        (file.status, file.old_path.as_deref())
+    {
+        args.push(old_path.to_string());
+    }
+    args.push(file.path.clone());
 
     let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
-    let raw_patch = String::from_utf8_lossy(&output.stdout);
-    let section = extract_patch_section(&raw_patch, &file.path);
-    Ok(build_text_diff(file, section.into_bytes(), false))
+    if output.stdout.is_empty()
+        && let Ok(untracked) = read_stash_untracked_diff(repo_path, stash_ref, file)
+        && !matches!(untracked.kind, FileDiffKind::Empty)
+    {
+        return Ok(untracked);
+    }
+    Ok(build_text_diff(file, output.stdout, false, None))
 }
 
 /// Parse raw unified diff output into structured hunks with word-level intra-line highlights.
@@ -119,6 +138,18 @@ pub fn parse_unified_diff(
     path: &str,
     old_path: Option<String>,
     status: crate::model::FileStatusKind,
+) -> FileDiffData {
+    parse_unified_diff_with_eof(raw_patch, path, old_path, status, None)
+}
+
+/// Parse raw unified diff output, using `new_total_lines` when known to compute `can_expand_down`
+/// on the final hunk.
+pub fn parse_unified_diff_with_eof(
+    raw_patch: &str,
+    path: &str,
+    old_path: Option<String>,
+    status: crate::model::FileStatusKind,
+    new_total_lines: Option<u32>,
 ) -> FileDiffData {
     let lines: Vec<&str> = raw_patch.split('\n').collect();
     let mut hunks: Vec<DiffHunk> = Vec::new();
@@ -259,7 +290,14 @@ pub fn parse_unified_diff(
             next.old_start > hunks[hunk_index].old_start + hunks[hunk_index].old_count
                 || next.new_start > hunks[hunk_index].new_start + hunks[hunk_index].new_count
         } else {
-            false
+            match new_total_lines {
+                Some(total) => {
+                    let hunk = &hunks[hunk_index];
+                    let hunk_end = hunk.new_start.saturating_add(hunk.new_count.saturating_sub(1));
+                    hunk_end < total
+                }
+                None => false,
+            }
         };
         hunks[hunk_index].can_expand_up = can_expand_up;
         hunks[hunk_index].can_expand_down = can_expand_down;
@@ -332,14 +370,28 @@ pub fn build_partial_patch(
         old_name
     };
 
-    let mut patch = format!("diff --git a/{from_name} b/{new_name}\n");
-    if !invert && matches!(diff.status, FileStatusKind::New | FileStatusKind::Untracked) {
+    let a_path = format_patch_path("a", from_name);
+    let b_path = format_patch_path("b", new_name);
+    let is_new_file =
+        !invert && matches!(diff.status, FileStatusKind::New | FileStatusKind::Untracked);
+    let is_full_delete = !invert && diff.status == FileStatusKind::Deleted && selection.is_all();
+
+    let mut patch = format!("diff --git {a_path} {b_path}\n");
+    if is_new_file {
         patch.push_str("new file mode 100644\n");
         patch.push_str("--- /dev/null\n");
+        patch.push_str(&format!("+++ {b_path}\n"));
+    } else if is_full_delete {
+        patch.push_str(&format!(
+            "deleted file mode {}\n",
+            deleted_file_mode(&diff.raw_patch)
+        ));
+        patch.push_str(&format!("--- {a_path}\n"));
+        patch.push_str("+++ /dev/null\n");
     } else {
-        patch.push_str(&format!("--- a/{from_name}\n"));
+        patch.push_str(&format!("--- {a_path}\n"));
+        patch.push_str(&format!("+++ {b_path}\n"));
     }
-    patch.push_str(&format!("+++ b/{new_name}\n"));
 
     // Net line change of the hunks emitted so far, used to keep the post-image
     // line numbers of later hunks consistent.
@@ -420,7 +472,11 @@ pub fn build_partial_patch(
         } else if new_count == 0 {
             postimage_start -= 1;
         }
-        let postimage_start = postimage_start.max(0) as u32;
+        let postimage_start = if is_full_delete && new_count == 0 {
+            0
+        } else {
+            postimage_start.max(0) as u32
+        };
 
         patch.push_str(&format!(
             "@@ -{preimage_start},{old_count} +{postimage_start},{new_count} @@\n"
@@ -518,7 +574,8 @@ fn read_untracked_diff(
             stderr: output.stderr,
         });
     }
-    Ok(build_text_diff(file, output.stdout, force_large))
+    let new_total_lines = count_bytes_lines(&bytes);
+    Ok(build_text_diff(file, output.stdout, force_large, new_total_lines))
 }
 
 fn read_working_tree_patch(
@@ -667,6 +724,7 @@ fn working_tree_diff_args(
     }
     if detect_renames {
         args.push("-M".to_string());
+        args.push("-C".to_string());
     }
     args.push("--".to_string());
     args.extend(paths.iter().map(|path| (*path).to_string()));
@@ -713,7 +771,12 @@ fn empty_tree_oid(repo_path: &Path) -> Result<String> {
     Ok(oid)
 }
 
-fn build_text_diff(file: &FileChange, raw_patch: Vec<u8>, force_large: bool) -> FileDiffData {
+fn build_text_diff(
+    file: &FileChange,
+    raw_patch: Vec<u8>,
+    force_large: bool,
+    new_total_lines: Option<u32>,
+) -> FileDiffData {
     let byte_len = raw_patch.len() as u64;
     if !force_large && byte_len > MAX_AUTO_DIFF_BYTES {
         return FileDiffData {
@@ -728,7 +791,13 @@ fn build_text_diff(file: &FileChange, raw_patch: Vec<u8>, force_large: bool) -> 
     }
 
     let raw_patch = String::from_utf8_lossy(&raw_patch).into_owned();
-    parse_unified_diff(&raw_patch, &file.path, file.old_path.clone(), file.status)
+    parse_unified_diff_with_eof(
+        &raw_patch,
+        &file.path,
+        file.old_path.clone(),
+        file.status,
+        new_total_lines,
+    )
 }
 
 fn empty_diff(file: &FileChange) -> FileDiffData {
@@ -966,20 +1035,124 @@ fn submodule_dirty_state(full_path: &Path) -> (bool, bool) {
     (has_modified_changes, has_untracked_changes)
 }
 
-fn extract_patch_section(raw_patch: &str, path: &str) -> String {
-    let suffix = format!(" b/{path}");
-    let mut section = String::new();
-    let mut collecting = false;
-    for line in raw_patch.split('\n') {
-        if line.starts_with("diff --git ") {
-            collecting = line.ends_with(&suffix);
-        }
-        if collecting {
-            section.push_str(line);
-            section.push('\n');
+const MAX_LINE_COUNT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn count_file_lines(path: &Path) -> Option<u32> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LINE_COUNT_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    count_bytes_lines(&bytes)
+}
+
+fn count_bytes_lines(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() as u64 > MAX_LINE_COUNT_BYTES {
+        return None;
+    }
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let lines = if bytes.ends_with(b"\n") {
+        newlines
+    } else {
+        newlines + 1
+    };
+    u32::try_from(lines).ok()
+}
+
+fn read_stash_untracked_diff(
+    repo_path: &Path,
+    stash_ref: &str,
+    file: &FileChange,
+) -> Result<FileDiffData> {
+    let spec = format!("{stash_ref}^3:{}", file.path);
+    let output = run_git_allow_fail(repo_path, &["show", &spec], DEFAULT_TIMEOUT)?;
+    if output.exit_code != 0 {
+        return Ok(empty_diff(file));
+    }
+    let bytes = output.stdout;
+    if is_binary_bytes(&bytes) {
+        return Ok(FileDiffData {
+            path: file.path.clone(),
+            old_path: file.old_path.clone(),
+            status: file.status,
+            additions: 0,
+            deletions: 0,
+            kind: FileDiffKind::Binary {
+                old_size: None,
+                new_size: Some(bytes.len() as u64),
+            },
+            raw_patch: String::new(),
+        });
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let patch = build_all_added_patch(&file.path, &content);
+    let total_lines = count_bytes_lines(&bytes);
+    Ok(build_text_diff(file, patch.into_bytes(), false, total_lines))
+}
+
+fn build_all_added_patch(path: &str, content: &str) -> String {
+    let a_path = format_patch_path("a", path);
+    let b_path = format_patch_path("b", path);
+    if content.is_empty() {
+        return format!(
+            "diff --git {a_path} {b_path}\nnew file mode 100644\n--- /dev/null\n+++ {b_path}\n"
+        );
+    }
+    let has_trailing_newline = content.ends_with('\n');
+    let body = content.strip_suffix('\n').unwrap_or(content);
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut patch = format!(
+        "diff --git {a_path} {b_path}\nnew file mode 100644\n--- /dev/null\n+++ {b_path}\n@@ -0,0 +1,{} @@\n",
+        lines.len(),
+    );
+    for line in &lines {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    if !has_trailing_newline {
+        patch.push_str("\\ No newline at end of file\n");
+    }
+    patch
+}
+
+/// Format an `a/<path>` or `b/<path>` header path, quoting when it contains
+/// whitespace, quotes, backslashes, control characters, or non-ASCII characters.
+fn format_patch_path(prefix: &str, path: &str) -> String {
+    let needs_quoting = path.chars().any(|c| {
+        !c.is_ascii() || c.is_ascii_control() || matches!(c, ' ' | '\t' | '"' | '\\')
+    });
+    if !needs_quoting {
+        return format!("{prefix}/{path}");
+    }
+    let mut out = String::with_capacity(prefix.len() + path.len() + 4);
+    out.push('"');
+    out.push_str(prefix);
+    out.push('/');
+    for ch in path.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
         }
     }
-    section
+    out.push('"');
+    out
+}
+
+fn deleted_file_mode(raw_patch: &str) -> &str {
+    raw_patch
+        .lines()
+        .find_map(|line| line.strip_prefix("deleted file mode "))
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or("100644")
 }
 
 fn mark_no_newline(hunk: &mut DiffHunk, old_missing: &mut bool, new_missing: &mut bool) {

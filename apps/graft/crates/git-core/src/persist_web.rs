@@ -15,6 +15,14 @@ pub fn open_in_editor(_editor: &ExternalEditor, _target: &Path) -> Result<()> {
     Err(GitError::Unavailable("the live demo has no files on disk to open"))
 }
 
+pub fn open_in_editor_with_shell(
+    _editor: &ExternalEditor,
+    _shell: Option<&ExternalShell>,
+    _target: &Path,
+) -> Result<()> {
+    Err(GitError::Unavailable("the live demo has no files on disk to open"))
+}
+
 pub fn open_in_shell(_shell: &ExternalShell, _repo_path: &Path) -> Result<()> {
     Err(GitError::Unavailable("the live demo has no folder on disk to open a terminal in"))
 }

@@ -6,7 +6,8 @@ use std::path::Path;
 
 use crate::git_exec::{self, DEFAULT_TIMEOUT};
 use crate::model::{
-    BranchCompare, Commit, CommitDetails, FileChange, FileStatusKind, LineSelection, Result,
+    BranchCompare, Commit, CommitDetails, CommitGraphRow, FileChange, FileStatusKind,
+    LineSelection, Result,
 };
 
 /// `git log` record format: fields separated by 0x1f, records by 0x1e.
@@ -29,6 +30,32 @@ pub fn read_commits(
     limit: usize,
     search_query: Option<&str>,
 ) -> Result<Vec<Commit>> {
+    read_commits_with_options(repo_path, rev, skip, limit, search_query, false)
+}
+
+/// Read paginated commits starting from `rev` (default `HEAD`), optionally across `--all` branches.
+pub fn read_commits_with_options(
+    repo_path: &Path,
+    rev: Option<&str>,
+    skip: usize,
+    limit: usize,
+    search_query: Option<&str>,
+    all_branches: bool,
+) -> Result<Vec<Commit>> {
+    if let Some(rev) = rev.map(str::trim).filter(|rev| !rev.is_empty()) {
+        git_exec::validate_ref_name(rev)?;
+    }
+    read_commits_inner(repo_path, rev, skip, limit, search_query, all_branches)
+}
+
+fn read_commits_inner(
+    repo_path: &Path,
+    rev: Option<&str>,
+    skip: usize,
+    limit: usize,
+    search_query: Option<&str>,
+    all_branches: bool,
+) -> Result<Vec<Commit>> {
     let unpushed = read_unpushed_shas(repo_path)?;
 
     let mut args = vec![
@@ -38,6 +65,9 @@ pub fn read_commits(
         "-n".to_string(),
         limit.to_string(),
     ];
+    if all_branches {
+        args.push("--all".to_string());
+    }
     let query = search_query
         .map(str::trim)
         .filter(|query| !query.is_empty());
@@ -45,9 +75,13 @@ pub fn read_commits(
         args.push("--regexp-ignore-case".to_string());
         match query.strip_prefix("author:") {
             Some(author) if !author.trim().is_empty() => {
+                args.push("--fixed-strings".to_string());
                 args.push(format!("--author={}", author.trim()));
             }
-            _ => args.push(format!("--grep={query}")),
+            _ => {
+                args.push("--fixed-strings".to_string());
+                args.push(format!("--grep={query}"));
+            }
         }
     }
     if let Some(rev) = rev.map(str::trim).filter(|rev| !rev.is_empty()) {
@@ -76,6 +110,174 @@ pub fn read_commits(
         commits = lookup_sha_commit(repo_path, query, &unpushed)?;
     }
     Ok(commits)
+}
+
+/// Read commit history for a single file path (following renames).
+pub fn read_file_history(repo_path: &Path, path: &str, limit: usize) -> Result<Vec<Commit>> {
+    let unpushed = read_unpushed_shas(repo_path)?;
+    let format_arg = format!("--format={LOG_FORMAT}");
+    let limit_arg = limit.to_string();
+    let args = ["log", "--follow", &format_arg, "-n", &limit_arg, "--", path];
+    let output = match git_exec::run_git(repo_path, &args, DEFAULT_TIMEOUT) {
+        Ok(output) => output,
+        Err(err) => {
+            if is_unborn_repository(repo_path) {
+                return Ok(Vec::new());
+            }
+            return Err(err);
+        }
+    };
+    Ok(parse_commits(&output.stdout, &unpushed))
+}
+
+/// Read a bounded text preview of a conflicted file centered around the first conflict marker.
+pub fn read_conflict_preview(repo_path: &Path, path: &str, max_lines: usize) -> Result<String> {
+    let rel = Path::new(path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(crate::model::GitError::InvalidInput(format!(
+            "invalid conflict file path: {path}"
+        )));
+    }
+    let bytes = std::fs::read(repo_path.join(rel))?;
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Ok("(binary file)".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || max_lines == 0 {
+        return Ok(String::new());
+    }
+    let marker_idx = lines.iter().position(|line| line.starts_with("<<<<<<<"));
+    let start = match marker_idx {
+        Some(idx) => {
+            let half = max_lines / 2;
+            idx.saturating_sub(half)
+                .min(lines.len().saturating_sub(max_lines))
+        }
+        None => 0,
+    };
+    let end = (start + max_lines).min(lines.len());
+    Ok(lines[start..end].join("\n"))
+}
+
+/// Compute multi-lane commit graph topology for a list of commits ordered newest first.
+pub fn compute_commit_graph(commits: &[Commit]) -> Vec<CommitGraphRow> {
+    let mut lanes: Vec<Option<(String, usize)>> = Vec::new();
+    let mut next_color: usize = 0;
+    let mut rows = Vec::with_capacity(commits.len());
+
+    for commit in commits {
+        let incoming: Vec<(usize, usize)> = lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|(_, color)| (idx, *color)))
+            .collect();
+        let incoming_len = lanes.len();
+
+        let (lane, color) = match lanes
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == &commit.sha))
+        {
+            Some(idx) => {
+                let c = lanes[idx].as_ref().map_or(0, |(_, c)| *c);
+                (idx, c)
+            }
+            None => {
+                let c = next_color;
+                next_color = next_color.wrapping_add(1);
+                if let Some(free) = lanes.iter().position(Option::is_none) {
+                    lanes[free] = Some((commit.sha.clone(), c));
+                    (free, c)
+                } else {
+                    let idx = lanes.len();
+                    lanes.push(Some((commit.sha.clone(), c)));
+                    (idx, c)
+                }
+            }
+        };
+
+        let mut outgoing: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, slot) in lanes.iter_mut().enumerate() {
+            if let Some((sha, slot_color)) = slot
+                && sha == &commit.sha
+            {
+                let c = *slot_color;
+                *slot = None;
+                if idx != lane {
+                    outgoing.push((idx, lane, c));
+                }
+            }
+        }
+
+        if let Some(first_parent) = commit.parent_shas.first() {
+            if let Some(existing_idx) = lanes
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == first_parent))
+            {
+                outgoing.push((lane, existing_idx, color));
+            } else {
+                lanes[lane] = Some((first_parent.clone(), color));
+                outgoing.push((lane, lane, color));
+            }
+        }
+
+        for parent in commit.parent_shas.iter().skip(1) {
+            if let Some(existing_idx) = lanes
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == parent))
+            {
+                let existing_color = lanes[existing_idx].as_ref().map_or(color, |(_, c)| *c);
+                outgoing.push((lane, existing_idx, existing_color));
+            } else {
+                let c = next_color;
+                next_color = next_color.wrapping_add(1);
+                let slot_idx = if let Some(free) = lanes.iter().position(Option::is_none) {
+                    lanes[free] = Some((parent.clone(), c));
+                    free
+                } else {
+                    let idx = lanes.len();
+                    lanes.push(Some((parent.clone(), c)));
+                    idx
+                };
+                outgoing.push((lane, slot_idx, c));
+            }
+        }
+
+        let mut active_outgoing_from: HashSet<usize> = HashSet::new();
+        for &(from, _, _) in &outgoing {
+            active_outgoing_from.insert(from);
+        }
+        for &(inc_idx, inc_color) in &incoming {
+            if inc_idx != lane && !active_outgoing_from.contains(&inc_idx) {
+                outgoing.push((inc_idx, inc_idx, inc_color));
+            }
+        }
+
+        let active_width = lanes
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1);
+        let width_lanes = incoming_len.max(active_width).max(lane + 1);
+
+        while matches!(lanes.last(), Some(None)) {
+            lanes.pop();
+        }
+
+        rows.push(CommitGraphRow {
+            lane,
+            color,
+            width_lanes,
+            incoming,
+            outgoing,
+            is_merge: commit.parent_shas.len() > 1,
+        });
+    }
+
+    rows
 }
 
 /// Read changed files and total +/- stats for one or more selected commits.
@@ -175,12 +377,13 @@ pub fn read_commit_details(repo_path: &Path, commits: &[Commit]) -> Result<Commi
 
 /// Compute Ahead and Behind commit lists comparing HEAD against `base_branch`.
 pub fn compare_branch(repo_path: &Path, base_branch: &str, limit: usize) -> Result<BranchCompare> {
+    git_exec::validate_ref_name(base_branch)?;
     let ahead_range = format!("{base_branch}..HEAD");
     let behind_range = format!("HEAD..{base_branch}");
     Ok(BranchCompare {
         base_branch: base_branch.to_string(),
-        ahead: read_commits(repo_path, Some(&ahead_range), 0, limit, None)?,
-        behind: read_commits(repo_path, Some(&behind_range), 0, limit, None)?,
+        ahead: read_commits_inner(repo_path, Some(&ahead_range), 0, limit, None, false)?,
+        behind: read_commits_inner(repo_path, Some(&behind_range), 0, limit, None, false)?,
     })
 }
 
@@ -290,7 +493,7 @@ fn lookup_sha_commit(
     Ok(parse_commits(&output.stdout, unpushed))
 }
 
-fn parse_commits(stdout: &[u8], unpushed: &HashSet<String>) -> Vec<Commit> {
+pub(crate) fn parse_commits(stdout: &[u8], unpushed: &HashSet<String>) -> Vec<Commit> {
     String::from_utf8_lossy(stdout)
         .split('\u{1e}')
         .filter_map(|record| parse_commit(record.trim_start_matches('\n'), unpushed))
@@ -322,11 +525,21 @@ fn parse_commit(record: &str, unpushed: &HashSet<String>) -> Option<Commit> {
     let body = fields.next()?.trim_end().to_string();
     let decorations = fields.next().unwrap_or_default();
 
-    let tags: Vec<String> = decorations
-        .split(", ")
-        .filter_map(|name| name.trim().strip_prefix("tag: "))
-        .map(str::to_string)
-        .collect();
+    let mut tags = Vec::new();
+    let mut refs = Vec::new();
+    for item in decorations.split(", ") {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(tag) = item.strip_prefix("tag: ") {
+            if !tag.is_empty() {
+                tags.push(tag.to_string());
+            }
+        } else {
+            refs.push(item.to_string());
+        }
+    }
     let co_authors = parse_co_authors(&body);
     let is_unpushed = unpushed.contains(&sha);
 
@@ -344,6 +557,7 @@ fn parse_commit(record: &str, unpushed: &HashSet<String>) -> Option<Commit> {
         committer_timestamp,
         co_authors,
         tags,
+        refs,
         is_unpushed,
     })
 }

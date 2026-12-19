@@ -1,40 +1,47 @@
 //! Complete application state, UI modal/foldout/banner state machines,
 //! background worker command/event channels, and built-in demo fixtures for headless verification.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
 pub fn copy_to_clipboard(text: &str) {
-    #[cfg(target_os = "macos")]
-    let cmd = ("pbcopy", &[][..]);
-    #[cfg(target_os = "windows")]
-    let cmd = ("clip.exe", &[][..]);
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let cmd = ("wl-copy", &[][..]);
+    // Non-blocking fallback for call sites without `AppState` or `Tx`; prefer `AppState::copy_text`.
+    let payload = text.to_string();
+    drop(std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let cmd = ("pbcopy", &[][..]);
+        #[cfg(target_os = "windows")]
+        let cmd = ("clip.exe", &[][..]);
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        let cmd = ("wl-copy", &[][..]);
 
-    let spawn_copy = |prog: &str, args: &[&str]| -> bool {
-        let Ok(mut child) = std::process::Command::new(prog)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        else {
-            return false;
-        };
-        if let Some(mut stdin) = child.stdin.take()
-            && let Err(err) = std::io::Write::write_all(&mut stdin, text.as_bytes()) {
+        let spawn_copy = |prog: &str, args: &[&str]| -> bool {
+            let Ok(mut child) = std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(err) = std::io::Write::write_all(&mut stdin, payload.as_bytes())
+            {
                 tracing::warn!(%err, "clipboard write failed");
             }
-        child.wait().is_ok_and(|st| st.success())
-    };
+            child.wait().is_ok_and(|st| st.success())
+        };
 
-    if !spawn_copy(cmd.0, cmd.1) {
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-        {
-            if !spawn_copy("xclip", &["-selection", "clipboard"]) {
-                _ = spawn_copy("xsel", &["--clipboard", "--input"]);
+        if !spawn_copy(cmd.0, cmd.1) {
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                if !spawn_copy("xclip", &["-selection", "clipboard"]) {
+                    _ = spawn_copy("xsel", &["--clipboard", "--input"]);
+                }
             }
         }
-    }
+    }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,7 +49,9 @@ pub fn open_external_url(url: &str) {
     #[cfg(target_os = "macos")]
     let res = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let res = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let res = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let res = std::process::Command::new("xdg-open").arg(url).spawn();
 
@@ -99,6 +108,7 @@ pub enum SettingsTab {
     Accounts,
     Integrations,
     Git,
+    Ai,
     Appearance,
     Prompts,
     Advanced,
@@ -117,6 +127,7 @@ pub enum RepoSettingsTab {
 pub enum CloneTab {
     #[default]
     GitHubCom,
+    Origin,
     Enterprise,
     Url,
 }
@@ -145,6 +156,7 @@ pub enum Dialog {
     AddLocalRepository,
     PublishRepository {
         private: bool,
+        account_idx: usize,
     },
     CreateBranch {
         from_commit: Option<String>,
@@ -156,6 +168,7 @@ pub enum Dialog {
     DeleteBranch {
         branch_name: String,
         delete_remote: bool,
+        force: bool,
     },
     MergeOrRebase {
         mode: MergeDialogMode,
@@ -190,10 +203,15 @@ pub enum Dialog {
     },
     CreateTag {
         target_sha: String,
+        push_to_remote: bool,
     },
     DiscardChanges {
         paths: Vec<String>,
         discard_all: bool,
+    },
+    DiscardSelectedLines {
+        path: String,
+        line_count: usize,
     },
     ConfirmRemoveRepo {
         repo_id: RepoId,
@@ -217,6 +235,7 @@ pub enum Dialog {
     },
     RepositorySettings {
         tab: RepoSettingsTab,
+        draft_fork_behavior: ForkBehavior,
     },
     Preferences {
         tab: SettingsTab,
@@ -224,6 +243,29 @@ pub enum Dialog {
     PrChecks {
         pr_number: u64,
     },
+    CommandPalette {
+        selected_index: usize,
+    },
+    CreatePullRequest {
+        draft: bool,
+        base_branch: String,
+        account_idx: usize,
+        stack_on: Option<u64>,
+    },
+    RewordCommit {
+        sha: String,
+        short_sha: String,
+    },
+    DropCommitConfirm {
+        sha: String,
+        short_sha: String,
+        summary: String,
+    },
+    Reflog,
+    FileHistory {
+        path: String,
+    },
+    CommandLog,
     KeyboardShortcuts,
     About,
 }
@@ -324,6 +366,29 @@ pub enum ContextMenuAction {
     OpenCloneDialog,
     OpenCreateRepoDialog,
     OpenAddLocalDialog,
+    // Extended actions
+    DiscardFiles(Vec<String>),
+    ViewFileHistory(String),
+    RewordCommit(String),
+    DropCommit(String),
+    FixupCommit {
+        source_sha: String,
+        target_sha: String,
+    },
+    PruneWorktrees,
+    OpenCreatePrDialog,
+    OpenReflog,
+    OpenCommandLog,
+    CopyText(String, String),
+    ResolveConflictWith {
+        path: String,
+        mode: ConflictResolution,
+    },
+    // Origin (Cursor) workflows
+    OriginSyncMirror,
+    OriginPushLocal,
+    OriginRepoDoctor,
+    OriginStackAction(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,14 +434,38 @@ pub struct ToastNotice {
     pub expires_at: f64,
 }
 
+/// Envelope tagging every command sent to the background worker with the active repo generation
+/// and a monotonic sequence number so stale responses can be dropped safely on the UI thread.
+#[derive(Clone, Debug)]
+pub struct BgRequest {
+    pub generation: u64,
+    pub seq: u64,
+    pub cmd: BgCommand,
+}
+
+/// Envelope tagging every worker reply with the originating request's generation and sequence.
+#[derive(Clone, Debug)]
+pub struct BgReply {
+    pub generation: u64,
+    pub seq: u64,
+    pub event: BgEvent,
+}
+
 /// Commands dispatched from UI thread to the background git/GitHub worker thread.
 // In the browser the demo repository's worker (`web_git.rs`) answers without every detail a
 // command carries (no disk, no network), and nothing there bootstraps from disk.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Debug)]
 pub enum BgCommand {
-    BootstrapApp { initial_path: Option<PathBuf> },
-    RefreshRepo { repo_path: PathBuf, default_branch: String },
+    BootstrapApp {
+        initial_path: Option<PathBuf>,
+        explicit: bool,
+    },
+    RefreshRepo {
+        repo_path: PathBuf,
+        default_branch: String,
+        all_branches: bool,
+    },
     LoadWorkingDiff {
         repo_path: PathBuf,
         file: FileChange,
@@ -406,6 +495,7 @@ pub enum BgCommand {
         repo_path: PathBuf,
         skip: usize,
         search_query: Option<String>,
+        all_branches: bool,
     },
     SearchCommits {
         repo_path: PathBuf,
@@ -419,11 +509,27 @@ pub enum BgCommand {
         repo_path: PathBuf,
         req: CommitRequest,
     },
-    UndoLastCommit { repo_path: PathBuf },
-    RevertCommit { repo_path: PathBuf, sha: String },
-    ResetToCommit { repo_path: PathBuf, sha: String, mode: ResetMode },
-    CheckoutCommit { repo_path: PathBuf, sha: String },
-    CherryPick { repo_path: PathBuf, target_branch: String, shas: Vec<String> },
+    UndoLastCommit {
+        repo_path: PathBuf,
+    },
+    RevertCommit {
+        repo_path: PathBuf,
+        sha: String,
+    },
+    ResetToCommit {
+        repo_path: PathBuf,
+        sha: String,
+        mode: ResetMode,
+    },
+    CheckoutCommit {
+        repo_path: PathBuf,
+        sha: String,
+    },
+    CherryPick {
+        repo_path: PathBuf,
+        target_branch: String,
+        shas: Vec<String>,
+    },
     SquashCommits {
         repo_path: PathBuf,
         target_sha: String,
@@ -436,19 +542,68 @@ pub enum BgCommand {
         moved_shas: Vec<String>,
         before_sha: Option<String>,
     },
-    CreateBranch { repo_path: PathBuf, name: String, start_point: Option<String> },
-    SwitchBranch { repo_path: PathBuf, name: String, is_remote: bool, stash_first: bool },
-    RenameBranch { repo_path: PathBuf, old_name: String, new_name: String },
-    DeleteBranch { repo_path: PathBuf, name: String, force: bool, delete_remote: bool },
-    PreviewMerge { repo_path: PathBuf, source_branch: String },
-    MergeBranch { repo_path: PathBuf, source_branch: String, squash: bool },
-    RebaseBranch { repo_path: PathBuf, base_branch: String },
-    ContinueOp { repo_path: PathBuf, op: RepoOperationState },
-    AbortOp { repo_path: PathBuf, op: RepoOperationState },
-    ResolveConflict { repo_path: PathBuf, path: String, use_theirs: bool },
-    DiscardFiles { repo_path: PathBuf, files: Vec<FileChange>, permanently: bool },
-    DiscardSelectedLines { repo_path: PathBuf, file: FileChange, selection: LineSelection },
-    DiscardAll { repo_path: PathBuf },
+    CreateBranch {
+        repo_path: PathBuf,
+        name: String,
+        start_point: Option<String>,
+    },
+    SwitchBranch {
+        repo_path: PathBuf,
+        name: String,
+        is_remote: bool,
+        stash_first: bool,
+    },
+    RenameBranch {
+        repo_path: PathBuf,
+        old_name: String,
+        new_name: String,
+    },
+    DeleteBranch {
+        repo_path: PathBuf,
+        name: String,
+        force: bool,
+        delete_remote: bool,
+    },
+    PreviewMerge {
+        repo_path: PathBuf,
+        source_branch: String,
+    },
+    MergeBranch {
+        repo_path: PathBuf,
+        source_branch: String,
+        squash: bool,
+    },
+    RebaseBranch {
+        repo_path: PathBuf,
+        base_branch: String,
+    },
+    ContinueOp {
+        repo_path: PathBuf,
+        op: RepoOperationState,
+    },
+    AbortOp {
+        repo_path: PathBuf,
+        op: RepoOperationState,
+    },
+    #[allow(dead_code)]
+    ResolveConflict {
+        repo_path: PathBuf,
+        path: String,
+        use_theirs: bool,
+    },
+    DiscardFiles {
+        repo_path: PathBuf,
+        files: Vec<FileChange>,
+        permanently: bool,
+    },
+    DiscardSelectedLines {
+        repo_path: PathBuf,
+        file: FileChange,
+        selection: LineSelection,
+    },
+    DiscardAll {
+        repo_path: PathBuf,
+    },
     CheckoutPullRequest {
         repo_path: PathBuf,
         number: u64,
@@ -456,13 +611,35 @@ pub enum BgCommand {
         head_sha: String,
         head_repo_clone_url: Option<String>,
     },
-    IgnorePattern { repo_path: PathBuf, pattern: String },
-    StashAll { repo_path: PathBuf, branch_name: String },
-    RestoreStash { repo_path: PathBuf, index: usize, drop_after: bool },
-    DropStash { repo_path: PathBuf, index: usize },
-    CreateTag { repo_path: PathBuf, name: String, target_sha: String, message: Option<String> },
+    IgnorePattern {
+        repo_path: PathBuf,
+        pattern: String,
+    },
+    StashAll {
+        repo_path: PathBuf,
+        branch_name: String,
+    },
+    RestoreStash {
+        repo_path: PathBuf,
+        index: usize,
+        drop_after: bool,
+    },
+    DropStash {
+        repo_path: PathBuf,
+        index: usize,
+    },
+    CreateTag {
+        repo_path: PathBuf,
+        name: String,
+        target_sha: String,
+        message: Option<String>,
+    },
     #[allow(dead_code)]
-    DeleteTag { repo_path: PathBuf, name: String, delete_remote: bool },
+    DeleteTag {
+        repo_path: PathBuf,
+        name: String,
+        delete_remote: bool,
+    },
     CreateWorktree {
         repo_path: PathBuf,
         target_path: PathBuf,
@@ -470,16 +647,50 @@ pub enum BgCommand {
         create_new_branch: bool,
         start_point: Option<String>,
     },
-    RenameWorktree { repo_path: PathBuf, old_path: PathBuf, new_name: String },
-    DeleteWorktree { repo_path: PathBuf, path: PathBuf, force: bool },
-    ToggleLockWorktree { repo_path: PathBuf, path: PathBuf, lock: bool },
-    Fetch { repo_path: PathBuf },
-    Pull { repo_path: PathBuf, rebase: bool },
-    Push { repo_path: PathBuf, branch: String, set_upstream: bool, force_with_lease: bool },
-    CloneRepo { url: String, destination: PathBuf, token: Option<String> },
-    InitRepo { opts: InitRepoOptions },
-    AddLocalRepo { path: PathBuf },
-    PublishRepo { account: GitAccount, repo_path: PathBuf, opts: PublishRepoOptions },
+    RenameWorktree {
+        repo_path: PathBuf,
+        old_path: PathBuf,
+        new_name: String,
+    },
+    DeleteWorktree {
+        repo_path: PathBuf,
+        path: PathBuf,
+        force: bool,
+    },
+    ToggleLockWorktree {
+        repo_path: PathBuf,
+        path: PathBuf,
+        lock: bool,
+    },
+    Fetch {
+        repo_path: PathBuf,
+    },
+    Pull {
+        repo_path: PathBuf,
+        rebase: bool,
+    },
+    Push {
+        repo_path: PathBuf,
+        branch: String,
+        set_upstream: bool,
+        force_with_lease: bool,
+    },
+    CloneRepo {
+        url: String,
+        destination: PathBuf,
+        token: Option<String>,
+    },
+    InitRepo {
+        opts: InitRepoOptions,
+    },
+    AddLocalRepo {
+        path: PathBuf,
+    },
+    PublishRepo {
+        account: GitAccount,
+        repo_path: PathBuf,
+        opts: PublishRepoOptions,
+    },
     SaveRepoSettings {
         repo_path: PathBuf,
         remote_url: String,
@@ -488,13 +699,155 @@ pub enum BgCommand {
         user_email: String,
     },
     DiscoverGitHubAccount,
-    AuthenticateAccount { endpoint: String, token: String, is_enterprise: bool },
-    FetchRemoteRepos { account: GitAccount },
-    FetchPullRequests { account: GitAccount, owner: String, repo: String },
-    FetchCheckRuns { account: GitAccount, owner: String, repo: String, sha: String },
-    RerunWorkflow { account: GitAccount, owner: String, repo: String, run_id: u64, failed_only: bool },
-    FetchAutocomplete { account: GitAccount, owner: String, repo: String },
-    WatchRepo { repo_path: PathBuf },
+    AuthenticateAccount {
+        endpoint: String,
+        token: String,
+        is_enterprise: bool,
+    },
+    FetchRemoteRepos {
+        account: GitAccount,
+    },
+    FetchPullRequests {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+    },
+    FetchCheckRuns {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+        sha: String,
+    },
+    RerunWorkflow {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+        run_id: u64,
+        failed_only: bool,
+    },
+    FetchAutocomplete {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+    },
+    WatchRepo {
+        repo_path: PathBuf,
+    },
+    LoadStashFiles {
+        repo_path: PathBuf,
+        stash_ref: String,
+    },
+    PreviewRebase {
+        repo_path: PathBuf,
+        base_branch: String,
+    },
+    ResolveConflictWith {
+        repo_path: PathBuf,
+        path: String,
+        mode: ConflictResolution,
+    },
+    PruneWorktrees {
+        repo_path: PathBuf,
+    },
+    RewordCommit {
+        repo_path: PathBuf,
+        sha: String,
+        summary: String,
+        description: String,
+    },
+    DropCommit {
+        repo_path: PathBuf,
+        sha: String,
+    },
+    FixupCommit {
+        repo_path: PathBuf,
+        source_sha: String,
+        target_sha: String,
+    },
+    LoadReflog {
+        repo_path: PathBuf,
+    },
+    LoadFileHistory {
+        repo_path: PathBuf,
+        path: String,
+    },
+    LoadConflictPreview {
+        repo_path: PathBuf,
+        path: String,
+    },
+    ListRemotes {
+        repo_path: PathBuf,
+    },
+    AddRemote {
+        repo_path: PathBuf,
+        name: String,
+        url: String,
+    },
+    #[allow(dead_code)]
+    SetRemoteUrl {
+        repo_path: PathBuf,
+        name: String,
+        url: String,
+    },
+    RemoveRemote {
+        repo_path: PathBuf,
+        name: String,
+    },
+    PushTag {
+        repo_path: PathBuf,
+        remote: String,
+        tag: String,
+    },
+    CreatePullRequest {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+        opts: CreatePrOptions,
+    },
+    LoadCommandLogs,
+    ClearCommandLogs,
+    DiscoverOriginAccount,
+    LoginOriginBrowser {
+        hostname: Option<String>,
+    },
+    RerunCheckRun {
+        account: GitAccount,
+        owner: String,
+        repo: String,
+        check_run_id: String,
+    },
+    FetchOriginRepoMeta {
+        account: GitAccount,
+        repo_id: RepoId,
+        owner: String,
+        repo: String,
+    },
+    OriginSyncMirror {
+        account: Option<GitAccount>,
+        repo_path: PathBuf,
+    },
+    OriginPushLocal {
+        account: Option<GitAccount>,
+        repo_path: PathBuf,
+    },
+    OriginRepoDoctor {
+        account: Option<GitAccount>,
+        repo_path: PathBuf,
+    },
+    OriginStackAction {
+        account: Option<GitAccount>,
+        repo_path: PathBuf,
+        subcmd: String,
+    },
+    FetchOpenCodeModels {
+        repo_path: Option<PathBuf>,
+    },
+    GenerateCommitMessage {
+        repo_path: PathBuf,
+        files: Vec<FileChange>,
+        branch: String,
+        model: String,
+    },
 }
 
 /// Events sent back from background worker thread to the Rune UI thread.
@@ -507,6 +860,7 @@ pub enum BgEvent {
         store: PersistedStore,
         editors: Vec<ExternalEditor>,
         shells: Vec<ExternalShell>,
+        warning: Option<String>,
     },
     RepoRefreshed {
         repo_path: PathBuf,
@@ -515,29 +869,88 @@ pub enum BgEvent {
         worktrees: Vec<WorktreeInfo>,
         commits: Vec<Commit>,
         tags: Vec<TagInfo>,
+        remotes: Vec<RemoteInfo>,
         gitignore: String,
         repo_user_name: String,
         repo_user_email: String,
+        last_fetched_epoch: Option<i64>,
     },
-    WorkingDiffLoaded { path: String, diff: FileDiffData },
-    CommitDetailsLoaded { details: CommitDetails },
-    CommitFileDiffLoaded { path: String, diff: FileDiffData },
-    StashFileDiffLoaded { path: String, diff: FileDiffData },
-    MoreCommitsLoaded { commits: Vec<Commit> },
-    SearchCommitsLoaded { commits: Vec<Commit> },
-    BranchCompareLoaded { compare: BranchCompare },
-    MergePreviewLoaded { preview: MergeTreePreview },
-    CommitCreated { undo: UndoCommitInfo },
+    WorkingDiffLoaded {
+        path: String,
+        diff: FileDiffData,
+    },
+    CommitDetailsLoaded {
+        details: CommitDetails,
+    },
+    CommitFileDiffLoaded {
+        path: String,
+        diff: FileDiffData,
+    },
+    StashFileDiffLoaded {
+        path: String,
+        diff: FileDiffData,
+    },
+    MoreCommitsLoaded {
+        commits: Vec<Commit>,
+        has_more: bool,
+    },
+    SearchCommitsLoaded {
+        commits: Vec<Commit>,
+    },
+    BranchCompareLoaded {
+        compare: BranchCompare,
+    },
+    MergePreviewLoaded {
+        preview: MergeTreePreview,
+    },
+    CommitCreated {
+        undo: UndoCommitInfo,
+    },
     Progress(Option<GitProgress>),
     RepoAdded(Repository),
     AccountDiscovered(GitAccount),
     RemoteReposLoaded(Vec<RemoteRepoInfo>),
     PullRequestsLoaded(Vec<PullRequest>),
-    CheckRunsLoaded { sha: String, runs: Vec<CheckRun> },
+    CheckRunsLoaded {
+        sha: String,
+        runs: Vec<CheckRun>,
+    },
     AutocompleteLoaded(Vec<AutocompleteItem>),
-    ActionSucceeded { message: String, refresh: bool },
-    ActionFailed { message: String, push_rejected: bool },
-    FsChanged { repo_path: PathBuf },
+    ActionSucceeded {
+        message: String,
+        refresh: bool,
+    },
+    ActionFailed {
+        message: String,
+        push_rejected: bool,
+    },
+    FsChanged {
+        repo_path: PathBuf,
+    },
+    StashFilesLoaded {
+        stash_ref: String,
+        files: Vec<FileChange>,
+    },
+    ReflogLoaded(Vec<ReflogEntry>),
+    FileHistoryLoaded {
+        path: String,
+        commits: Vec<Commit>,
+    },
+    ConflictPreviewLoaded {
+        path: String,
+        preview: String,
+    },
+    RemotesLoaded(Vec<RemoteInfo>),
+    PullRequestCreated(PullRequest),
+    CommandLogsLoaded(Vec<GitCommandLog>),
+    OriginRepoMetaLoaded {
+        repo_id: RepoId,
+        mirror_status: Option<String>,
+    },
+    OpenCodeModelsLoaded(Vec<OpenCodeModelInfo>),
+    OpenCodeModelsFailed(String),
+    CommitMessageGenerated(GeneratedCommitMessage),
+    CommitMessageFailed(String),
 }
 
 /// Complete mutable application state owned by Rune.
@@ -633,9 +1046,54 @@ pub struct AppState {
     pub repo_user_email_cache: String,
 
     // Background worker channels
-    pub bg_tx: Option<Sender<BgCommand>>,
-    pub bg_rx: Option<Receiver<BgEvent>>,
+    pub bg_tx: Option<Sender<BgRequest>>,
+    pub bg_rx: Option<Receiver<BgReply>>,
     pub fixture_mode: bool,
+
+    // Race protection, native clipboard & revisions
+    pub bootstrapped: bool,
+    pub pending_clipboard: Option<String>,
+    pub next_request_seq: Cell<u64>,
+    pub pending_working_diff_seq: Cell<u64>,
+    pub pending_commit_diff_seq: Cell<u64>,
+    pub pending_stash_diff_seq: Cell<u64>,
+    pub status_revision: u64,
+    pub history_revision: u64,
+
+    // Extended repo, diff, history & overlay state
+    pub remotes: Vec<RemoteInfo>,
+    pub commit_graph: Vec<CommitGraphRow>,
+    pub has_more_commits: bool,
+    pub loading_more_commits: bool,
+    pub history_loading: bool,
+    pub reflog_entries: Vec<ReflogEntry>,
+    pub file_history_commits: Vec<Commit>,
+    pub conflict_preview_path: Option<String>,
+    pub conflict_preview_text: String,
+    pub command_logs: Vec<GitCommandLog>,
+    pub commit_error: Option<String>,
+    pub active_stash_index: usize,
+    pub diff_context_by_file: BTreeMap<String, u32>,
+    pub diff_search_open: bool,
+    pub diff_search: TextEdit,
+    pub diff_search_match_index: usize,
+    pub pr_filter: TextEdit,
+    pub merge_filter: TextEdit,
+    pub palette_query: TextEdit,
+    pub remote_name_input: TextEdit,
+    pub remote_url_input: TextEdit,
+    pub foldout_selected_index: usize,
+    pub autocomplete_in_description: bool,
+    pub collapsed_changes_dirs: BTreeSet<String>,
+    pub collapsed_history_dirs: BTreeSet<String>,
+    pub pending_discard_selection: Option<(FileChange, LineSelection)>,
+
+    // OpenCode read-only commit message generation
+    pub opencode_models: Vec<OpenCodeModelInfo>,
+    pub loading_opencode_models: bool,
+    pub opencode_models_error: Option<String>,
+    pub model_filter: TextEdit,
+    pub generating_commit_message: bool,
 }
 
 impl Default for AppState {
@@ -733,9 +1191,49 @@ impl AppState {
             bg_tx: None,
             bg_rx: None,
             fixture_mode: false,
+            bootstrapped: false,
+            pending_clipboard: None,
+            next_request_seq: Cell::new(1),
+            pending_working_diff_seq: Cell::new(0),
+            pending_commit_diff_seq: Cell::new(0),
+            pending_stash_diff_seq: Cell::new(0),
+            status_revision: 1,
+            history_revision: 1,
+            remotes: Vec::new(),
+            commit_graph: Vec::new(),
+            has_more_commits: false,
+            loading_more_commits: false,
+            history_loading: false,
+            reflog_entries: Vec::new(),
+            file_history_commits: Vec::new(),
+            conflict_preview_path: None,
+            conflict_preview_text: String::new(),
+            command_logs: Vec::new(),
+            commit_error: None,
+            active_stash_index: 0,
+            diff_context_by_file: BTreeMap::new(),
+            diff_search_open: false,
+            diff_search: TextEdit::new(""),
+            diff_search_match_index: 0,
+            pr_filter: TextEdit::new(""),
+            merge_filter: TextEdit::new(""),
+            palette_query: TextEdit::new(""),
+            remote_name_input: TextEdit::new(""),
+            remote_url_input: TextEdit::new(""),
+            foldout_selected_index: 0,
+            autocomplete_in_description: false,
+            collapsed_changes_dirs: BTreeSet::new(),
+            collapsed_history_dirs: BTreeSet::new(),
+            pending_discard_selection: None,
+            opencode_models: Vec::new(),
+            loading_opencode_models: false,
+            opencode_models_error: None,
+            model_filter: TextEdit::new(""),
+            generating_commit_message: false,
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_dark(&self) -> bool {
         match self.store.prefs.theme {
             ThemePreference::Dark => true,
@@ -744,8 +1242,19 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn theme(&self) -> GitTheme {
         GitTheme::for_mode(self.is_dark())
+    }
+
+    /// Resolve the active theme taking the live OS `system_dark` appearance into account.
+    pub fn theme_for(&self, system_dark: bool) -> GitTheme {
+        let dark = match self.store.prefs.theme {
+            ThemePreference::Dark => true,
+            ThemePreference::Light => false,
+            ThemePreference::System => system_dark,
+        };
+        GitTheme::for_mode(dark)
     }
 
     pub fn selected_repo(&self) -> Option<&Repository> {
@@ -764,7 +1273,11 @@ impl AppState {
         self.status
             .current_branch
             .as_deref()
-            .unwrap_or(if self.status.is_detached { "detached HEAD" } else { "main" })
+            .unwrap_or(if self.status.is_detached {
+                "detached HEAD"
+            } else {
+                "main"
+            })
     }
 
     pub fn active_pr(&self) -> Option<&PullRequest> {
@@ -791,10 +1304,70 @@ impl AppState {
     }
 
     pub fn send_bg(&self, cmd: BgCommand) {
-        if let Some(tx) = &self.bg_tx
-            && let Err(err) = tx.send(cmd) {
+        let _ = self.send_bg_tracked(cmd);
+    }
+
+    /// Send a command tagged with the current `repo_generation` and a fresh monotonic sequence id.
+    pub fn send_bg_tracked(&self, cmd: BgCommand) -> u64 {
+        let seq = self.next_request_seq.get();
+        self.next_request_seq.set(seq.wrapping_add(1).max(1));
+        if let Some(tx) = &self.bg_tx {
+            let req = BgRequest {
+                generation: self.repo_generation,
+                seq,
+                cmd,
+            };
+            if let Err(err) = tx.send(req) {
                 tracing::warn!(%err, "worker channel closed");
             }
+        }
+        seq
+    }
+
+    /// Queue `text` for Rune's native non-blocking clipboard (`tx.copy`) on the next poll
+    /// and optionally show a confirmation toast.
+    pub fn copy_text(&mut self, text: impl Into<String>, toast: impl Into<String>) {
+        self.pending_clipboard = Some(text.into());
+        let msg = toast.into();
+        if !msg.is_empty() {
+            self.push_toast(msg, false);
+        }
+    }
+
+    /// Open a target file or repository using the selected editor (and shell for TUI editors).
+    pub fn open_path_in_editor(&mut self, target: &std::path::Path) {
+        let Some(editor) = self.selected_editor().cloned() else {
+            return;
+        };
+        let shell = self.selected_shell().cloned();
+        if let Err(err) = persist::open_in_editor_with_shell(&editor, shell.as_ref(), target) {
+            self.push_toast(format!("Couldn't open {}: {err}", editor.name), true);
+        }
+    }
+
+    /// Recompute the History commit graph layout from `self.commits`.
+    pub fn rebuild_commit_graph(&mut self) {
+        self.commit_graph = history::compute_commit_graph(&self.commits);
+        self.history_revision = self.history_revision.wrapping_add(1);
+    }
+
+    /// Resolve the hosting account matching the currently selected repository's host.
+    pub fn account_for_selected_repo(&self) -> Option<&GitAccount> {
+        match &self.selected_repo()?.host {
+            RepoHost::Origin { host, .. } => self.account_for_origin(host),
+            RepoHost::GitHub {
+                enterprise_host, ..
+            } => self.account_for_host(enterprise_host.as_deref()),
+            RepoHost::Other => None,
+        }
+    }
+
+    /// Preferred context line count for `path` (falls back to `self.diff_context_lines`).
+    pub fn context_lines_for(&self, path: &str) -> u32 {
+        self.diff_context_by_file
+            .get(path)
+            .copied()
+            .unwrap_or(self.diff_context_lines)
     }
 
     pub fn push_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -813,9 +1386,10 @@ impl AppState {
 
     pub fn save_prefs(&self) {
         if !self.fixture_mode
-            && let Err(err) = persist::save_store(&self.store) {
-                tracing::warn!(%err, "failed to save store");
-            }
+            && let Err(err) = persist::save_store(&self.store)
+        {
+            tracing::warn!(%err, "failed to save store");
+        }
     }
 
     pub fn set_tab(&mut self, tab: SidebarTab) {
@@ -832,9 +1406,13 @@ impl AppState {
             self.foldout = Foldout::None;
         } else {
             self.foldout = target;
+            self.foldout_selected_index = 0;
             match target {
                 Foldout::Repositories => self.repo_filter.clear(),
-                Foldout::Branches => self.branch_filter.clear(),
+                Foldout::Branches => {
+                    self.branch_filter.clear();
+                    self.pr_filter.clear();
+                }
                 Foldout::Worktrees => self.worktree_filter.clear(),
                 Foldout::None => {}
             }
@@ -848,6 +1426,10 @@ impl AppState {
         }
         if self.diff_options_open {
             self.diff_options_open = false;
+            return true;
+        }
+        if self.diff_search_open && self.dialog == Dialog::None {
+            self.diff_search_open = false;
             return true;
         }
         if self.dialog != Dialog::None {
@@ -908,6 +1490,27 @@ impl AppState {
         self.merge_preview = None;
         self.history_search_active = None;
         self.banner = Banner::None;
+        self.last_auto_fetch_secs = self.clock_secs;
+        self.remotes.clear();
+        self.commit_graph.clear();
+        self.has_more_commits = false;
+        self.loading_more_commits = false;
+        self.history_loading = !self.fixture_mode;
+        self.reflog_entries.clear();
+        self.file_history_commits.clear();
+        self.conflict_preview_path = None;
+        self.conflict_preview_text.clear();
+        self.commit_error = None;
+        self.generating_commit_message = false;
+        self.active_stash_index = 0;
+        self.diff_context_by_file.clear();
+        self.diff_search_open = false;
+        self.diff_search_match_index = 0;
+        self.collapsed_changes_dirs.clear();
+        self.collapsed_history_dirs.clear();
+        self.pending_discard_selection = None;
+        self.status_revision = self.status_revision.wrapping_add(1);
+        self.history_revision = self.history_revision.wrapping_add(1);
     }
 
     /// Trigger a fast local-only git refresh + fs watcher update (never hits GitHub network).
@@ -923,17 +1526,18 @@ impl AppState {
             self.send_bg(BgCommand::RefreshRepo {
                 repo_path: repo_path.clone(),
                 default_branch,
+                all_branches: self.store.prefs.history_all_branches,
             });
             self.send_bg(BgCommand::WatchRepo { repo_path });
         }
     }
 
-    /// Fetch GitHub PRs and issue/collaborator autocomplete on explicit triggers (repo open / PR tab).
+    /// Fetch GitHub/Origin PRs, autocomplete, and Origin repo metadata on explicit triggers.
     pub fn request_github_metadata(&self) {
         if self.fixture_mode {
             return;
         }
-        if let (Some(acc), Some(repo)) = (self.active_account(), self.selected_repo())
+        if let (Some(acc), Some(repo)) = (self.account_for_selected_repo(), self.selected_repo())
             && let Some((owner, name)) = repo.github_owner_repo()
         {
             self.send_bg(BgCommand::FetchPullRequests {
@@ -946,23 +1550,42 @@ impl AppState {
                 owner: owner.to_string(),
                 repo: name.to_string(),
             });
+            if repo.is_origin() {
+                self.send_bg(BgCommand::FetchOriginRepoMeta {
+                    account: acc.clone(),
+                    repo_id: repo.id.clone(),
+                    owner: owner.to_string(),
+                    repo: name.to_string(),
+                });
+            }
         }
     }
 
-    /// Find an authenticated account whose endpoint matches `enterprise_host` (or GitHub.com).
+    /// Find an authenticated Origin account whose endpoint matches `host` (never returns GitHub).
+    pub fn account_for_origin(&self, host: &str) -> Option<&GitAccount> {
+        let h_low = host.to_ascii_lowercase();
+        self.store
+            .accounts
+            .iter()
+            .find(|a| a.is_origin() && a.endpoint.to_ascii_lowercase().contains(&h_low))
+            .or_else(|| self.store.accounts.iter().find(|a| a.is_origin()))
+    }
+
+    /// Find an authenticated GitHub account whose endpoint matches `enterprise_host` (or GitHub.com).
     pub fn account_for_host(&self, enterprise_host: Option<&str>) -> Option<&GitAccount> {
         if let Some(h) = enterprise_host {
             let h_low = h.to_ascii_lowercase();
-            self.store
-                .accounts
-                .iter()
-                .find(|a| a.is_enterprise && a.endpoint.to_ascii_lowercase().contains(&h_low))
+            self.store.accounts.iter().find(|a| {
+                !a.is_origin()
+                    && a.is_enterprise
+                    && a.endpoint.to_ascii_lowercase().contains(&h_low)
+            })
         } else {
             self.store
                 .accounts
                 .iter()
-                .find(|a| !a.is_enterprise)
-                .or_else(|| self.store.accounts.first())
+                .find(|a| !a.is_origin() && !a.is_enterprise)
+                .or_else(|| self.store.accounts.iter().find(|a| !a.is_origin()))
         }
     }
 
@@ -979,6 +1602,7 @@ impl AppState {
         self.selected_change_paths.clear();
         self.selected_change_paths.insert(path.clone());
         self.diff_context_lines = 3;
+        self.diff_search_match_index = 0;
         if self.fixture_mode {
             return;
         }
@@ -986,24 +1610,35 @@ impl AppState {
             self.active_repo_path(),
             self.status.files.iter().find(|f| f.path == path).cloned(),
         ) {
-            self.send_bg(BgCommand::LoadWorkingDiff {
+            let context_lines = self.context_lines_for(&path);
+            let seq = self.send_bg_tracked(BgCommand::LoadWorkingDiff {
                 repo_path,
                 file,
                 hide_whitespace: self.store.prefs.hide_whitespace_changes,
-                context_lines: self.diff_context_lines,
-                force_large: false,
+                context_lines,
+                force_large: self.force_large_paths.contains(&path),
             });
+            self.pending_working_diff_seq.set(seq);
         }
     }
 
     pub fn select_commit(&mut self, sha: String, additive: bool, range_extend: bool) {
         if range_extend && !self.selected_commit_shas.is_empty() {
             if let (Some(first), Some(target)) = (
-                self.commits.iter().position(|c| c.sha == self.selected_commit_shas[0]),
+                self.commits
+                    .iter()
+                    .position(|c| c.sha == self.selected_commit_shas[0]),
                 self.commits.iter().position(|c| c.sha == sha),
             ) {
-                let (lo, hi) = if first <= target { (first, target) } else { (target, first) };
-                self.selected_commit_shas = self.commits[lo..=hi].iter().map(|c| c.sha.clone()).collect();
+                let (lo, hi) = if first <= target {
+                    (first, target)
+                } else {
+                    (target, first)
+                };
+                self.selected_commit_shas = self.commits[lo..=hi]
+                    .iter()
+                    .map(|c| c.sha.clone())
+                    .collect();
             }
         } else if additive {
             if let Some(pos) = self.selected_commit_shas.iter().position(|s| s == &sha) {
@@ -1027,13 +1662,20 @@ impl AppState {
                 .cloned()
                 .collect();
             if !selected.is_empty() {
-                self.send_bg(BgCommand::LoadCommitDetails { repo_path, commits: selected });
+                self.send_bg(BgCommand::LoadCommitDetails {
+                    repo_path,
+                    commits: selected,
+                });
             }
         }
     }
 
     pub fn selected_file_count(&self) -> usize {
-        self.status.files.iter().filter(|f| !f.selection.is_none()).count()
+        self.status
+            .files
+            .iter()
+            .filter(|f| !f.selection.is_none())
+            .count()
     }
 
     pub fn can_commit(&self) -> bool {
@@ -1046,7 +1688,9 @@ impl AppState {
         if !self.can_commit() {
             return;
         }
-        let Some(repo_path) = self.active_repo_path() else { return };
+        let Some(repo_path) = self.active_repo_path() else {
+            return;
+        };
         let req = CommitRequest {
             summary: self.commit_summary.text.clone(),
             description: self.commit_description.text.clone(),
@@ -1069,6 +1713,7 @@ impl AppState {
             self.push_toast("Committed changes", false);
             return;
         }
+        self.commit_error = None;
         self.send_bg(BgCommand::CreateCommit { repo_path, req });
     }
 
@@ -1077,59 +1722,74 @@ impl AppState {
         let repo_path = self.active_repo_path();
         match action {
             ContextMenuAction::DiscardFile(path) => {
-                self.dialog = Dialog::DiscardChanges { paths: vec![path], discard_all: false };
+                self.dialog = Dialog::DiscardChanges {
+                    paths: vec![path],
+                    discard_all: false,
+                };
             }
             ContextMenuAction::DiscardAllChanges => {
-                self.dialog = Dialog::DiscardChanges { paths: Vec::new(), discard_all: true };
+                self.dialog = Dialog::DiscardChanges {
+                    paths: Vec::new(),
+                    discard_all: true,
+                };
             }
             ContextMenuAction::StashAllChanges => {
                 if let Some(p) = repo_path {
                     let b = self.current_branch_name().to_string();
-                    self.send_bg(BgCommand::StashAll { repo_path: p, branch_name: b });
+                    self.send_bg(BgCommand::StashAll {
+                        repo_path: p,
+                        branch_name: b,
+                    });
                 }
             }
             ContextMenuAction::IgnoreFile(path) => {
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::IgnorePattern { repo_path: p, pattern: path });
+                    self.send_bg(BgCommand::IgnorePattern {
+                        repo_path: p,
+                        pattern: path,
+                    });
                 }
             }
             ContextMenuAction::IgnoreExtension(ext) => {
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::IgnorePattern { repo_path: p, pattern: format!("*.{ext}") });
+                    self.send_bg(BgCommand::IgnorePattern {
+                        repo_path: p,
+                        pattern: format!("*.{ext}"),
+                    });
                 }
             }
             ContextMenuAction::OpenFileInEditor(path) => {
-                if let (Some(p), Some(ed)) = (repo_path, self.selected_editor().cloned())
-                    && let Err(err) = persist::open_in_editor(&ed, &p.join(path)) {
-                        self.push_toast(format!("Open failed: {err}"), true);
-                    }
+                if let Some(p) = repo_path {
+                    self.open_path_in_editor(&p.join(path));
+                }
             }
             ContextMenuAction::RevealFile(path) => {
                 if let Some(p) = repo_path
-                    && let Err(err) = persist::reveal_in_file_manager(&p.join(path)) {
-                        self.push_toast(format!("Reveal failed: {err}"), true);
-                    }
+                    && let Err(err) = persist::reveal_in_file_manager(&p.join(path))
+                {
+                    self.push_toast(format!("Reveal failed: {err}"), true);
+                }
             }
             ContextMenuAction::CopyFilePath(path) => {
                 if let Some(p) = repo_path {
                     let full = p.join(path).to_string_lossy().to_string();
-                    copy_to_clipboard(&full);
-                    self.push_toast("Copied full path", false);
+                    self.copy_text(full, "Copied full path");
                 }
             }
             ContextMenuAction::CopyRelativePath(path) => {
-                copy_to_clipboard(&path);
-                self.push_toast("Copied relative path", false);
+                self.copy_text(path, "Copied relative path");
             }
             ContextMenuAction::IncludeAllFiles => {
                 for f in &mut self.status.files {
                     f.selection = LineSelection::All;
                 }
+                self.status_revision = self.status_revision.wrapping_add(1);
             }
             ContextMenuAction::ExcludeAllFiles => {
                 for f in &mut self.status.files {
                     f.selection = LineSelection::None;
                 }
+                self.status_revision = self.status_revision.wrapping_add(1);
             }
             ContextMenuAction::AmendCommit => {
                 if let Some(first) = self.commits.first().cloned() {
@@ -1176,12 +1836,20 @@ impl AppState {
                 }
             }
             ContextMenuAction::CherryPickCommits(shas) => {
-                self.dialog = Dialog::CherryPick { shas, target_branch: None };
+                self.dialog = Dialog::CherryPick {
+                    shas,
+                    target_branch: None,
+                };
             }
             ContextMenuAction::SquashSelectedCommits => {
                 if self.selected_commit_shas.len() >= 2 {
-                    let target = self.selected_commit_shas.last().cloned().unwrap_or_default();
-                    let sources = self.selected_commit_shas[..self.selected_commit_shas.len() - 1].to_vec();
+                    let target = self
+                        .selected_commit_shas
+                        .last()
+                        .cloned()
+                        .unwrap_or_default();
+                    let sources =
+                        self.selected_commit_shas[..self.selected_commit_shas.len() - 1].to_vec();
                     let combined = self
                         .commits
                         .iter()
@@ -1190,32 +1858,36 @@ impl AppState {
                         .unwrap_or_default();
                     self.modal_field_1.replace_text(combined);
                     self.modal_textarea.clear();
-                    self.dialog = Dialog::SquashCommits { target_sha: target, source_shas: sources };
+                    self.dialog = Dialog::SquashCommits {
+                        target_sha: target,
+                        source_shas: sources,
+                    };
                 }
             }
             ContextMenuAction::CreateBranchFromCommit(sha) => {
                 self.modal_field_1.clear();
-                self.dialog = Dialog::CreateBranch { from_commit: Some(sha), use_default_branch: false };
+                self.dialog = Dialog::CreateBranch {
+                    from_commit: Some(sha),
+                    use_default_branch: false,
+                };
             }
             ContextMenuAction::CreateTagOnCommit(sha) => {
                 self.modal_field_1.clear();
                 self.modal_field_2.clear();
-                self.dialog = Dialog::CreateTag { target_sha: sha };
+                self.dialog = Dialog::CreateTag {
+                    target_sha: sha,
+                    push_to_remote: false,
+                };
             }
             ContextMenuAction::CopyCommitSha(sha) => {
-                copy_to_clipboard(&sha);
-                self.push_toast("Copied commit SHA", false);
+                self.copy_text(sha, "Copied commit SHA");
             }
             ContextMenuAction::ViewCommitOnGitHub(sha) => {
                 if let Some(repo) = self.selected_repo()
-                    && let Some((o, n)) = repo.github_owner_repo() {
-                        let ent = match &repo.host {
-                            RepoHost::GitHub { enterprise_host, .. } => enterprise_host.as_deref(),
-                            RepoHost::Other => None,
-                        };
-                        let url = github::web_commit_url(o, n, &sha, ent);
-                        open_external_url(&url);
-                    }
+                    && let Some(url) = github::web_commit_url_for_host(&repo.host, &sha)
+                {
+                    open_external_url(&url);
+                }
             }
             ContextMenuAction::SwitchBranch(name, is_remote) => {
                 if !self.status.files.is_empty() {
@@ -1239,60 +1911,75 @@ impl AppState {
                 self.dialog = Dialog::RenameBranch { old_name };
             }
             ContextMenuAction::DeleteBranch(branch_name) => {
-                self.dialog = Dialog::DeleteBranch { branch_name, delete_remote: false };
+                self.dialog = Dialog::DeleteBranch {
+                    branch_name,
+                    delete_remote: false,
+                    force: false,
+                };
             }
             ContextMenuAction::MergeBranchIntoCurrent(branch) => {
                 self.merge_preview = None;
+                self.merge_filter.clear();
                 self.dialog = Dialog::MergeOrRebase {
                     mode: MergeDialogMode::Merge,
                     selected_branch: Some(branch.clone()),
                 };
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::PreviewMerge { repo_path: p, source_branch: branch });
+                    self.send_bg(BgCommand::PreviewMerge {
+                        repo_path: p,
+                        source_branch: branch,
+                    });
                 }
             }
             ContextMenuAction::RebaseCurrentOnto(branch) => {
                 self.merge_preview = None;
+                self.merge_filter.clear();
                 self.dialog = Dialog::MergeOrRebase {
                     mode: MergeDialogMode::Rebase,
                     selected_branch: Some(branch.clone()),
                 };
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::PreviewMerge { repo_path: p, source_branch: branch });
+                    self.send_bg(BgCommand::PreviewRebase {
+                        repo_path: p,
+                        base_branch: branch,
+                    });
                 }
             }
             ContextMenuAction::CreateWorktreeForBranch(branch) => {
                 self.clear_modal_fields();
-                self.modal_field_1.replace_text(branch.replace('/', "-"));
-                self.modal_field_2.replace_text(branch);
+                self.modal_field_2.replace_text(branch.clone());
+                self.modal_field_3.replace_text(branch.replace('/', "-"));
                 self.dialog = Dialog::CreateWorktree {
                     repo_id: self.store.selected_repo_id.clone(),
                     create_new_branch: false,
                 };
             }
             ContextMenuAction::OpenRepoInEditor(id) => {
-                if let (Some(r), Some(ed)) = (
-                    self.store.repositories.iter().find(|r| r.id == id),
-                    self.selected_editor().cloned(),
-                )
-                    && let Err(err) = persist::open_in_editor(&ed, &r.path) {
-                        self.push_toast(format!("Open failed: {err}"), true);
-                    }
+                if let Some(path) = self
+                    .store
+                    .repositories
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.path.clone())
+                {
+                    self.open_path_in_editor(&path);
+                }
             }
             ContextMenuAction::OpenRepoInShell(id) => {
                 if let (Some(r), Some(sh)) = (
                     self.store.repositories.iter().find(|r| r.id == id),
                     self.selected_shell().cloned(),
-                )
-                    && let Err(err) = persist::open_in_shell(&sh, &r.path) {
-                        self.push_toast(format!("Open terminal failed: {err}"), true);
-                    }
+                ) && let Err(err) = persist::open_in_shell(&sh, &r.path)
+                {
+                    self.push_toast(format!("Open terminal failed: {err}"), true);
+                }
             }
             ContextMenuAction::RevealRepo(id) => {
                 if let Some(r) = self.store.repositories.iter().find(|r| r.id == id)
-                    && let Err(err) = persist::reveal_in_file_manager(&r.path) {
-                        self.push_toast(format!("Reveal failed: {err}"), true);
-                    }
+                    && let Err(err) = persist::reveal_in_file_manager(&r.path)
+                {
+                    self.push_toast(format!("Reveal failed: {err}"), true);
+                }
             }
             ContextMenuAction::RenameRepoAlias(id) => {
                 let current = self
@@ -1309,9 +1996,31 @@ impl AppState {
                 if self.store.selected_repo_id.as_ref() != Some(&id) {
                     self.select_repository(id);
                 }
-                self.clear_modal_fields();
+                let remote_url = self
+                    .selected_repo()
+                    .and_then(|r| r.remote_url.clone())
+                    .unwrap_or_default();
+                let fork_behavior = self
+                    .selected_repo()
+                    .map(|r| r.fork_behavior)
+                    .unwrap_or_default();
+                self.modal_field_1.replace_text(remote_url);
+                self.modal_field_2
+                    .replace_text(self.repo_user_name_cache.clone());
+                self.modal_field_3
+                    .replace_text(self.repo_user_email_cache.clone());
+                self.modal_textarea
+                    .replace_text(self.repo_gitignore_cache.clone());
+                self.remote_name_input.clear();
+                self.remote_url_input.clear();
                 self.foldout = Foldout::None;
-                self.dialog = Dialog::RepositorySettings { tab: RepoSettingsTab::Remote };
+                if let Some(p) = self.active_repo_path() {
+                    self.send_bg(BgCommand::ListRemotes { repo_path: p });
+                }
+                self.dialog = Dialog::RepositorySettings {
+                    tab: RepoSettingsTab::Remote,
+                    draft_fork_behavior: fork_behavior,
+                };
             }
             ContextMenuAction::NewWorktreeForRepo(id) => {
                 self.clear_modal_fields();
@@ -1332,7 +2041,8 @@ impl AppState {
                     }
                     self.store.repositories.retain(|r| r.id != id);
                     if self.store.selected_repo_id.as_ref() == Some(&id) {
-                        self.store.selected_repo_id = self.store.repositories.first().map(|r| r.id.clone());
+                        self.store.selected_repo_id =
+                            self.store.repositories.first().map(|r| r.id.clone());
                         self.reset_repo_scoped_state();
                     }
                     self.save_prefs();
@@ -1344,11 +2054,28 @@ impl AppState {
                     && let Some(file) = self.status.files.iter().find(|f| f.path == path).cloned()
                 {
                     let selection = file.selection.clone();
-                    self.send_bg(BgCommand::DiscardSelectedLines {
-                        repo_path: p,
-                        file,
-                        selection,
-                    });
+                    if selection.is_none() {
+                        return;
+                    }
+                    let line_count = match &selection {
+                        LineSelection::Partial(set) => set.len(),
+                        LineSelection::All => self
+                            .active_diff
+                            .as_ref()
+                            .map(|d| d.diffable_line_indices().len())
+                            .unwrap_or(1),
+                        LineSelection::None => 0,
+                    };
+                    if self.store.prefs.confirm_discard_changes {
+                        self.pending_discard_selection = Some((file, selection));
+                        self.dialog = Dialog::DiscardSelectedLines { path, line_count };
+                    } else {
+                        self.send_bg(BgCommand::DiscardSelectedLines {
+                            repo_path: p,
+                            file,
+                            selection,
+                        });
+                    }
                 }
             }
             ContextMenuAction::CheckoutPullRequest {
@@ -1369,16 +2096,14 @@ impl AppState {
                 }
             }
             ContextMenuAction::OpenWorktreeInEditor(path) => {
-                if let Some(ed) = self.selected_editor().cloned()
-                    && let Err(err) = persist::open_in_editor(&ed, &path) {
-                        self.push_toast(format!("Open failed: {err}"), true);
-                    }
+                self.open_path_in_editor(&path);
             }
             ContextMenuAction::OpenWorktreeInShell(path) => {
                 if let Some(sh) = self.selected_shell().cloned()
-                    && let Err(err) = persist::open_in_shell(&sh, &path) {
-                        self.push_toast(format!("Open terminal failed: {err}"), true);
-                    }
+                    && let Err(err) = persist::open_in_shell(&sh, &path)
+                {
+                    self.push_toast(format!("Open terminal failed: {err}"), true);
+                }
             }
             ContextMenuAction::RevealWorktree(path) => {
                 if let Err(err) = persist::reveal_in_file_manager(&path) {
@@ -1391,25 +2116,54 @@ impl AppState {
             }
             ContextMenuAction::ToggleLockWorktree(path, lock) => {
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::ToggleLockWorktree { repo_path: p, path, lock });
+                    self.send_bg(BgCommand::ToggleLockWorktree {
+                        repo_path: p,
+                        path,
+                        lock,
+                    });
                 }
             }
             ContextMenuAction::DeleteWorktree(path, name) => {
-                self.dialog = Dialog::DeleteWorktree { path, name, force: false };
+                self.dialog = Dialog::DeleteWorktree {
+                    path,
+                    name,
+                    force: false,
+                };
             }
             ContextMenuAction::FetchOrigin => {
                 if let Some(p) = repo_path {
+                    self.progress = Some(GitProgress {
+                        title: "Fetching origin…".into(),
+                        description: String::new(),
+                        fraction: None,
+                    });
                     self.send_bg(BgCommand::Fetch { repo_path: p });
                 }
             }
             ContextMenuAction::PullOrigin => {
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::Pull { repo_path: p, rebase: false });
+                    self.progress = Some(GitProgress {
+                        title: "Pulling origin…".into(),
+                        description: String::new(),
+                        fraction: None,
+                    });
+                    self.send_bg(BgCommand::Pull {
+                        repo_path: p,
+                        rebase: false,
+                    });
                 }
             }
             ContextMenuAction::PullRebaseOrigin => {
                 if let Some(p) = repo_path {
-                    self.send_bg(BgCommand::Pull { repo_path: p, rebase: true });
+                    self.progress = Some(GitProgress {
+                        title: "Pulling (rebase)…".into(),
+                        description: String::new(),
+                        fraction: None,
+                    });
+                    self.send_bg(BgCommand::Pull {
+                        repo_path: p,
+                        rebase: true,
+                    });
                 }
             }
             ContextMenuAction::ForcePushOrigin => {
@@ -1418,30 +2172,44 @@ impl AppState {
             }
             ContextMenuAction::ViewRepoOnGitHub => {
                 if let Some(repo) = self.selected_repo()
-                    && let Some((o, n)) = repo.github_owner_repo() {
-                        let ent = match &repo.host {
-                            RepoHost::GitHub { enterprise_host, .. } => enterprise_host.as_deref(),
-                            RepoHost::Other => None,
-                        };
-                        open_external_url(&github::web_repo_url(o, n, ent));
-                    }
+                    && let Some(url) = github::web_repo_url_for_host(&repo.host)
+                {
+                    open_external_url(&url);
+                }
             }
             ContextMenuAction::CreateIssueOnGitHub => {
-                if let Some(repo) = self.selected_repo()
-                    && let Some((o, n)) = repo.github_owner_repo() {
-                        let ent = match &repo.host {
-                            RepoHost::GitHub { enterprise_host, .. } => enterprise_host.as_deref(),
-                            RepoHost::Other => None,
-                        };
-                        open_external_url(&github::web_new_issue_url(o, n, ent));
+                if let Some(repo) = self.selected_repo() {
+                    let is_origin = repo.is_origin();
+                    let url = github::web_new_issue_url_for_host(&repo.host);
+                    match url {
+                        Some(url) => open_external_url(&url),
+                        None if is_origin => {
+                            self.push_toast(
+                                "Origin repositories do not have an issue tracker.",
+                                false,
+                            );
+                        }
+                        None => {}
                     }
+                }
             }
             ContextMenuAction::OpenCloneDialog => {
                 self.foldout = Foldout::None;
                 self.modal_field_1.clear();
-                self.modal_field_2.replace_text(self.store.prefs.clone_base_dir.to_string_lossy().to_string());
-                self.dialog = Dialog::CloneRepository { tab: CloneTab::GitHubCom, selected_url: None };
-                if let Some(acc) = self.active_account().cloned() {
+                self.modal_field_2.replace_text(
+                    self.store
+                        .prefs
+                        .clone_base_dir
+                        .to_string_lossy()
+                        .to_string(),
+                );
+                self.clone_filter.clear();
+                self.remote_repos.clear();
+                self.dialog = Dialog::CloneRepository {
+                    tab: CloneTab::GitHubCom,
+                    selected_url: None,
+                };
+                for acc in self.store.accounts.clone() {
                     self.send_bg(BgCommand::FetchRemoteRepos { account: acc });
                 }
             }
@@ -1449,14 +2217,227 @@ impl AppState {
                 self.foldout = Foldout::None;
                 self.modal_field_1.clear();
                 self.modal_field_2.clear();
-                self.modal_field_3.replace_text(self.store.prefs.clone_base_dir.to_string_lossy().to_string());
-                self.dialog = Dialog::CreateRepository { init_readme: true, gitignore_idx: 0, license_idx: 0 };
+                self.modal_field_3.replace_text(
+                    self.store
+                        .prefs
+                        .clone_base_dir
+                        .to_string_lossy()
+                        .to_string(),
+                );
+                self.dialog = Dialog::CreateRepository {
+                    init_readme: true,
+                    gitignore_idx: 0,
+                    license_idx: 0,
+                };
             }
             ContextMenuAction::OpenAddLocalDialog => {
                 self.foldout = Foldout::None;
                 self.modal_field_1.clear();
                 self.dialog = Dialog::AddLocalRepository;
             }
+            ContextMenuAction::DiscardFiles(paths) => {
+                if !paths.is_empty() {
+                    self.dialog = Dialog::DiscardChanges {
+                        paths,
+                        discard_all: false,
+                    };
+                }
+            }
+            ContextMenuAction::ViewFileHistory(path) => {
+                self.file_history_commits.clear();
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::LoadFileHistory {
+                        repo_path: p,
+                        path: path.clone(),
+                    });
+                }
+                self.dialog = Dialog::FileHistory { path };
+            }
+            ContextMenuAction::RewordCommit(sha) => {
+                if let Some(c) = self.commits.iter().find(|c| c.sha == sha).cloned() {
+                    self.modal_field_1.replace_text(c.summary);
+                    self.modal_textarea.replace_text(c.body);
+                    self.dialog = Dialog::RewordCommit {
+                        sha: c.sha,
+                        short_sha: c.short_sha,
+                    };
+                }
+            }
+            ContextMenuAction::DropCommit(sha) => {
+                if let Some(c) = self.commits.iter().find(|c| c.sha == sha).cloned() {
+                    self.dialog = Dialog::DropCommitConfirm {
+                        sha: c.sha,
+                        short_sha: c.short_sha,
+                        summary: c.summary,
+                    };
+                }
+            }
+            ContextMenuAction::FixupCommit {
+                source_sha,
+                target_sha,
+            } => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::FixupCommit {
+                        repo_path: p,
+                        source_sha,
+                        target_sha,
+                    });
+                }
+            }
+            ContextMenuAction::PruneWorktrees => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::PruneWorktrees { repo_path: p });
+                }
+            }
+            ContextMenuAction::OpenCreatePrDialog => {
+                self.foldout = Foldout::None;
+                let base_branch = self
+                    .selected_repo()
+                    .map(|r| r.default_branch.clone())
+                    .unwrap_or_else(|| "main".into());
+                let title = self
+                    .commits
+                    .iter()
+                    .find(|c| c.is_unpushed)
+                    .or_else(|| self.commits.first())
+                    .map(|c| c.summary.clone())
+                    .unwrap_or_else(|| self.current_branch_name().replace(['/', '-', '_'], " "));
+                let body: String = self
+                    .commits
+                    .iter()
+                    .filter(|c| c.is_unpushed)
+                    .take(10)
+                    .map(|c| format!("- {}", c.summary))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let account_idx = self
+                    .account_for_selected_repo()
+                    .and_then(|acc| self.store.accounts.iter().position(|a| a.id == acc.id))
+                    .unwrap_or(0);
+                self.modal_field_1.replace_text(title);
+                self.modal_textarea.replace_text(body);
+                self.dialog = Dialog::CreatePullRequest {
+                    draft: false,
+                    base_branch,
+                    account_idx,
+                    stack_on: None,
+                };
+            }
+            ContextMenuAction::OpenReflog => {
+                self.foldout = Foldout::None;
+                self.reflog_entries.clear();
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::LoadReflog { repo_path: p });
+                }
+                self.dialog = Dialog::Reflog;
+            }
+            ContextMenuAction::OpenCommandLog => {
+                self.foldout = Foldout::None;
+                self.send_bg(BgCommand::LoadCommandLogs);
+                self.dialog = Dialog::CommandLog;
+            }
+            ContextMenuAction::CopyText(text, toast) => {
+                self.copy_text(text, toast);
+            }
+            ContextMenuAction::ResolveConflictWith { path, mode } => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::ResolveConflictWith {
+                        repo_path: p,
+                        path,
+                        mode,
+                    });
+                }
+            }
+            ContextMenuAction::OriginSyncMirror => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::OriginSyncMirror {
+                        account: self.account_for_selected_repo().cloned(),
+                        repo_path: p,
+                    });
+                }
+            }
+            ContextMenuAction::OriginPushLocal => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::OriginPushLocal {
+                        account: self.account_for_selected_repo().cloned(),
+                        repo_path: p,
+                    });
+                }
+            }
+            ContextMenuAction::OriginRepoDoctor => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::OriginRepoDoctor {
+                        account: self.account_for_selected_repo().cloned(),
+                        repo_path: p,
+                    });
+                }
+            }
+            ContextMenuAction::OriginStackAction(subcmd) => {
+                if let Some(p) = repo_path {
+                    self.send_bg(BgCommand::OriginStackAction {
+                        account: self.account_for_selected_repo().cloned(),
+                        repo_path: p,
+                        subcmd: subcmd.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Fetch the available read-only chat models from the local OpenCode service.
+    pub fn request_opencode_models(&mut self) {
+        if self.fixture_mode || self.loading_opencode_models {
+            return;
+        }
+        self.loading_opencode_models = true;
+        self.opencode_models_error = None;
+        self.send_bg(BgCommand::FetchOpenCodeModels {
+            repo_path: self.active_repo_path(),
+        });
+    }
+
+    /// Request a stateless, read-only commit message from OpenCode for the currently selected files/lines.
+    pub fn trigger_generate_commit_message(&mut self) {
+        if self.generating_commit_message || self.selected_file_count() == 0 {
+            return;
+        }
+        self.commit_error = None;
+        if self.fixture_mode {
+            self.commit_summary
+                .replace_text("Highlight inline word diffs in virtual rows".to_string());
+            self.commit_description.replace_text(
+                "Compute UTF-8 safe word ranges in diff_view and tint added/removed tokens."
+                    .to_string(),
+            );
+            return;
+        }
+        let Some(repo_path) = self.active_repo_path() else {
+            return;
+        };
+        let model = if self.store.prefs.opencode_model.trim().is_empty() {
+            DEFAULT_OPENCODE_MODEL.to_string()
+        } else {
+            self.store.prefs.opencode_model.clone()
+        };
+        self.generating_commit_message = true;
+        self.send_bg(BgCommand::GenerateCommitMessage {
+            repo_path,
+            files: self.status.files.clone(),
+            branch: self.current_branch_name().to_string(),
+            model,
+        });
+    }
+
+    /// Open the global `⌘K` Command Palette (or toggle it closed if already open).
+    pub fn toggle_command_palette(&mut self) {
+        self.context_menu = None;
+        self.diff_options_open = false;
+        self.foldout = Foldout::None;
+        if matches!(self.dialog, Dialog::CommandPalette { .. }) {
+            self.dialog = Dialog::None;
+        } else {
+            self.palette_query.clear();
+            self.dialog = Dialog::CommandPalette { selected_index: 0 };
         }
     }
 
@@ -1465,21 +2446,109 @@ impl AppState {
     #[allow(clippy::single_range_in_vec_init)]
     pub fn load_demo_fixture(&mut self, dark: bool) {
         self.fixture_mode = true;
-        self.store.prefs.theme = if dark { ThemePreference::Dark } else { ThemePreference::Light };
+        self.store.prefs.theme = if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
         self.store.prefs.git_user_name = "Alex Chen".into();
         self.store.prefs.git_user_email = "alex@example.com".into();
         self.repo_user_name_cache = "Alex Chen".into();
         self.repo_user_email_cache = "alex@example.com".into();
-        self.store.accounts = vec![GitAccount {
-            id: "1".into(),
-            login: "alexchen".into(),
-            name: "Alex Chen".into(),
-            email: "alex@example.com".into(),
-            endpoint: "https://api.github.com".into(),
-            avatar_url: None,
-            token: String::new(),
-            is_enterprise: false,
-        }];
+        self.store.accounts = vec![
+            GitAccount {
+                id: "1".into(),
+                login: "alexchen".into(),
+                name: "Alex Chen".into(),
+                email: "alex@example.com".into(),
+                endpoint: "https://api.github.com".into(),
+                avatar_url: None,
+                token: String::new(),
+                is_enterprise: false,
+                forge: ForgeKind::GitHub,
+            },
+            GitAccount {
+                id: "origin:user_demo".into(),
+                login: "alexchen".into(),
+                name: "Alex Chen".into(),
+                email: "alex@example.com".into(),
+                endpoint: "https://origin.cursor.com".into(),
+                avatar_url: None,
+                token: String::new(),
+                is_enterprise: false,
+                forge: ForgeKind::Origin,
+            },
+        ];
+        self.remote_repos = vec![
+            RemoteRepoInfo {
+                full_name: "R44VC0RP/graft".into(),
+                owner: "R44VC0RP".into(),
+                name: "graft".into(),
+                description: Some("A Git client in the shape of GitHub Desktop.".into()),
+                clone_url: "https://github.com/R44VC0RP/graft.git".into(),
+                ssh_url: "git@github.com:R44VC0RP/graft.git".into(),
+                html_url: "https://github.com/R44VC0RP/graft".into(),
+                is_private: false,
+                is_fork: false,
+                default_branch: "main".into(),
+                updated_at: "2026-12-01T09:00:00Z".into(),
+                is_enterprise: false,
+                account_id: "1".into(),
+                forge: ForgeKind::GitHub,
+                mirror_status: None,
+            },
+            RemoteRepoInfo {
+                full_name: "alexchen/weekend-project".into(),
+                owner: "alexchen".into(),
+                name: "weekend-project".into(),
+                description: Some("Renames screenshots after what is in them.".into()),
+                clone_url: "https://github.com/alexchen/weekend-project.git".into(),
+                ssh_url: "git@github.com:alexchen/weekend-project.git".into(),
+                html_url: "https://github.com/alexchen/weekend-project".into(),
+                is_private: false,
+                is_fork: false,
+                default_branch: "main".into(),
+                updated_at: "2026-12-02T14:00:00Z".into(),
+                is_enterprise: false,
+                account_id: "1".into(),
+                forge: ForgeKind::GitHub,
+                mirror_status: None,
+            },
+            RemoteRepoInfo {
+                full_name: "acme/checkout".into(),
+                owner: "acme".into(),
+                name: "checkout".into(),
+                description: Some("Payments and checkout service hosted on Origin.".into()),
+                clone_url: "https://origin.cursor.com/acme/checkout.git".into(),
+                ssh_url: "git@origin.cursor.com:acme/checkout.git".into(),
+                html_url: "https://cursor.com/codebase/acme/checkout".into(),
+                is_private: true,
+                is_fork: false,
+                default_branch: "main".into(),
+                updated_at: "2026-12-10T11:30:00Z".into(),
+                is_enterprise: false,
+                account_id: "origin:user_demo".into(),
+                forge: ForgeKind::Origin,
+                mirror_status: Some("no-mirror".into()),
+            },
+            RemoteRepoInfo {
+                full_name: "acme/web-mirror".into(),
+                owner: "acme".into(),
+                name: "web-mirror".into(),
+                description: Some("Inbound GitHub mirror tracked on Origin.".into()),
+                clone_url: "https://origin.cursor.com/acme/web-mirror.git".into(),
+                ssh_url: "git@origin.cursor.com:acme/web-mirror.git".into(),
+                html_url: "https://cursor.com/codebase/acme/web-mirror".into(),
+                is_private: true,
+                is_fork: false,
+                default_branch: "main".into(),
+                updated_at: "2026-12-12T08:15:00Z".into(),
+                is_enterprise: false,
+                account_id: "origin:user_demo".into(),
+                forge: ForgeKind::Origin,
+                mirror_status: Some("inbound".into()),
+            },
+        ];
         let repo_id = RepoId("R44VC0RP/graft".into());
         self.store.repositories = vec![
             Repository {
@@ -1505,6 +2574,7 @@ impl AppState {
                 cached_branch: "feat/virtual-diff-gutter".into(),
                 cached_ahead: 2,
                 cached_behind: 0,
+                origin_mirror_status: None,
             },
             Repository {
                 id: RepoId("anomalyco/rune".into()),
@@ -1529,6 +2599,32 @@ impl AppState {
                 cached_branch: "dev".into(),
                 cached_ahead: 0,
                 cached_behind: 3,
+                origin_mirror_status: None,
+            },
+            Repository {
+                id: RepoId("origin:origin.cursor.com/acme/checkout".into()),
+                path: PathBuf::from("/workspace/checkout"),
+                name: "checkout".into(),
+                alias: None,
+                host: RepoHost::Origin {
+                    owner: "acme".into(),
+                    name: "checkout".into(),
+                    host: "origin.cursor.com".into(),
+                },
+                remote_url: Some("https://origin.cursor.com/acme/checkout.git".into()),
+                is_private: true,
+                is_fork: false,
+                parent_full_name: None,
+                fork_behavior: ForkBehavior::ContributeToParent,
+                default_branch: "main".into(),
+                missing: false,
+                last_opened_epoch: 1796120000,
+                last_fetched_epoch: Some(1796119000),
+                cached_dirty: false,
+                cached_branch: "main".into(),
+                cached_ahead: 1,
+                cached_behind: 0,
+                origin_mirror_status: Some("no-mirror".into()),
             },
             Repository {
                 id: RepoId("local/sandbox".into()),
@@ -1549,6 +2645,7 @@ impl AppState {
                 cached_branch: "main".into(),
                 cached_ahead: 0,
                 cached_behind: 0,
+                origin_mirror_status: None,
             },
         ];
         self.store.selected_repo_id = Some(repo_id);
@@ -1564,29 +2661,55 @@ impl AppState {
             is_detached: false,
             is_unborn: false,
             upstream: Some("origin/feat/virtual-diff-gutter".into()),
-            ahead_behind: AheadBehind { ahead: 2, behind: 0 },
+            ahead_behind: AheadBehind {
+                ahead: 2,
+                behind: 0,
+            },
             repo_path: PathBuf::from("/workspace/graft"),
             operation: RepoOperationState::None,
             has_stash_for_branch: true,
-            stashes: vec![StashEntry {
-                index: 0,
-                ref_name: "stash@{0}".into(),
-                branch_name: "feat/virtual-diff-gutter".into(),
-                message: "WIP on feat/virtual-diff-gutter: experimental gutter drag".into(),
-                timestamp: 1796138000,
-                files: vec![FileChange {
-                    path: "apps/desktop/src/theme.rs".into(),
-                    old_path: None,
-                    status: FileStatusKind::Modified,
-                    staged_status: None,
-                    unstaged_status: Some('M'),
-                    is_submodule: false,
-                    conflict_markers: 0,
-                    additions: 14,
-                    deletions: 3,
-                    selection: LineSelection::All,
-                }],
-            }],
+            stashes: vec![
+                StashEntry {
+                    index: 0,
+                    ref_name: "stash@{0}".into(),
+                    branch_name: "feat/virtual-diff-gutter".into(),
+                    message: "WIP on feat/virtual-diff-gutter: experimental gutter drag".into(),
+                    timestamp: 1796138000,
+                    files: vec![FileChange {
+                        path: "apps/desktop/src/theme.rs".into(),
+                        old_path: None,
+                        status: FileStatusKind::Modified,
+                        staged_status: None,
+                        unstaged_status: Some('M'),
+                        is_submodule: false,
+                        conflict_markers: 0,
+                        additions: 14,
+                        deletions: 3,
+                        selection: LineSelection::All,
+                    }],
+                    files_loaded: true,
+                },
+                StashEntry {
+                    index: 1,
+                    ref_name: "stash@{1}".into(),
+                    branch_name: "main".into(),
+                    message: "WIP on main: tweak split diff divider contrast".into(),
+                    timestamp: 1796115000,
+                    files: vec![FileChange {
+                        path: "apps/desktop/src/diff_view.rs".into(),
+                        old_path: None,
+                        status: FileStatusKind::Modified,
+                        staged_status: None,
+                        unstaged_status: Some('M'),
+                        is_submodule: false,
+                        conflict_markers: 0,
+                        additions: 4,
+                        deletions: 2,
+                        selection: LineSelection::All,
+                    }],
+                    files_loaded: true,
+                },
+            ],
             files: vec![
                 FileChange {
                     path: "apps/desktop/src/diff_view.rs".into(),
@@ -1691,7 +2814,10 @@ impl AppState {
                 tip_author: "Alex Chen".into(),
                 is_head: false,
                 is_default: true,
-                ahead_behind: Some(AheadBehind { ahead: 0, behind: 0 }),
+                ahead_behind: Some(AheadBehind {
+                    ahead: 0,
+                    behind: 0,
+                }),
             },
             Branch {
                 name: "feat/virtual-diff-gutter".into(),
@@ -1703,7 +2829,10 @@ impl AppState {
                 tip_author: "Alex Chen".into(),
                 is_head: true,
                 is_default: false,
-                ahead_behind: Some(AheadBehind { ahead: 2, behind: 0 }),
+                ahead_behind: Some(AheadBehind {
+                    ahead: 2,
+                    behind: 0,
+                }),
             },
             Branch {
                 name: "fix/windows-crlf".into(),
@@ -1734,7 +2863,8 @@ impl AppState {
         self.pull_requests = vec![
             PullRequest {
                 number: 42,
-                title: "Add interactive line- and hunk-level partial staging in virtual diff".into(),
+                title: "Add interactive line- and hunk-level partial staging in virtual diff"
+                    .into(),
                 body: "Implements click/drag gutter selection and partial patch staging.".into(),
                 author_login: "alexchen".into(),
                 head_ref: "feat/virtual-diff-gutter".into(),
@@ -1755,6 +2885,8 @@ impl AppState {
                         details_url: None,
                         duration_secs: Some(48),
                         workflow_run_id: Some(901),
+                        external_id: None,
+                        is_rerequestable: false,
                     },
                     CheckRun {
                         id: 2,
@@ -1765,8 +2897,11 @@ impl AppState {
                         details_url: None,
                         duration_secs: Some(19),
                         workflow_run_id: Some(901),
+                        external_id: None,
+                        is_rerequestable: false,
                     },
                 ],
+                stack_parent_number: None,
             },
             PullRequest {
                 number: 41,
@@ -1782,6 +2917,7 @@ impl AppState {
                 updated_at: "2 hours ago".into(),
                 ci_status: Some(CheckStatus::Pending),
                 checks: Vec::new(),
+                stack_parent_number: None,
             },
         ];
 
@@ -1792,7 +2928,8 @@ impl AppState {
                 parent_shas: vec!["7e21bb0011223344556677889900aabbccddeeff".into()],
                 summary: "Add word-level intra-line diff highlights in virtual rows".into(),
                 body: "Computes exact UTF-8 byte ranges with similar::TextDiff::from_words
-so modified tokens highlight smoothly inside syntax-colored lines.".into(),
+so modified tokens highlight smoothly inside syntax-colored lines."
+                    .into(),
                 author_name: "Alex Chen".into(),
                 author_email: "alex@example.com".into(),
                 author_timestamp: 1796140400,
@@ -1805,30 +2942,71 @@ so modified tokens highlight smoothly inside syntax-colored lines.".into(),
                     username: Some("samrivera".into()),
                 }],
                 tags: vec!["v0.2.0-beta".into()],
+                refs: vec!["HEAD -> feat/virtual-diff-gutter".into()],
                 is_unpushed: true,
             },
             Commit {
                 sha: "7e21bb0011223344556677889900aabbccddeeff".into(),
                 short_sha: "7e21bb0".into(),
+                parent_shas: vec![
+                    "5d10aa0011223344556677889900aabbccddeeff".into(),
+                    "9e771aa000000000000000000000000000000001".into(),
+                ],
+                summary: "Merge branch 'feat/image-swipe' into feat/virtual-diff-gutter".into(),
+                body: String::new(),
+                author_name: "Alex Chen".into(),
+                author_email: "alex@example.com".into(),
+                author_timestamp: 1796137000,
+                committer_name: "Alex Chen".into(),
+                committer_email: "alex@example.com".into(),
+                committer_timestamp: 1796137000,
+                co_authors: Vec::new(),
+                tags: Vec::new(),
+                refs: Vec::new(),
+                is_unpushed: true,
+            },
+            Commit {
+                sha: "9e771aa000000000000000000000000000000001".into(),
+                short_sha: "9e771aa".into(),
+                parent_shas: vec!["1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d".into()],
+                summary: "Image diff swipe & onion-skin overlay shaders".into(),
+                body: String::new(),
+                author_name: "Sam Rivera".into(),
+                author_email: "sam@example.com".into(),
+                author_timestamp: 1796132000,
+                committer_name: "Sam Rivera".into(),
+                committer_email: "sam@example.com".into(),
+                committer_timestamp: 1796132000,
+                co_authors: Vec::new(),
+                tags: Vec::new(),
+                refs: vec!["origin/feat/image-swipe".into()],
+                is_unpushed: false,
+            },
+            Commit {
+                sha: "5d10aa0011223344556677889900aabbccddeeff".into(),
+                short_sha: "5d10aa0".into(),
                 parent_shas: vec!["1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d".into()],
                 summary: "Wire git worktree list, create, rename and lock in toolbar".into(),
                 body: String::new(),
                 author_name: "Alex Chen".into(),
                 author_email: "alex@example.com".into(),
-                author_timestamp: 1796135000,
+                author_timestamp: 1796130000,
                 committer_name: "Alex Chen".into(),
                 committer_email: "alex@example.com".into(),
-                committer_timestamp: 1796135000,
+                committer_timestamp: 1796130000,
                 co_authors: Vec::new(),
                 tags: Vec::new(),
-                is_unpushed: true,
+                refs: vec!["main".into(), "origin/main".into()],
+                is_unpushed: false,
             },
             Commit {
                 sha: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d".into(),
                 short_sha: "1a2b3c4".into(),
                 parent_shas: Vec::new(),
                 summary: "Initial Rune shell mirroring GitHub Desktop 3.6.3 layout".into(),
-                body: "Sets up 50px toolbar, 29px Changes/History tabs, and Primer dark/light themes.".into(),
+                body:
+                    "Sets up 50px toolbar, 29px Changes/History tabs, and Primer dark/light themes."
+                        .into(),
                 author_name: "Alex Chen".into(),
                 author_email: "alex@example.com".into(),
                 author_timestamp: 1796120000,
@@ -1837,12 +3015,79 @@ so modified tokens highlight smoothly inside syntax-colored lines.".into(),
                 committer_timestamp: 1796120000,
                 co_authors: Vec::new(),
                 tags: vec!["v0.1.0".into()],
+                refs: Vec::new(),
                 is_unpushed: false,
             },
         ];
+        self.remotes = vec![RemoteInfo {
+            name: "origin".into(),
+            fetch_url: "https://github.com/R44VC0RP/graft.git".into(),
+            push_url: "https://github.com/R44VC0RP/graft.git".into(),
+        }];
+        self.reflog_entries = vec![
+            ReflogEntry {
+                selector: "HEAD@{0}".into(),
+                sha: self.commits[0].sha.clone(),
+                short_sha: "8f3a12c".into(),
+                action: "commit".into(),
+                message: "Add word-level intra-line diff highlights in virtual rows".into(),
+                timestamp: 1796140400,
+            },
+            ReflogEntry {
+                selector: "HEAD@{1}".into(),
+                sha: self.commits[1].sha.clone(),
+                short_sha: "7e21bb0".into(),
+                action: "merge feat/image-swipe".into(),
+                message: "Merge made by the 'ort' strategy.".into(),
+                timestamp: 1796137000,
+            },
+            ReflogEntry {
+                selector: "HEAD@{2}".into(),
+                sha: self.commits[3].sha.clone(),
+                short_sha: "5d10aa0".into(),
+                action: "checkout".into(),
+                message: "moving from main to feat/virtual-diff-gutter".into(),
+                timestamp: 1796130100,
+            },
+        ];
+        self.command_logs = vec![
+            GitCommandLog {
+                id: 3,
+                command: "git status --porcelain=v2 -z --branch --untracked-files=all".into(),
+                repo_name: "graft".into(),
+                exit_code: 0,
+                duration_ms: 6,
+                stderr: String::new(),
+                stdout_preview: "# branch.head feat/virtual-diff-gutter".into(),
+                timestamp_epoch: 1796140800,
+            },
+            GitCommandLog {
+                id: 2,
+                command: "git diff --no-color --no-ext-diff -U3 -- apps/desktop/src/diff_view.rs"
+                    .into(),
+                repo_name: "graft".into(),
+                exit_code: 0,
+                duration_ms: 4,
+                stderr: String::new(),
+                stdout_preview: "@@ -38,9 +38,12 @@ fn render_diff_row(".into(),
+                timestamp_epoch: 1796140799,
+            },
+            GitCommandLog {
+                id: 1,
+                command: "git fetch origin --prune".into(),
+                repo_name: "graft".into(),
+                exit_code: 0,
+                duration_ms: 312,
+                stderr: String::new(),
+                stdout_preview: String::new(),
+                timestamp_epoch: 1796140700,
+            },
+        ];
+        self.rebuild_commit_graph();
 
         self.active_change_path = Some("apps/desktop/src/diff_view.rs".into());
-        self.selected_change_paths.insert("apps/desktop/src/diff_view.rs".into());
+        self.selected_change_paths
+            .insert("apps/desktop/src/diff_view.rs".into());
         self.selected_commit_shas = vec![self.commits[0].sha.clone()];
         self.commit_details = Some(CommitDetails {
             commits: vec![self.commits[0].clone()],
@@ -1900,6 +3145,7 @@ so modified tokens highlight smoothly inside syntax-colored lines.".into(),
             co_authors: self.commits[0].co_authors.clone(),
             timestamp: self.commits[0].author_timestamp,
         });
-        self.commit_summary.replace_text("Wire interactive partial line staging in gutter");
+        self.commit_summary
+            .replace_text("Wire interactive partial line staging in gutter");
     }
 }

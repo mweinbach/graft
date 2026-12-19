@@ -26,9 +26,9 @@ git-core = { path = "../crates/git-core" }
 # The app's own Rune rev, without its window-only features (file dialogs, Metal, D-Bus,
 # accessibility adapters) and without Rune's embedded fonts: the app brings its own
 # (rune-theme-opencode's Inter and IBM Plex Mono, as natively).
-rune = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c", default-features = false }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c", features = ["syntax"] }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4d2daae0d6980bb6e8554fdf6c902ae875ad85f6", default-features = false, features = ["animated", "full-runtime", "gif", "icons", "jpeg", "json", "layer-effects", "partial-damage", "png", "retained-paint", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "web-browser", "webp"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4d2daae0d6980bb6e8554fdf6c902ae875ad85f6", default-features = false, features = ["syntax"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "4d2daae0d6980bb6e8554fdf6c902ae875ad85f6" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "3"
@@ -49,13 +49,3 @@ notify = "8"
 
 # A crate of its own, not the app's.
 [workspace]
-
-# Rune's patched crates at the same rev, as the app's own Cargo.toml has them.
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "1f3a963069563315d5488fd8d3c26270d870f40c" }

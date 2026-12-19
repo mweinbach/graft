@@ -26,7 +26,10 @@ thread_local! {
 #[wasm_bindgen(start)]
 pub fn start() {
     let window = web_sys::window();
-    let embedded = window.as_ref().and_then(|w| w.location().search().ok()).is_some_and(|q| q.contains("embed"));
+    let embedded = window
+        .as_ref()
+        .and_then(|w| w.location().search().ok())
+        .is_some_and(|q| q.contains("embed"));
     EMBEDDED.set(embedded);
     let spec = rune::AppSpec::<AppState> {
         min_size: Some(MIN_SIZE),
@@ -71,7 +74,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // pixels, the window's points before any zoom.
     let _ = cx.layout_size("window");
     if let Some((w, h)) = canvas_size() {
-        let zoom = if EMBEDDED.get() { (w / SIZE.0).min(h / SIZE.1) } else { (w / MIN_SIZE.0).min(h / MIN_SIZE.1).min(1.0) };
+        let zoom = if EMBEDDED.get() {
+            (w / SIZE.0).min(h / SIZE.1)
+        } else {
+            (w / MIN_SIZE.0).min(h / MIN_SIZE.1).min(1.0)
+        };
         cx.zoom(zoom);
     }
     crate::view(s, cx)
@@ -84,7 +91,9 @@ fn canvas_size() -> Option<(f32, f32)> {
 }
 
 fn dark_query() -> Option<web_sys::MediaQueryList> {
-    web_sys::window()?.match_media("(prefers-color-scheme: dark)").ok()?
+    web_sys::window()?
+        .match_media("(prefers-color-scheme: dark)")
+        .ok()?
 }
 
 fn prefers_dark() -> bool {
@@ -94,10 +103,12 @@ fn prefers_dark() -> bool {
 /// Graft's System appearance is the page's, and switches with it.
 fn follow_appearance() {
     let Some(query) = dark_query() else { return };
-    let changed = Closure::<dyn Fn(web_sys::MediaQueryListEvent)>::new(|event: web_sys::MediaQueryListEvent| {
-        let dark = event.matches();
-        update(move |s| s.system_dark = dark);
-    });
+    let changed = Closure::<dyn Fn(web_sys::MediaQueryListEvent)>::new(
+        |event: web_sys::MediaQueryListEvent| {
+            let dark = event.matches();
+            update(move |s| s.system_dark = dark);
+        },
+    );
     _ = query.add_event_listener_with_callback("change", changed.as_ref().unchecked_ref());
     // It listens for as long as the page shows the app.
     changed.forget();
@@ -121,7 +132,9 @@ fn say(message: &'static str) {
 
 /// Copy and Copy SHA: the page's clipboard. A frame the page didn't allow it says so.
 pub fn copy_to_clipboard(text: &str) {
-    let Some(window) = web_sys::window() else { return };
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     let written = window.navigator().clipboard().write_text(text);
     wasm_bindgen_futures::spawn_local(async move {
         if wasm_bindgen_futures::JsFuture::from(written).await.is_err() {
@@ -138,7 +151,11 @@ pub fn open_external_url(_url: &str) {
 
 /// Shortcuts read as the visitor's keyboard writes them: ⌘ on Apple's, Ctrl elsewhere.
 pub fn apple() -> bool {
-    let Some(navigator) = web_sys::window().map(|w| w.navigator()) else { return false };
+    let Some(navigator) = web_sys::window().map(|w| w.navigator()) else {
+        return false;
+    };
     let platform = navigator.platform().unwrap_or_default();
-    ["Mac", "iPhone", "iPad"].iter().any(|name| platform.contains(name))
+    ["Mac", "iPhone", "iPad"]
+        .iter()
+        .any(|name| platform.contains(name))
 }

@@ -1,0 +1,9 @@
+[dev]
+bin = "graft"
+package = "graft"
+features = []
+patch = ["apps/desktop/src/**/*.rs"]
+
+[bundle]
+name = "Graft"
+identifier = "dev.vogel.graft"

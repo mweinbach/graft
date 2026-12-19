@@ -11,9 +11,15 @@ pub mod github;
 mod github_links;
 pub mod history;
 pub mod model;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod opencode;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod origin;
 #[cfg_attr(target_arch = "wasm32", path = "persist_web.rs")]
 pub mod persist;
 pub mod remote_ops;
 pub mod status;
+#[cfg(test)]
+mod tests;
 
 pub use model::*;

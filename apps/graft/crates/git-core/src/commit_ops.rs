@@ -11,64 +11,77 @@ use crate::diff;
 use crate::git_exec;
 use crate::model::{
     CoAuthor, CommitRequest, ConflictFile, FileChange, FileStatusKind, GitError, LineSelection,
-    ResetMode, Result, StashEntry, TagInfo, UndoCommitInfo,
+    ReflogEntry, ResetMode, Result, StashEntry, TagInfo, UndoCommitInfo,
 };
 
 /// Stage selected files/lines (handling partial line selections!) and create or amend a commit.
 pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommitInfo> {
-    if head_exists(repo_path)? {
-        git_exec::run_git(
+    let saved_tree = save_index_tree(repo_path);
+    let commit_result = (|| -> Result<UndoCommitInfo> {
+        if head_exists(repo_path)? {
+            git_exec::run_git(
+                repo_path,
+                &["reset", "-q", "HEAD"],
+                git_exec::DEFAULT_TIMEOUT,
+            )?;
+        }
+
+        for file in &req.files {
+            stage_file(repo_path, file)?;
+        }
+
+        let message = format_message(&req.summary, &req.description, &req.co_authors);
+        let mut args = vec!["commit"];
+        if req.amend {
+            args.push("--amend");
+        }
+        args.extend_from_slice(&["-F", "-"]);
+        let output = git_exec::run_git_with_stdin_env(
             repo_path,
-            &["reset", "-q", "HEAD"],
+            &args,
+            Some(message.as_bytes()),
+            &[],
             git_exec::DEFAULT_TIMEOUT,
         )?;
+        ensure_success(repo_path, &args, output)?;
+
+        let output = git_exec::run_git(
+            repo_path,
+            &["log", "-1", "--format=%H%x1f%h%x1f%at"],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+        let stdout = output.stdout_str();
+        let mut fields = stdout.trim().split('\x1f');
+        let (Some(sha), Some(short_sha), Some(timestamp)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(GitError::InvalidInput(
+                "missing commit metadata after commit".into(),
+            ));
+        };
+        let timestamp = timestamp
+            .parse::<i64>()
+            .map_err(|_| GitError::InvalidInput(format!("invalid commit timestamp: {timestamp}")))?;
+
+        Ok(UndoCommitInfo {
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            summary: req.summary.trim().to_string(),
+            body: req.description.trim().to_string(),
+            co_authors: req.co_authors.clone(),
+            timestamp,
+        })
+    })();
+
+    if commit_result.is_err()
+        && let Some(tree) = saved_tree.as_deref()
+        && let Err(restore_err) =
+            git_exec::run_git_allow_fail(repo_path, &["read-tree", tree], git_exec::DEFAULT_TIMEOUT)
+    {
+        tracing::warn!(%restore_err, "failed to restore git index after failed commit");
     }
 
-    for file in &req.files {
-        stage_file(repo_path, file)?;
-    }
-
-    let message = format_message(&req.summary, &req.description, &req.co_authors);
-    let mut args = vec!["commit"];
-    if req.amend {
-        args.push("--amend");
-    }
-    args.extend_from_slice(&["-F", "-"]);
-    let output = git_exec::run_git_with_stdin_env(
-        repo_path,
-        &args,
-        Some(message.as_bytes()),
-        &[],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
-    ensure_success(repo_path, &args, output)?;
-
-    let output = git_exec::run_git(
-        repo_path,
-        &["log", "-1", "--format=%H%x1f%h%x1f%at"],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
-    let stdout = output.stdout_str();
-    let mut fields = stdout.trim().split('\x1f');
-    let (Some(sha), Some(short_sha), Some(timestamp)) =
-        (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(GitError::InvalidInput(
-            "missing commit metadata after commit".into(),
-        ));
-    };
-    let timestamp = timestamp
-        .parse::<i64>()
-        .map_err(|_| GitError::InvalidInput(format!("invalid commit timestamp: {timestamp}")))?;
-
-    Ok(UndoCommitInfo {
-        sha: sha.to_string(),
-        short_sha: short_sha.to_string(),
-        summary: req.summary.trim().to_string(),
-        body: req.description.trim().to_string(),
-        co_authors: req.co_authors.clone(),
-        timestamp,
-    })
+    commit_result
 }
 
 /// Undo the most recent local commit (`git reset --soft HEAD~1`), preserving working tree.
@@ -85,6 +98,16 @@ pub fn undo_last_commit(repo_path: &Path) -> Result<()> {
             git_exec::DEFAULT_TIMEOUT,
         )?;
     } else {
+        let sym = git_exec::run_git_allow_fail(
+            repo_path,
+            &["symbolic-ref", "-q", "HEAD"],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+        if sym.exit_code != 0 {
+            return Err(GitError::InvalidInput(
+                "Cannot undo the root commit on a detached HEAD".into(),
+            ));
+        }
         git_exec::run_git(
             repo_path,
             &["update-ref", "-d", "HEAD"],
@@ -96,6 +119,7 @@ pub fn undo_last_commit(repo_path: &Path) -> Result<()> {
 
 /// Revert a specific commit SHA (`git revert`).
 pub fn revert_commit(repo_path: &Path, sha: &str) -> Result<()> {
+    git_exec::validate_ref_name(sha)?;
     let args = ["revert", "--no-edit", sha];
     let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
     ensure_success(repo_path, &args, output)
@@ -103,6 +127,7 @@ pub fn revert_commit(repo_path: &Path, sha: &str) -> Result<()> {
 
 /// Reset current branch to a target commit SHA with soft/mixed/hard mode.
 pub fn reset_to_commit(repo_path: &Path, sha: &str, mode: ResetMode) -> Result<()> {
+    git_exec::validate_ref_name(sha)?;
     let flag = match mode {
         ResetMode::Soft => "--soft",
         ResetMode::Mixed => "--mixed",
@@ -114,6 +139,7 @@ pub fn reset_to_commit(repo_path: &Path, sha: &str, mode: ResetMode) -> Result<(
 
 /// Check out a specific commit SHA in detached HEAD mode.
 pub fn checkout_commit(repo_path: &Path, sha: &str) -> Result<()> {
+    git_exec::validate_ref_name(sha)?;
     git_exec::run_git(
         repo_path,
         &["checkout", "--detach", sha],
@@ -128,6 +154,10 @@ pub fn cherry_pick_commits(repo_path: &Path, target_branch: &str, shas: &[String
         return Err(GitError::InvalidInput(
             "no commits selected to cherry-pick".into(),
         ));
+    }
+    git_exec::validate_ref_name(target_branch)?;
+    for sha in shas {
+        git_exec::validate_ref_name(sha)?;
     }
 
     // The selection arrives in display order (newest first); apply oldest first.
@@ -146,10 +176,22 @@ pub fn cherry_pick_commits(repo_path: &Path, target_branch: &str, shas: &[String
         )?;
     }
 
-    let mut args = vec!["cherry-pick", "--empty=keep", "-m", "1"];
-    args.extend(ordered.iter().map(String::as_str));
-    let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
-    ensure_success(repo_path, &args, output)
+    for sha in &ordered {
+        let parents = git_exec::run_git(
+            repo_path,
+            &["rev-list", "--parents", "-n", "1", sha],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+        let is_merge = parents.stdout_str().split_whitespace().count() > 2;
+        let mut args = vec!["cherry-pick", "--empty=keep"];
+        if is_merge {
+            args.extend_from_slice(&["-m", "1"]);
+        }
+        args.push(sha);
+        let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
+        ensure_success(repo_path, &args, output)?;
+    }
+    Ok(())
 }
 
 /// Squash `source_shas` onto `target_sha` with a combined `summary` and `description`
@@ -333,6 +375,186 @@ mv "$tmp" "$todo"
     run_rebase(repo_path, &args, &env)
 }
 
+/// Reword a commit's summary and description (amends HEAD directly, otherwise uses rebase).
+pub fn reword_commit(repo_path: &Path, sha: &str, summary: &str, description: &str) -> Result<()> {
+    git_exec::validate_ref_name(sha)?;
+    if summary.trim().is_empty() {
+        return Err(GitError::InvalidInput(
+            "commit summary cannot be empty".into(),
+        ));
+    }
+    let resolved = resolve_commit(repo_path, sha)?;
+    let message = format_message(summary, description, &[]);
+    let head = resolve_commit(repo_path, "HEAD")?;
+    if resolved == head {
+        let args = ["commit", "--amend", "--only", "-F", "-"];
+        let output = git_exec::run_git_with_stdin_env(
+            repo_path,
+            &args,
+            Some(message.as_bytes()),
+            &[],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+        return ensure_success(repo_path, &args, output);
+    }
+
+    let base = rebase_base(repo_path, std::slice::from_ref(&resolved))?;
+    let mut temp = TempFiles::new();
+    let message_path = temp.write("reword-message", &message, false)?;
+    let editor_script = format!(
+        "#!/bin/sh\ncat {} > \"$1\"\n",
+        shell_quote(&shell_path(&message_path))
+    );
+    let editor_path = temp.write("reword-editor.sh", &editor_script, true)?;
+    let sequence_script = r#"#!/bin/sh
+set -e
+todo="$1"
+tmp="$todo.graft"
+awk -v target='__TARGET__' '
+{
+    line = $0;
+    action = $1;
+    sha = $2;
+    if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0 && (index(sha, target) == 1 || index(target, sha) == 1)) {
+        sub(/^[^ \t]+/, "reword", line);
+        found = 1;
+    }
+    print line;
+}
+END {
+    if (!found) exit 1;
+}
+' "$todo" > "$tmp"
+mv "$tmp" "$todo"
+"#
+    .replace("__TARGET__", &resolved);
+    let sequence_path = temp.write("reword-sequence.sh", &sequence_script, true)?;
+
+    let sequence_editor = shell_quote(&shell_path(&sequence_path));
+    let editor = shell_quote(&shell_path(&editor_path));
+    let env = [
+        ("GIT_SEQUENCE_EDITOR", sequence_editor.as_str()),
+        ("GIT_EDITOR", editor.as_str()),
+    ];
+    let mut args = vec!["rebase", "-i"];
+    match base.as_deref() {
+        Some(base) => args.push(base),
+        None => args.push("--root"),
+    }
+    run_rebase(repo_path, &args, &env)
+}
+
+/// Drop a commit from current branch history via non-interactive rebase.
+pub fn drop_commit(repo_path: &Path, sha: &str) -> Result<()> {
+    git_exec::validate_ref_name(sha)?;
+    let resolved = resolve_commit(repo_path, sha)?;
+    let Some(base) = rebase_base(repo_path, std::slice::from_ref(&resolved))? else {
+        return Err(GitError::InvalidInput(
+            "cannot drop the root commit".into(),
+        ));
+    };
+
+    let mut temp = TempFiles::new();
+    let sequence_script = r#"#!/bin/sh
+set -e
+todo="$1"
+tmp="$todo.graft"
+awk -v target='__TARGET__' '
+{
+    line = $0;
+    action = $1;
+    sha = $2;
+    if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0 && (index(sha, target) == 1 || index(target, sha) == 1)) {
+        sub(/^[^ \t]+/, "drop", line);
+        found = 1;
+    }
+    print line;
+}
+END {
+    if (!found) exit 1;
+}
+' "$todo" > "$tmp"
+mv "$tmp" "$todo"
+"#
+    .replace("__TARGET__", &resolved);
+    let sequence_path = temp.write("drop-sequence.sh", &sequence_script, true)?;
+    let sequence_editor = shell_quote(&shell_path(&sequence_path));
+    let env = [("GIT_SEQUENCE_EDITOR", sequence_editor.as_str())];
+    run_rebase(repo_path, &["rebase", "-i", &base], &env)
+}
+
+/// Fold `source_sha` into `target_sha`, preserving `target_sha`'s commit message.
+pub fn fixup_commit(repo_path: &Path, source_sha: &str, target_sha: &str) -> Result<()> {
+    git_exec::validate_ref_name(source_sha)?;
+    git_exec::validate_ref_name(target_sha)?;
+    let output = git_exec::run_git(
+        repo_path,
+        &["show", "-s", "--format=%s%n%x1f%b", target_sha],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    let stdout = output.stdout_str();
+    let (summary, body) = stdout
+        .split_once('\x1f')
+        .unwrap_or((stdout.as_ref(), ""));
+    squash_commits(
+        repo_path,
+        target_sha,
+        &[source_sha.to_string()],
+        summary.trim(),
+        body.trim(),
+    )
+}
+
+/// Read recent Git reflog entries for history inspection and recovery.
+pub fn read_reflog(repo_path: &Path, limit: usize) -> Result<Vec<ReflogEntry>> {
+    let limit_arg = limit.to_string();
+    let output = git_exec::run_git_allow_fail(
+        repo_path,
+        &[
+            "reflog",
+            "-n",
+            &limit_arg,
+            "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%ct%x1e",
+        ],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    if output.exit_code != 0 {
+        return Ok(Vec::new());
+    }
+    let stdout = output.stdout_str();
+    let mut entries = Vec::new();
+    for record in stdout.split('\x1e') {
+        let record = record.trim_matches(['\r', '\n']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(5, '\x1f');
+        let (Some(selector), Some(sha), Some(short_sha), Some(subject), Some(timestamp)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let (action, message) = match subject.split_once(": ") {
+            Some((action, message)) => (action.to_string(), message.to_string()),
+            None => (subject.to_string(), String::new()),
+        };
+        let timestamp = timestamp.trim().parse::<i64>().unwrap_or(0);
+        entries.push(ReflogEntry {
+            selector: selector.to_string(),
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            action,
+            message,
+            timestamp,
+        });
+    }
+    Ok(entries)
+}
+
 /// Discard working tree changes for specific files (untracked files moved to Trash if possible).
 pub fn discard_files(repo_path: &Path, files: &[FileChange], permanently: bool) -> Result<()> {
     let mut checkout_paths: Vec<&str> = Vec::new();
@@ -421,7 +643,7 @@ pub fn ignore_pattern(repo_path: &Path, pattern: &str) -> Result<()> {
     Ok(())
 }
 
-/// List all git stashes with parsed branch name and changed files.
+/// List all git stashes with parsed branch name; files are loaded lazily via `load_stash_files`.
 pub fn list_stashes(repo_path: &Path) -> Result<Vec<StashEntry>> {
     let output = git_exec::run_git(
         repo_path,
@@ -452,10 +674,29 @@ pub fn list_stashes(repo_path: &Path) -> Result<Vec<StashEntry>> {
             branch_name,
             message,
             timestamp,
-            files: stash_files(repo_path, ref_name)?,
+            files: Vec::new(),
+            files_loaded: false,
         });
     }
     Ok(stashes)
+}
+
+/// Lazily load the changed file list for a single stash ref (e.g. `stash@{0}`).
+pub fn load_stash_files(repo_path: &Path, stash_ref: &str) -> Result<Vec<FileChange>> {
+    let Some(inner) = stash_ref
+        .strip_prefix("stash@{")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return Err(GitError::InvalidInput(format!(
+            "invalid stash ref: {stash_ref}"
+        )));
+    };
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GitError::InvalidInput(format!(
+            "invalid stash ref: {stash_ref}"
+        )));
+    }
+    stash_files(repo_path, stash_ref)
 }
 
 /// Stash all uncommitted changes (including untracked) tagged for `branch_name`.
@@ -549,6 +790,8 @@ pub fn create_tag(
     target_sha: &str,
     message: Option<&str>,
 ) -> Result<()> {
+    git_exec::validate_ref_name(name)?;
+    git_exec::validate_ref_name(target_sha)?;
     let mut args = vec!["tag"];
     if let Some(message) = message {
         args.extend_from_slice(&["-a", "-m", message]);
@@ -561,6 +804,7 @@ pub fn create_tag(
 
 /// Delete a local tag (and optionally push deletion to origin).
 pub fn delete_tag(repo_path: &Path, name: &str, delete_remote: bool) -> Result<()> {
+    git_exec::validate_ref_name(name)?;
     git_exec::run_git(repo_path, &["tag", "-d", name], git_exec::DEFAULT_TIMEOUT)?;
     if delete_remote {
         let refspec = format!(":refs/tags/{name}");
@@ -571,6 +815,16 @@ pub fn delete_tag(repo_path: &Path, name: &str, delete_remote: bool) -> Result<(
         )?;
     }
     Ok(())
+}
+
+fn save_index_tree(repo_path: &Path) -> Option<String> {
+    let output =
+        git_exec::run_git_allow_fail(repo_path, &["write-tree"], git_exec::DEFAULT_TIMEOUT).ok()?;
+    if output.exit_code != 0 {
+        return None;
+    }
+    let tree = output.stdout_str().trim().to_string();
+    (!tree.is_empty()).then_some(tree)
 }
 
 fn head_exists(repo_path: &Path) -> Result<bool> {
@@ -673,9 +927,10 @@ fn prepare_renamed_index_entry(repo_path: &Path, old_path: &str, new_path: &str)
             "renamed file {new_path} has no {old_path} entry in HEAD"
         )));
     };
+    let cacheinfo = format!("{mode},{oid},{new_path}");
     git_exec::run_git(
         repo_path,
-        &["update-index", "--add", "--cacheinfo", mode, oid, new_path],
+        &["update-index", "--add", "--cacheinfo", &cacheinfo],
         git_exec::DEFAULT_TIMEOUT,
     )?;
     Ok(())
@@ -858,17 +1113,22 @@ fn remove_working_path(repo_path: &Path, rel_path: &str, permanently: bool) -> R
 
     #[cfg(target_os = "macos")]
     if !permanently && let Some(home) = dirs::home_dir() {
-        return move_to_trash(&path, &home.join(".Trash"));
+        return move_to_trash(&path, &home.join(".Trash"), None);
     }
 
     #[cfg(target_os = "linux")]
-    if !permanently && let Some(trash_dir) = linux_trash_dir() {
-        return move_to_trash(&path, &trash_dir);
+    if !permanently && let Some(data_dir) = dirs::data_dir() {
+        let trash_root = data_dir.join("Trash");
+        return move_to_trash(&path, &trash_root.join("files"), Some(&trash_root.join("info")));
     }
 
-    // Windows has no per-user Trash directory, so a soft discard still removes the path (as it
-    // would in the browser build, which never gets here: it has no disk).
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    if !permanently {
+        return move_to_recycle_bin_windows(&path);
+    }
+
+    // The browser build never reaches this function (it has no disk).
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let _ = permanently;
 
     if metadata.file_type().is_dir() {
@@ -879,17 +1139,42 @@ fn remove_working_path(repo_path: &Path, rel_path: &str, permanently: bool) -> R
     Ok(())
 }
 
-/// Existing freedesktop trash directory (`$XDG_DATA_HOME/Trash/files`, usually
-/// `~/.local/share/Trash/files`), if the user has one.
-#[cfg(target_os = "linux")]
-fn linux_trash_dir() -> Option<PathBuf> {
-    let trash_dir = dirs::data_dir()?.join("Trash/files");
-    trash_dir.is_dir().then_some(trash_dir)
+#[cfg(target_os = "windows")]
+fn move_to_recycle_bin_windows(path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = concat!(
+        "Add-Type -AssemblyName Microsoft.VisualBasic; ",
+        "$p = $env:GRAFT_TRASH_PATH; ",
+        "if (Test-Path -LiteralPath $p -PathType Container) { ",
+        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') ",
+        "} else { ",
+        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') ",
+        "}"
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("GRAFT_TRASH_PATH", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(GitError::InvalidInput(if stderr.is_empty() {
+            format!("failed to move {} to Recycle Bin", path.display())
+        } else {
+            format!("failed to move {} to Recycle Bin: {stderr}", path.display())
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn move_to_trash(path: &Path, trash_dir: &Path) -> Result<()> {
+fn move_to_trash(path: &Path, trash_dir: &Path, info_dir: Option<&Path>) -> Result<()> {
     std::fs::create_dir_all(trash_dir)?;
+    if let Some(info_dir) = info_dir {
+        std::fs::create_dir_all(info_dir)?;
+    }
     let file_name = path
         .file_name()
         .ok_or_else(|| GitError::InvalidInput(format!("invalid path: {}", path.display())))?;
@@ -909,8 +1194,65 @@ fn move_to_trash(path: &Path, trash_dir: &Path) -> Result<()> {
             suffix += 1;
         }
     }
-    std::fs::rename(path, &target)?;
+    if let Some(info_dir) = info_dir
+        && let Some(target_name) = target.file_name()
+    {
+        let info_path = info_dir.join(format!("{}.trashinfo", target_name.to_string_lossy()));
+        let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let encoded_path = percent_encode_path(&abs_path.to_string_lossy());
+        let deletion_date = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S");
+        let info_content =
+            format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
+        std::fs::write(&info_path, info_content)?;
+    }
+    if std::fs::rename(path, &target).is_err() {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_dir() {
+            copy_dir_all(path, &target)?;
+            std::fs::remove_dir_all(path)?;
+        } else if meta.file_type().is_symlink() {
+            let link_target = std::fs::read_link(path)?;
+            std::os::unix::fs::symlink(link_target, &target)?;
+            std::fs::remove_file(path)?;
+        } else {
+            std::fs::copy(path, &target)?;
+            std::fs::remove_file(path)?;
+        }
+    }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&src_path, &dst_path)?;
+        } else if file_type.is_symlink() {
+            let link_target = std::fs::read_link(&src_path)?;
+            std::os::unix::fs::symlink(link_target, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn percent_encode_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 fn stash_files(repo_path: &Path, stash_ref: &str) -> Result<Vec<FileChange>> {

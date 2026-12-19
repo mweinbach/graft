@@ -53,11 +53,60 @@ pub type Result<T> = std::result::Result<T, GitError>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RepoId(pub String);
 
+/// Which hosting forge an account or repository belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeKind {
+    #[default]
+    GitHub,
+    Origin,
+}
+
+impl ForgeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::Origin => "Origin",
+        }
+    }
+}
+
 /// Where a repository is hosted, used for grouping in the Repository List foldout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepoHost {
-    GitHub { owner: String, name: String, enterprise_host: Option<String> },
+    GitHub {
+        owner: String,
+        name: String,
+        enterprise_host: Option<String>,
+    },
+    Origin {
+        owner: String,
+        name: String,
+        host: String,
+    },
     Other,
+}
+
+impl RepoHost {
+    pub fn is_origin(&self) -> bool {
+        matches!(self, Self::Origin { .. })
+    }
+
+    pub fn forge_name(&self) -> &'static str {
+        match self {
+            Self::GitHub { .. } => "GitHub",
+            Self::Origin { .. } => "Origin",
+            Self::Other => "Remote",
+        }
+    }
+
+    pub fn owner_repo(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::GitHub { owner, name, .. } | Self::Origin { owner, name, .. } => {
+                Some((owner.as_str(), name.as_str()))
+            }
+            Self::Other => None,
+        }
+    }
 }
 
 /// Fork workflow preference (mirrors GitHub Desktop Repository Settings -> Fork Behavior).
@@ -94,6 +143,9 @@ pub struct Repository {
     pub cached_ahead: u32,
     #[serde(default)]
     pub cached_behind: u32,
+    /// Origin mirror status (`"inbound"`, `"outbound"`, `"no-mirror"`), when hosted on Origin.
+    #[serde(default)]
+    pub origin_mirror_status: Option<String>,
 }
 
 impl Repository {
@@ -101,19 +153,38 @@ impl Repository {
         self.alias.as_deref().unwrap_or(&self.name)
     }
 
+    pub fn is_origin(&self) -> bool {
+        self.host.is_origin()
+    }
+
+    pub fn is_origin_inbound_mirror(&self) -> bool {
+        self.is_origin() && self.origin_mirror_status.as_deref() == Some("inbound")
+    }
+
+    pub fn forge_name(&self) -> &'static str {
+        self.host.forge_name()
+    }
+
     pub fn group_name(&self) -> String {
         match &self.host {
-            RepoHost::GitHub { enterprise_host: Some(h), .. } => h.clone(),
-            RepoHost::GitHub { enterprise_host: None, .. } => "GitHub.com".to_string(),
+            RepoHost::GitHub {
+                enterprise_host: Some(h),
+                ..
+            } => h.clone(),
+            RepoHost::GitHub {
+                enterprise_host: None,
+                ..
+            } => "GitHub.com".to_string(),
+            RepoHost::Origin { host, .. } if host.eq_ignore_ascii_case("origin.cursor.com") => {
+                "Origin".to_string()
+            }
+            RepoHost::Origin { host, .. } => format!("Origin ({host})"),
             RepoHost::Other => "Other".to_string(),
         }
     }
 
     pub fn github_owner_repo(&self) -> Option<(&str, &str)> {
-        match &self.host {
-            RepoHost::GitHub { owner, name, .. } => Some((owner.as_str(), name.as_str())),
-            RepoHost::Other => None,
-        }
+        self.host.owner_repo()
     }
 }
 
@@ -466,6 +537,9 @@ pub struct Commit {
     pub committer_timestamp: i64,
     pub co_authors: Vec<CoAuthor>,
     pub tags: Vec<String>,
+    /// Branch/HEAD ref decorations parsed from `git log %D` (excluding `tag: `).
+    #[serde(default)]
+    pub refs: Vec<String>,
     pub is_unpushed: bool,
 }
 
@@ -495,6 +569,9 @@ pub struct StashEntry {
     pub message: String,
     pub timestamp: i64,
     pub files: Vec<FileChange>,
+    /// Whether `files` has been lazily fetched via `load_stash_files`.
+    #[serde(default)]
+    pub files_loaded: bool,
 }
 
 /// A Git tag entry.
@@ -538,6 +615,24 @@ pub struct GitAccount {
     #[serde(default)]
     pub token: String,
     pub is_enterprise: bool,
+    #[serde(default)]
+    pub forge: ForgeKind,
+}
+
+impl GitAccount {
+    pub fn is_origin(&self) -> bool {
+        self.forge == ForgeKind::Origin
+    }
+
+    pub fn provider_label(&self) -> &'static str {
+        if self.is_origin() {
+            "Origin"
+        } else if self.is_enterprise {
+            "Enterprise"
+        } else {
+            "GitHub.com"
+        }
+    }
 }
 
 impl std::fmt::Debug for GitAccount {
@@ -568,6 +663,14 @@ pub struct RemoteRepoInfo {
     pub is_fork: bool,
     pub default_branch: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub is_enterprise: bool,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub forge: ForgeKind,
+    #[serde(default)]
+    pub mirror_status: Option<String>,
 }
 
 /// CI check conclusion / status.
@@ -592,6 +695,12 @@ pub struct CheckRun {
     pub details_url: Option<String>,
     pub duration_secs: Option<u64>,
     pub workflow_run_id: Option<u64>,
+    /// String check-run identifier on Origin (used for `POST .../check-runs/{id}/rerequest`).
+    #[serde(default)]
+    pub external_id: Option<String>,
+    /// Whether this check run can be re-requested individually (Origin).
+    #[serde(default)]
+    pub is_rerequestable: bool,
 }
 
 /// An open Pull Request on GitHub.
@@ -610,6 +719,9 @@ pub struct PullRequest {
     pub updated_at: String,
     pub ci_status: Option<CheckStatus>,
     pub checks: Vec<CheckRun>,
+    /// Parent pull request number when this PR is stacked on Origin.
+    #[serde(default)]
+    pub stack_parent_number: Option<u64>,
 }
 
 /// GitHub Issue / Collaborator item for commit message `#` / `@` autocompletion.
@@ -681,6 +793,17 @@ pub struct RepoUiPrefs {
     pub last_worktree: Option<PathBuf>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Default OpenCode model used for read-only commit message generation (`provider/model#variant`).
+pub const DEFAULT_OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-ultra-fast#low";
+
+fn default_opencode_model() -> String {
+    DEFAULT_OPENCODE_MODEL.to_string()
+}
+
 /// Global application preferences persisted to disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPrefs {
@@ -708,6 +831,22 @@ pub struct AppPrefs {
     pub sidebar_width: u32,
     pub commit_files_width: u32,
     pub repo_prefs: BTreeMap<String, RepoUiPrefs>,
+    #[serde(default)]
+    pub changes_tree_view: bool,
+    #[serde(default)]
+    pub history_tree_view: bool,
+    #[serde(default)]
+    pub history_all_branches: bool,
+    #[serde(default = "default_true")]
+    pub show_commit_graph: bool,
+    #[serde(default)]
+    pub diff_wrap_lines: bool,
+    #[serde(default)]
+    pub window_width: Option<u32>,
+    #[serde(default)]
+    pub window_height: Option<u32>,
+    #[serde(default = "default_opencode_model")]
+    pub opencode_model: String,
 }
 
 impl Default for AppPrefs {
@@ -738,6 +877,14 @@ impl Default for AppPrefs {
             sidebar_width: 260,
             commit_files_width: 240,
             repo_prefs: BTreeMap::new(),
+            changes_tree_view: false,
+            history_tree_view: false,
+            history_all_branches: false,
+            show_commit_graph: true,
+            diff_wrap_lines: false,
+            window_width: None,
+            window_height: None,
+            opencode_model: default_opencode_model(),
         }
     }
 }
@@ -789,4 +936,94 @@ pub struct CommitRequest {
     pub co_authors: Vec<CoAuthor>,
     pub amend: bool,
     pub files: Vec<FileChange>,
+}
+
+/// A configured Git remote (fetch and push URLs).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInfo {
+    pub name: String,
+    pub fetch_url: String,
+    pub push_url: String,
+}
+
+/// A Git reflog entry for history inspection and recovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflogEntry {
+    pub selector: String,
+    pub sha: String,
+    pub short_sha: String,
+    pub action: String,
+    pub message: String,
+    pub timestamp: i64,
+}
+
+/// Options for creating a pull request (GitHub or Origin).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatePrOptions {
+    pub title: String,
+    pub body: String,
+    pub head: String,
+    pub base: String,
+    pub draft: bool,
+    /// Optional parent pull request number to stack onto (Origin only).
+    pub stack_on: Option<u64>,
+}
+
+/// Recorded execution of a git command for the Activity / Command Log viewer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommandLog {
+    pub id: u64,
+    pub command: String,
+    pub repo_name: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stderr: String,
+    pub stdout_preview: String,
+    pub timestamp_epoch: i64,
+}
+
+/// Resolution strategy for a conflicted working-tree file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    Ours,
+    Theirs,
+    Both,
+    MarkResolved,
+}
+
+/// A chat model exposed by the local OpenCode service (`GET /api/model`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCodeModelInfo {
+    pub provider_id: String,
+    pub model_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub variants: Vec<String>,
+}
+
+impl OpenCodeModelInfo {
+    /// Canonical `provider/model` identifier without variant.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.provider_id, self.model_id)
+    }
+}
+
+/// Summary and optional body produced by read-only commit message generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedCommitMessage {
+    pub summary: String,
+    pub description: String,
+}
+
+/// Computed multi-lane graph topology for one commit row in History.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitGraphRow {
+    pub lane: usize,
+    pub color: usize,
+    pub width_lanes: usize,
+    /// Lanes entering the top of the row: `(lane, color)`.
+    pub incoming: Vec<(usize, usize)>,
+    /// Edges exiting the row downward: `(from_lane, to_lane, color)`.
+    pub outgoing: Vec<(usize, usize, usize)>,
+    pub is_merge: bool,
 }

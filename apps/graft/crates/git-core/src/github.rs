@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-pub use crate::github_links::{web_commit_url, web_compare_url, web_new_issue_url, web_repo_url};
+pub use crate::github_links::{
+    origin_web_commit_url, origin_web_compare_url, origin_web_pull_url, origin_web_repo_url,
+    web_commit_url, web_commit_url_for_host, web_compare_url, web_compare_url_for_host,
+    web_new_issue_url, web_new_issue_url_for_host, web_repo_url, web_repo_url_for_host,
+};
 use crate::model::{
-    AutocompleteItem, CheckRun, CheckStatus, GitAccount, GitError, PublishRepoOptions, PullRequest,
-    RemoteRepoInfo, Result,
+    AutocompleteItem, CheckRun, CheckStatus, CreatePrOptions, ForgeKind, GitAccount, GitError,
+    PublishRepoOptions, PullRequest, RemoteRepoInfo, Result,
 };
 
 /// Discover an authenticated GitHub account from `gh auth token` if available.
@@ -23,6 +27,9 @@ pub fn discover_gh_cli_account() -> Option<GitAccount> {
 /// Verify a personal access token against `endpoint` (e.g. `https://api.github.com`)
 /// and return the authenticated `GitAccount`.
 pub fn authenticate_token(endpoint: &str, token: &str, is_enterprise: bool) -> Result<GitAccount> {
+    if crate::origin::is_origin_endpoint(endpoint) || token.trim().starts_with("oit_") {
+        return crate::origin::authenticate_token(endpoint, token);
+    }
     let endpoint = endpoint.trim_end_matches('/');
     let url = format!("{endpoint}/user");
     let user: UserResponse = get_json(&http_agent(), token, &url)?;
@@ -45,11 +52,15 @@ pub fn authenticate_token(endpoint: &str, token: &str, is_enterprise: bool) -> R
         avatar_url,
         token: token.to_string(),
         is_enterprise,
+        forge: ForgeKind::GitHub,
     })
 }
 
 /// Fetch repositories accessible to `account` (personal + orgs) for the Clone dialog.
 pub fn list_user_repos(account: &GitAccount) -> Result<Vec<RemoteRepoInfo>> {
+    if account.is_origin() {
+        return crate::origin::list_user_repos(account);
+    }
     let url = api_url(
         account,
         "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member",
@@ -69,6 +80,10 @@ pub fn list_user_repos(account: &GitAccount) -> Result<Vec<RemoteRepoInfo>> {
             is_fork: repo.fork,
             default_branch: repo.default_branch.unwrap_or_default(),
             updated_at: repo.updated_at,
+            is_enterprise: account.is_enterprise,
+            account_id: account.id.clone(),
+            forge: ForgeKind::GitHub,
+            mirror_status: None,
         })
         .collect())
 }
@@ -79,30 +94,16 @@ pub fn list_pull_requests(
     owner: &str,
     repo: &str,
 ) -> Result<Vec<PullRequest>> {
+    if account.is_origin() {
+        return crate::origin::list_pull_requests(account, owner, repo);
+    }
     let agent = http_agent();
     let url = api_url(
         account,
         &format!("/repos/{owner}/{repo}/pulls?state=open&per_page=50&sort=updated&direction=desc"),
     );
     let responses: Vec<PullRequestResponse> = get_json(&agent, &account.token, &url)?;
-    let mut pulls: Vec<PullRequest> = responses
-        .into_iter()
-        .map(|pull| PullRequest {
-            number: pull.number,
-            title: pull.title,
-            body: pull.body.unwrap_or_default(),
-            author_login: pull.user.map(|user| user.login).unwrap_or_default(),
-            head_ref: pull.head.name,
-            head_sha: pull.head.sha,
-            head_repo_clone_url: pull.head.repo.map(|head_repo| head_repo.clone_url),
-            base_ref: pull.base.name,
-            draft: pull.draft,
-            html_url: pull.html_url,
-            updated_at: pull.updated_at,
-            ci_status: None,
-            checks: Vec::new(),
-        })
-        .collect();
+    let mut pulls: Vec<PullRequest> = responses.into_iter().map(to_pull_request).collect();
 
     // The list arrives sorted by `updated`, so only the newest few get their checks
     // fetched eagerly; the rest stay lazy for the foldout. A failed check fetch only
@@ -116,6 +117,35 @@ pub fn list_pull_requests(
     Ok(pulls)
 }
 
+/// Create a new Pull Request on GitHub for `owner/repo`.
+pub fn create_pull_request(
+    account: &GitAccount,
+    owner: &str,
+    repo: &str,
+    opts: &CreatePrOptions,
+) -> Result<PullRequest> {
+    if account.is_origin() {
+        return crate::origin::create_pull_request(account, owner, repo, opts);
+    }
+    let url = api_url(account, &format!("/repos/{owner}/{repo}/pulls"));
+    let body = CreatePullRequestRequest {
+        title: &opts.title,
+        body: &opts.body,
+        head: &opts.head,
+        base: &opts.base,
+        draft: opts.draft,
+    };
+    let mut response = with_headers(http_agent().post(&url), &account.token)
+        .send_json(&body)
+        .map_err(|err| api_error("POST", &url, err))?;
+    let response_body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| api_error("POST", &url, err))?;
+    let created: PullRequestResponse = serde_json::from_str(&response_body)?;
+    Ok(to_pull_request(created))
+}
+
 /// Fetch detailed Check Runs for a commit SHA.
 pub fn list_check_runs(
     account: &GitAccount,
@@ -123,6 +153,9 @@ pub fn list_check_runs(
     repo: &str,
     commit_sha: &str,
 ) -> Result<Vec<CheckRun>> {
+    if account.is_origin() {
+        return crate::origin::list_check_runs(account, owner, repo, commit_sha);
+    }
     fetch_check_runs(&http_agent(), account, owner, repo, commit_sha)
 }
 
@@ -155,6 +188,9 @@ pub fn publish_repository(
     repo_path: &Path,
     opts: &PublishRepoOptions,
 ) -> Result<String> {
+    if account.is_origin() {
+        return crate::origin::publish_repository(account, repo_path, opts);
+    }
     let url = match &opts.org {
         Some(org) => api_url(account, &format!("/orgs/{org}/repos")),
         None => api_url(account, "/user/repos"),
@@ -177,18 +213,45 @@ pub fn publish_repository(
         repo_path,
         &["symbolic-ref", "--short", "HEAD"],
         crate::git_exec::DEFAULT_TIMEOUT,
-    )?
+    )
+    .map_err(|err| GitError::GitHubApi {
+        status: 0,
+        message: format!(
+            "repository was created at {} but failed to detect current branch: {err}",
+            created.html_url
+        ),
+    })?
     .stdout_str()
     .trim()
     .to_string();
     if branch.is_empty() {
-        return Err(GitError::InvalidInput(
-            "cannot publish a repository without a checked-out branch".to_string(),
-        ));
+        return Err(GitError::InvalidInput(format!(
+            "repository was created at {} but cannot publish without a checked-out branch",
+            created.html_url
+        )));
     }
 
-    crate::remote_ops::set_origin_url(repo_path, &created.clone_url)?;
-    crate::remote_ops::push(repo_path, &branch, true, false, false, |_| {})?;
+    if let Err(err) = crate::remote_ops::set_origin_url(repo_path, &created.clone_url) {
+        return Err(GitError::GitHubApi {
+            status: 0,
+            message: format!(
+                "repository was created at {} but setting origin remote failed: {err}",
+                created.html_url
+            ),
+        });
+    }
+    let token = (!account.token.is_empty()).then_some(account.token.as_str());
+    if let Err(err) =
+        crate::remote_ops::push_with_token(repo_path, "origin", &branch, true, false, token)
+    {
+        return Err(GitError::GitHubApi {
+            status: 0,
+            message: format!(
+                "repository was created at {} but initial push failed: {err}",
+                created.html_url
+            ),
+        });
+    }
     Ok(created.html_url)
 }
 
@@ -198,6 +261,9 @@ pub fn fetch_autocomplete_items(
     owner: &str,
     repo: &str,
 ) -> Result<Vec<AutocompleteItem>> {
+    if account.is_origin() {
+        return crate::origin::fetch_autocomplete_items(account, owner, repo);
+    }
     let agent = http_agent();
     let issues_url = api_url(
         account,
@@ -337,6 +403,34 @@ struct CreateRepoRequest<'a> {
     private: bool,
 }
 
+#[derive(Serialize)]
+struct CreatePullRequestRequest<'a> {
+    title: &'a str,
+    body: &'a str,
+    head: &'a str,
+    base: &'a str,
+    draft: bool,
+}
+
+fn to_pull_request(pull: PullRequestResponse) -> PullRequest {
+    PullRequest {
+        number: pull.number,
+        title: pull.title,
+        body: pull.body.unwrap_or_default(),
+        author_login: pull.user.map(|user| user.login).unwrap_or_default(),
+        head_ref: pull.head.name,
+        head_sha: pull.head.sha,
+        head_repo_clone_url: pull.head.repo.map(|head_repo| head_repo.clone_url),
+        base_ref: pull.base.name,
+        draft: pull.draft,
+        html_url: pull.html_url,
+        updated_at: pull.updated_at,
+        ci_status: None,
+        checks: Vec::new(),
+        stack_parent_number: None,
+    }
+}
+
 #[derive(Deserialize)]
 struct CreatedRepoResponse {
     clone_url: String,
@@ -392,13 +486,18 @@ fn api_error(method: &str, url: &str, err: ureq::Error) -> GitError {
 
 /// Run `gh auth token`, giving up after 5 seconds.
 fn gh_auth_token() -> Option<String> {
-    let mut child = Command::new("gh")
-        .args(["auth", "token"])
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
@@ -455,6 +554,8 @@ fn to_check_run(run: CheckRunResponse) -> CheckRun {
         details_url: run.details_url,
         duration_secs: duration,
         workflow_run_id,
+        external_id: None,
+        is_rerequestable: false,
     }
 }
 
@@ -484,7 +585,7 @@ fn workflow_run_id_from_details_url(details_url: &str) -> Option<u64> {
 }
 
 /// Most severe check status across a Pull Request, used for its CI badge.
-fn rollup_status(checks: &[CheckRun]) -> Option<CheckStatus> {
+pub(crate) fn rollup_status(checks: &[CheckRun]) -> Option<CheckStatus> {
     checks
         .iter()
         .map(|check| check.status)

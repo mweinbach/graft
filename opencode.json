@@ -1,0 +1,48 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "rune": {
+        "type": "local",
+        "command": [
+          "rune",
+          "inspect",
+          "mcp",
+          "--socket",
+          "/tmp/graft-rune.sock"
+        ]
+      }
+    }
+  },
+  "watcher": {
+    "ignore": [
+      "**/target/**",
+      "**/node_modules/**",
+      "site/dist/**"
+    ]
+  },
+  "formatter": {
+    "rustfmt": {
+      "command": [
+        "rustfmt",
+        "--edition",
+        "2024",
+        "$FILE"
+      ]
+    }
+  },
+  "permission": {
+    "bash": {
+      "git push*": "ask",
+      "git reset --hard*": "ask",
+      "git clean*": "ask",
+      "git checkout --*": "ask",
+      "git restore*": "ask",
+      "git branch -D*": "ask",
+      "git stash drop*": "ask",
+      "git stash clear*": "ask",
+      "release/ship.sh*": "ask",
+      "release/publish.sh*": "ask"
+    }
+  }
+}

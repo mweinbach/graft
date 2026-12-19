@@ -4,15 +4,19 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use git_core::history::format_timestamp;
 use git_core::{AheadBehind, Branch, BranchKind, PullRequest, RepoId, Repository, WorktreeInfo};
-use rune::{Color, Cursor, El, PointerPress, ScrollSpec, Transition, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, Cx, El, Key, KeyEvent, PointerPress, ScrollSpec, Transition, Tx, col, el, icon,
+    row, text,
+};
 
 use crate::icons;
 use crate::state::{
-    AppState, BranchFoldoutTab, ContextMenuAction, ContextMenuItem, ContextMenuState, Dialog,
-    Foldout, MergeDialogMode,
+    AppState, BgCommand, BranchFoldoutTab, ContextMenuAction, ContextMenuItem, ContextMenuState,
+    Dialog, Foldout, MergeDialogMode,
 };
 use crate::theme::{
     self, CONTROL_HEIGHT, FONT_SM, FONT_SM_NUM, FONT_SM_SEMIBOLD, FONT_UI, FONT_UI_MEDIUM,
@@ -36,8 +40,10 @@ const REPO_PANEL_MAX_H: f32 = 540.0;
 const WORKTREE_PANEL_MAX_H: f32 = 460.0;
 const BRANCH_PANEL_MAX_H: f32 = 560.0;
 const MENU_WIDTH: f32 = 220.0;
+const RECENT_BRANCH_LIMIT: usize = 5;
+const EMPTY_STATE_HEIGHT: f32 = 72.0;
 
-pub fn view(s: &AppState, t: &GitTheme, _titlebar_inset: f32) -> Option<El> {
+pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> Option<El> {
     if s.foldout == Foldout::None {
         return None;
     }
@@ -45,15 +51,31 @@ pub fn view(s: &AppState, t: &GitTheme, _titlebar_inset: f32) -> Option<El> {
     if s.foldout == Foldout::Worktrees && s.worktrees.len() <= 1 {
         return None;
     }
-    let (segment_x, segment_w) = toolbar::segment_frame(s, 0.0, s.foldout);
+    let (segment_x, segment_w) = toolbar::segment_frame(s, cx, s.foldout);
     // The repository list starts at the window's edge; the others start on the divider
     // left of their segment, so their left hairline continues that divider straight down.
-    let (x, panel) = match s.foldout {
+    let (mut x, panel_w, panel) = match s.foldout {
         Foldout::None => return None,
-        Foldout::Repositories => (0.0, repositories(s, t)),
-        Foldout::Worktrees => (segment_x - 1.0, worktrees(s, t)),
-        Foldout::Branches => (segment_x - 1.0, branches(s, t)),
+        Foldout::Repositories => {
+            let w = s.sidebar_width.max(REPO_PANEL_MIN_W);
+            (0.0, w, repositories(s, t))
+        }
+        Foldout::Worktrees => {
+            let w = WORKTREE_PANEL_W.max(toolbar::WORKTREE_BUTTON_W + 1.0);
+            (segment_x - 1.0, w, worktrees(s, t))
+        }
+        Foldout::Branches => {
+            let w = branch_panel_w();
+            (segment_x - 1.0, w, branches(s, t))
+        }
     };
+    if let Some(win_w) = cx
+        .layout_size("window")
+        .or_else(|| cx.layout_size("graft-root"))
+        .map(|sz| sz[0])
+    {
+        x = x.min((win_w - panel_w).max(0.0)).max(0.0);
+    }
 
     // A 1px bridge over the toolbar's bottom hairline under the open segment (its own right
     // divider excepted) removes the seam between the segment and the panel below it.
@@ -64,17 +86,32 @@ pub fn view(s: &AppState, t: &GitTheme, _titlebar_inset: f32) -> Option<El> {
         .h(1.0)
         .fill(t.toolbar_active_bg);
 
-    Some(
-        el().key("foldout-overlay")
-            .absolute(0.0, theme::top_chrome_height())
-            .w_full()
-            .h_full()
-            .fill(t.foldout_scrim)
+    let is_top_modal = s.context_menu.is_none() && s.dialog == Dialog::None;
+    let mut overlay = el()
+        .key("foldout-overlay")
+        .pin(
+            Some(0.0),
+            Some(theme::top_chrome_height()),
+            Some(0.0),
+            Some(0.0),
+        )
+        .fill(t.foldout_scrim)
+        .on_press(|s: &mut AppState| {
+            if s.context_menu.is_some() {
+                s.context_menu = None;
+            } else {
+                s.foldout = Foldout::None;
+            }
+        })
+        .role("presentation")
+        .child(panel.absolute(x, 0.0))
+        .child(bridge);
+    if is_top_modal {
+        overlay = overlay
             .modal(true, |s: &mut AppState| s.foldout = Foldout::None)
-            .on_press(|s: &mut AppState| s.foldout = Foldout::None)
-            .child(panel.absolute(x, 0.0))
-            .child(bridge),
-    )
+            .on_escape(|s: &mut AppState, _| s.foldout = Foldout::None);
+    }
+    Some(overlay)
 }
 
 /// A foldout panel: the open segment's fill, hairlines on its sides and bottom only (the top
@@ -90,68 +127,49 @@ fn panel(t: &GitTheme, key: &str, width: f32, max_h: f32, height: f32, left_edge
         .fill(t.toolbar_active_bg)
         .border_sides([0.0, 1.0, 1.0, if left_edge { 1.0 } else { 0.0 }], t.border)
         .corners([0.0, 0.0, RADIUS, RADIUS])
-        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition(crate::theme::crisp_transition(
+            Transition::offset(0.0, -4.0).combined(Transition::opacity()),
+        ))
         .transition_motion(SPRING_POPOVER, SPRING_PANEL)
         .motion(SPRING_POPOVER)
+        .on_key_preview(handle_foldout_key)
+        .key_layer(handle_foldout_key)
         // Presses on the panel's own surface must not reach the scrim underneath it.
-        .on_press(|_s: &mut AppState| {});
+        .on_press(|s: &mut AppState| {
+            if s.context_menu.is_some() {
+                s.context_menu = None;
+            }
+        })
+        .role("group")
+        .label(key.to_string());
     for shadow in k.elevation.floating.iter().filter(|layer| layer.blur > 0.0) {
         e = e.box_shadow(*shadow);
     }
     e
 }
 
-fn scroll_list(key: &str, height: f32, rows: Vec<El>) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .h(height.max(0.0))
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .children(rows)
-}
-
-/// Filter field plus an action button, GitHub Desktop's foldout header row.
-fn top_bar(t: &GitTheme, key: &str, field: El, action: El) -> El {
+fn empty_state(t: &GitTheme, key: &str, message: &str) -> El {
     row()
         .key(key)
         .w_full()
-        .h(TOP_BAR_HEIGHT)
+        .h(EMPTY_STATE_HEIGHT)
         .px(SPACING)
-        .gap(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .child(field.grow(1.0).min_w(0.0))
-        .child(action)
+        .center()
+        .child(text(message.to_string()).font(FONT_UI).color(t.text_muted))
 }
 
-/// Selection-aware list row background.
-fn list_row(t: &GitTheme, key: String, height: f32, selected: bool) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(height)
-        .px(SPACING)
-        .gap(8.0)
-        .center_y()
-        .fill(if selected {
-            t.box_selected_bg
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if selected {
-            t.box_selected_bg
-        } else {
-            t.hover_overlay
-        })
-        .hover_motion(HOVER_IN, HOVER_OUT)
+fn can_create_pr(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| {
+        r.github_owner_repo().is_some()
+            && s.status
+                .current_branch
+                .as_deref()
+                .is_some_and(|b| b != r.default_branch)
+    })
 }
 
-fn repositories(s: &AppState, t: &GitTheme) -> El {
-    let width = s.sidebar_width.max(REPO_PANEL_MIN_W);
+fn ordered_repos(s: &AppState) -> Vec<(String, Vec<&Repository>)> {
     let query = s.repo_filter.text.trim().to_lowercase();
-
     let mut by_group: BTreeMap<String, Vec<&Repository>> = BTreeMap::new();
     for repo in &s.store.repositories {
         if !query.is_empty() {
@@ -174,18 +192,288 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
     if let Some(group) = other {
         ordered.push(("Other".to_string(), group));
     }
+    ordered
+}
 
-    let mut rows = Vec::new();
-    let mut content_h = 0.0;
-    for (group, repos) in ordered {
-        rows.push(group_header(t, &format!("repo-group-{group}"), &group));
-        content_h += GROUP_HEADER_HEIGHT;
-        for repo in repos {
-            rows.push(repo_row(s, t, repo));
-            content_h += REPO_ROW_HEIGHT;
+fn filtered_worktrees(s: &AppState) -> Vec<&WorktreeInfo> {
+    let query = s.worktree_filter.text.trim().to_lowercase();
+    s.worktrees
+        .iter()
+        .filter(|wt| {
+            if query.is_empty() {
+                return true;
+            }
+            let path = wt.path.to_string_lossy().to_lowercase();
+            let branch = wt.branch.as_deref().unwrap_or_default().to_lowercase();
+            wt.name.to_lowercase().contains(&query)
+                || path.contains(&query)
+                || branch.contains(&query)
+        })
+        .collect()
+}
+
+fn ordered_branches(s: &AppState) -> (Vec<&Branch>, Vec<&Branch>, Vec<&Branch>) {
+    let query = s.branch_filter.text.trim().to_lowercase();
+    let mut defaults = Vec::new();
+    let mut recent = Vec::new();
+    let mut other = Vec::new();
+    for branch in &s.branches {
+        if !query.is_empty()
+            && !branch.short_name.to_lowercase().contains(&query)
+            && !branch.name.to_lowercase().contains(&query)
+        {
+            continue;
+        }
+        if branch.is_default {
+            defaults.push(branch);
+        } else if branch.kind == BranchKind::Local {
+            recent.push(branch);
+        } else {
+            other.push(branch);
         }
     }
-    let content_h = content_h + 6.0;
+    recent.sort_by_key(|branch| std::cmp::Reverse(branch.tip_timestamp));
+    if recent.len() > RECENT_BRANCH_LIMIT {
+        other.extend(recent.drain(RECENT_BRANCH_LIMIT..));
+    }
+    other.sort_by(|a, b| a.name.cmp(&b.name));
+    (defaults, recent, other)
+}
+
+fn filtered_pull_requests(s: &AppState) -> Vec<&PullRequest> {
+    let query = s.pr_filter.text.trim().to_lowercase();
+    s.pull_requests
+        .iter()
+        .filter(|pr| {
+            query.is_empty()
+                || pr.title.to_lowercase().contains(&query)
+                || pr.author_login.to_lowercase().contains(&query)
+                || pr.head_ref.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn foldout_item_count(s: &AppState) -> usize {
+    match s.foldout {
+        Foldout::None => 0,
+        Foldout::Repositories => ordered_repos(s).iter().map(|(_, rs)| rs.len()).sum(),
+        Foldout::Worktrees => filtered_worktrees(s).len(),
+        Foldout::Branches => match s.branch_foldout_tab {
+            BranchFoldoutTab::Branches => {
+                let (d, r, o) = ordered_branches(s);
+                d.len() + r.len() + o.len()
+            }
+            BranchFoldoutTab::PullRequests => filtered_pull_requests(s).len(),
+        },
+    }
+}
+
+fn handle_foldout_key(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
+    if s.context_menu.is_some() {
+        return false;
+    }
+    match &key.key {
+        Key::Escape => {
+            s.foldout = Foldout::None;
+            true
+        }
+        Key::Down => {
+            let count = foldout_item_count(s);
+            if count > 0 {
+                s.foldout_selected_index = (s.foldout_selected_index + 1) % count;
+            }
+            true
+        }
+        Key::Up => {
+            let count = foldout_item_count(s);
+            if count > 0 {
+                s.foldout_selected_index = if s.foldout_selected_index == 0 {
+                    count - 1
+                } else {
+                    s.foldout_selected_index - 1
+                };
+            }
+            true
+        }
+        Key::Enter => {
+            activate_selected_foldout_item(s);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn activate_selected_foldout_item(s: &mut AppState) {
+    let idx = s.foldout_selected_index;
+    match s.foldout {
+        Foldout::None => {}
+        Foldout::Repositories => {
+            let repo_id = {
+                let ordered = ordered_repos(s);
+                let flat: Vec<RepoId> = ordered
+                    .into_iter()
+                    .flat_map(|(_, repos)| repos.into_iter().map(|r| r.id.clone()))
+                    .collect();
+                flat.get(idx.min(flat.len().saturating_sub(1))).cloned()
+            };
+            if let Some(id) = repo_id {
+                s.select_repository(id);
+            }
+        }
+        Foldout::Worktrees => {
+            let target = {
+                let list = filtered_worktrees(s);
+                list.get(idx.min(list.len().saturating_sub(1))).map(|wt| {
+                    (
+                        wt.path.clone(),
+                        wt.name.clone(),
+                        wt.missing || wt.is_prunable,
+                    )
+                })
+            };
+            if let Some((path, name, stale)) = target {
+                if stale {
+                    s.dialog = Dialog::DeleteWorktree {
+                        path,
+                        name,
+                        force: true,
+                    };
+                } else {
+                    s.switch_worktree(path);
+                }
+            }
+        }
+        Foldout::Branches => match s.branch_foldout_tab {
+            BranchFoldoutTab::Branches => {
+                let target = {
+                    let (d, r, o) = ordered_branches(s);
+                    let flat: Vec<(String, bool, bool)> = d
+                        .into_iter()
+                        .chain(r)
+                        .chain(o)
+                        .map(|b| (b.name.clone(), b.kind == BranchKind::Remote, b.is_head))
+                        .collect();
+                    flat.get(idx.min(flat.len().saturating_sub(1))).cloned()
+                };
+                if let Some((name, is_remote, is_head)) = target {
+                    if is_head {
+                        s.foldout = Foldout::None;
+                    } else {
+                        s.execute_context_action(ContextMenuAction::SwitchBranch(name, is_remote));
+                    }
+                }
+            }
+            BranchFoldoutTab::PullRequests => {
+                let target = {
+                    let list = filtered_pull_requests(s);
+                    list.get(idx.min(list.len().saturating_sub(1))).map(|pr| {
+                        (
+                            pr.number,
+                            pr.head_ref.clone(),
+                            pr.head_sha.clone(),
+                            pr.head_repo_clone_url.clone(),
+                        )
+                    })
+                };
+                if let Some((number, head_ref, head_sha, head_repo_clone_url)) = target {
+                    s.execute_context_action(ContextMenuAction::CheckoutPullRequest {
+                        number,
+                        head_ref,
+                        head_sha,
+                        head_repo_clone_url,
+                    });
+                }
+            }
+        },
+    }
+}
+
+fn scroll_list(key: &str, height: f32, rows: Vec<El>) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .h(height.max(0.0))
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(rows)
+}
+
+/// Filter field plus an optional trailing action button, GitHub Desktop's foldout header row.
+fn top_bar(t: &GitTheme, key: &str, field: El, action: Option<El>) -> El {
+    let mut bar = row()
+        .key(key)
+        .w_full()
+        .h(TOP_BAR_HEIGHT)
+        .px(SPACING)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .child(field.grow(1.0).min_w(0.0));
+    if let Some(action) = action {
+        bar = bar.child(action);
+    }
+    bar
+}
+
+/// Selection- and keyboard-highlight-aware list row background.
+fn list_row(t: &GitTheme, key: String, height: f32, selected: bool, kbd_selected: bool) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(height)
+        .px(SPACING)
+        .gap(8.0)
+        .center_y()
+        .fill(if selected {
+            t.box_selected_bg
+        } else if kbd_selected {
+            t.hover_overlay
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected {
+            t.box_selected_bg
+        } else {
+            t.hover_overlay
+        })
+        .hover_motion(HOVER_IN, HOVER_OUT)
+}
+
+fn repositories(s: &AppState, t: &GitTheme) -> El {
+    let width = s.sidebar_width.max(REPO_PANEL_MIN_W);
+    let query_empty = s.repo_filter.text.trim().is_empty();
+    let ordered = ordered_repos(s);
+    let total_repos: usize = ordered.iter().map(|(_, rs)| rs.len()).sum();
+    let active_kbd = s.foldout_selected_index.min(total_repos.saturating_sub(1));
+
+    let mut rows = Vec::new();
+    let mut content_h;
+    if total_repos == 0 {
+        rows.push(empty_state(
+            t,
+            "repo-foldout-empty",
+            if query_empty {
+                "No repositories yet"
+            } else {
+                "No matching repositories"
+            },
+        ));
+        content_h = EMPTY_STATE_HEIGHT;
+    } else {
+        content_h = 0.0;
+        let mut flat_idx = 0usize;
+        for (group, repos) in ordered {
+            rows.push(group_header(t, &format!("repo-group-{group}"), &group));
+            content_h += GROUP_HEADER_HEIGHT;
+            for repo in repos {
+                rows.push(repo_row(s, t, repo, flat_idx == active_kbd));
+                flat_idx += 1;
+                content_h += REPO_ROW_HEIGHT;
+            }
+        }
+        content_h += 6.0;
+    }
     let list_h = content_h.min(REPO_PANEL_MAX_H - TOP_BAR_HEIGHT);
 
     let add_menu = vec![
@@ -233,7 +521,7 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
         TOP_BAR_HEIGHT + list_h,
         false,
     )
-    .child(top_bar(t, "repo-foldout-top", filter, add))
+    .child(top_bar(t, "repo-foldout-top", filter, Some(add)))
     .child(scroll_list("repo-foldout-list", list_h, rows).pb(6.0))
 }
 
@@ -264,7 +552,7 @@ fn dropdown_button(
     k.elevate(b, &k.elevation.button_neutral)
 }
 
-fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository) -> El {
+fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository, kbd_selected: bool) -> El {
     let selected = s.store.selected_repo_id.as_ref() == Some(&repo.id);
     let open_id = repo.id.clone();
     let menu_id = repo.id.clone();
@@ -272,6 +560,8 @@ fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository) -> El {
         &icons::LOCK
     } else if repo.is_fork {
         &icons::REPO_FORKED
+    } else if repo.is_origin() {
+        &icons::ORIGIN
     } else {
         &icons::REPO
     };
@@ -281,6 +571,7 @@ fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository) -> El {
         format!("repo-row-{}", repo.id.0),
         REPO_ROW_HEIGHT,
         selected,
+        kbd_selected,
     )
     .cursor(Cursor::Pointer)
     .on_press(move |s: &mut AppState| s.select_repository(open_id.clone()))
@@ -306,6 +597,9 @@ fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository) -> El {
             .min_w(0.0),
     );
 
+    if repo.is_origin_inbound_mirror() {
+        r = r.child(muted_pill(t, "mirror".to_string()));
+    }
     if repo.missing {
         r = r.child(icon(&icons::ALERT, 12.0).color(t.warning));
     } else {
@@ -346,7 +640,7 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
             false,
         ),
         menu_action(
-            "Show in file manager",
+            &format!("Show in {}", theme::os_file_manager_name()),
             ContextMenuAction::RevealRepo(id.clone()),
             true,
             false,
@@ -382,23 +676,30 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
 
 fn worktrees(s: &AppState, t: &GitTheme) -> El {
     let width = WORKTREE_PANEL_W.max(toolbar::WORKTREE_BUTTON_W + 1.0);
-    let query = s.worktree_filter.text.trim().to_lowercase();
-    let worktrees: Vec<&WorktreeInfo> = s
-        .worktrees
-        .iter()
-        .filter(|wt| {
-            if query.is_empty() {
-                return true;
-            }
-            let path = wt.path.to_string_lossy().to_lowercase();
-            let branch = wt.branch.as_deref().unwrap_or_default().to_lowercase();
-            wt.name.to_lowercase().contains(&query)
-                || path.contains(&query)
-                || branch.contains(&query)
-        })
-        .collect();
-    let content_h = worktrees.len() as f32 * WORKTREE_ROW_HEIGHT + 6.0;
-    let list_h = content_h.min(WORKTREE_PANEL_MAX_H - TOP_BAR_HEIGHT);
+    let worktrees = filtered_worktrees(s);
+    let active_kbd = s
+        .foldout_selected_index
+        .min(worktrees.len().saturating_sub(1));
+
+    let (rows, content_h) = if worktrees.is_empty() {
+        (
+            vec![empty_state(
+                t,
+                "worktree-foldout-empty",
+                "No matching worktrees",
+            )],
+            EMPTY_STATE_HEIGHT,
+        )
+    } else {
+        let len = worktrees.len();
+        let rows = worktrees
+            .into_iter()
+            .enumerate()
+            .map(|(idx, wt)| worktree_row(s, t, wt, idx == active_kbd))
+            .collect();
+        (rows, len as f32 * WORKTREE_ROW_HEIGHT + 6.0)
+    };
+    let list_h = content_h.min(WORKTREE_PANEL_MAX_H - TOP_BAR_HEIGHT - FOOTER_HEIGHT);
 
     let filter = theme::input_box(
         t,
@@ -408,12 +709,22 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
         |s: &mut AppState| &mut s.worktree_filter,
     )
     .autofocus();
+    let prune = theme::secondary_button(
+        t,
+        "worktree-foldout-prune",
+        "Prune",
+        true,
+        |s: &mut AppState, _| {
+            s.execute_context_action(ContextMenuAction::PruneWorktrees);
+        },
+    );
     let new = theme::secondary_button(
         t,
         "worktree-foldout-new",
-        "New Worktree",
+        "New Worktree…",
         true,
         |s: &mut AppState, _| {
+            s.foldout = Foldout::None;
             s.modal_field_1.clear();
             s.modal_field_2.clear();
             s.dialog = Dialog::CreateWorktree {
@@ -422,24 +733,32 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
             };
         },
     );
+    let footer = row()
+        .key("worktree-foldout-footer")
+        .w_full()
+        .h(FOOTER_HEIGHT)
+        .px(SPACING)
+        .gap(8.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(prune)
+        .child(el().grow(1.0).min_w(0.0))
+        .child(new);
 
-    let rows = worktrees
-        .into_iter()
-        .map(|wt| worktree_row(s, t, wt))
-        .collect();
     panel(
         t,
         "worktree-foldout",
         width,
         WORKTREE_PANEL_MAX_H,
-        TOP_BAR_HEIGHT + list_h,
+        TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT,
         true,
     )
-    .child(top_bar(t, "worktree-foldout-top", filter, new))
+    .child(top_bar(t, "worktree-foldout-top", filter, None))
     .child(scroll_list("worktree-foldout-list", list_h, rows).pb(6.0))
+    .child(footer)
 }
 
-fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo) -> El {
+fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: bool) -> El {
     let active = match &s.active_worktree_path {
         Some(path) => path == &wt.path,
         None => wt.is_main,
@@ -498,6 +817,8 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo) -> El {
         .gap(2.0)
         .fill(if active {
             t.box_selected_bg
+        } else if kbd_selected {
+            t.hover_overlay
         } else {
             Color::TRANSPARENT
         })
@@ -565,6 +886,18 @@ fn chip(t: &GitTheme, label: &str, glyph: Option<&'static rune::Icon>) -> El {
     )
 }
 
+/// A compact muted pill badge (e.g. "mirror" on Origin inbound mirrors, "↳ #12" on stacked PRs).
+fn muted_pill(t: &GitTheme, label: String) -> El {
+    row()
+        .h(16.0)
+        .px(5.0)
+        .center()
+        .radius(8.0)
+        .fill(t.hover_overlay)
+        .border(1.0, t.border_muted)
+        .child(text(label).font(FONT_SM).color(t.text_muted))
+}
+
 fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec<ContextMenuItem> {
     let editor = s.selected_editor();
     let shell = s.selected_shell();
@@ -586,7 +919,7 @@ fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec
             false,
         ),
         menu_action(
-            "Show in file manager",
+            &format!("Show in {}", theme::os_file_manager_name()),
             ContextMenuAction::RevealWorktree(path.clone()),
             true,
             false,
@@ -630,43 +963,42 @@ fn branch_panel_w() -> f32 {
 }
 
 fn branch_list(s: &AppState, t: &GitTheme) -> El {
-    let query = s.branch_filter.text.trim().to_lowercase();
-    let mut defaults = Vec::new();
-    let mut recent = Vec::new();
-    let mut other = Vec::new();
-    for branch in &s.branches {
-        if !query.is_empty()
-            && !branch.short_name.to_lowercase().contains(&query)
-            && !branch.name.to_lowercase().contains(&query)
-        {
-            continue;
-        }
-        if branch.is_default {
-            defaults.push(branch);
-        } else if branch.kind == BranchKind::Local {
-            recent.push(branch);
-        } else {
-            other.push(branch);
-        }
-    }
-    recent.sort_by_key(|branch| std::cmp::Reverse(branch.tip_timestamp));
-    other.sort_by(|a, b| a.name.cmp(&b.name));
+    let query_empty = s.branch_filter.text.trim().is_empty();
+    let (defaults, recent, other) = ordered_branches(s);
+    let total = defaults.len() + recent.len() + other.len();
+    let active_kbd = s.foldout_selected_index.min(total.saturating_sub(1));
 
     let mut rows = Vec::new();
-    let mut content_h = 6.0;
-    for (label, branches) in [
-        ("Default Branch", defaults),
-        ("Recent Branches", recent),
-        ("Other Branches", other),
-    ] {
-        if branches.is_empty() {
-            continue;
-        }
-        rows.push(group_header(t, &format!("branch-group-{label}"), label));
-        content_h += GROUP_HEADER_HEIGHT;
-        for branch in branches {
-            rows.push(branch_row(s, t, branch));
-            content_h += BRANCH_ROW_HEIGHT;
+    let mut content_h;
+    if total == 0 {
+        rows.push(empty_state(
+            t,
+            "branch-foldout-empty",
+            if query_empty {
+                "No branches"
+            } else {
+                "No matching branches"
+            },
+        ));
+        content_h = EMPTY_STATE_HEIGHT;
+    } else {
+        content_h = 6.0;
+        let mut flat_idx = 0usize;
+        for (label, branches) in [
+            ("Default Branch", defaults),
+            ("Recent Branches", recent),
+            ("Other Branches", other),
+        ] {
+            if branches.is_empty() {
+                continue;
+            }
+            rows.push(group_header(t, &format!("branch-group-{label}"), label));
+            content_h += GROUP_HEADER_HEIGHT;
+            for branch in branches {
+                rows.push(branch_row(s, t, branch, flat_idx == active_kbd));
+                flat_idx += 1;
+                content_h += BRANCH_ROW_HEIGHT;
+            }
         }
     }
 
@@ -705,39 +1037,58 @@ fn branch_list(s: &AppState, t: &GitTheme) -> El {
         true,
     )
     .child(tab_bar(s, t))
-    .child(top_bar(t, "branch-foldout-filter-bar", filter, new))
+    .child(top_bar(t, "branch-foldout-filter-bar", filter, Some(new)))
     .child(scroll_list("branch-foldout-list", list_h, rows).pb(6.0))
     .child(branch_footer(s, t))
 }
 
 fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
-    let query = s.branch_filter.text.trim().to_lowercase();
-    let pull_requests: Vec<&PullRequest> = s
-        .pull_requests
-        .iter()
-        .filter(|pr| {
-            query.is_empty()
-                || pr.title.to_lowercase().contains(&query)
-                || pr.author_login.to_lowercase().contains(&query)
-                || pr.head_ref.to_lowercase().contains(&query)
-        })
-        .collect();
-    let content_h = pull_requests.len() as f32 * PR_ROW_HEIGHT + 6.0;
-    let list_h = content_h.min(BRANCH_PANEL_MAX_H - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT);
-    let panel_h = TAB_BAR_HEIGHT + TOP_BAR_HEIGHT + list_h;
+    let query_empty = s.pr_filter.text.trim().is_empty();
+    let pull_requests = filtered_pull_requests(s);
+    let active_kbd = s
+        .foldout_selected_index
+        .min(pull_requests.len().saturating_sub(1));
+
+    let (rows, content_h) = if pull_requests.is_empty() {
+        (
+            vec![empty_state(
+                t,
+                "pull-request-foldout-empty",
+                if query_empty {
+                    "No open pull requests"
+                } else {
+                    "No matching pull requests"
+                },
+            )],
+            EMPTY_STATE_HEIGHT,
+        )
+    } else {
+        let len = pull_requests.len();
+        let rows = pull_requests
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pr)| pull_request_row(s, t, pr, idx == active_kbd))
+            .collect();
+        (rows, len as f32 * PR_ROW_HEIGHT + 6.0)
+    };
+    let list_h =
+        content_h.min(BRANCH_PANEL_MAX_H - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT - FOOTER_HEIGHT);
+    let panel_h = TAB_BAR_HEIGHT + TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT;
 
     let filter = theme::input_box(
         t,
         "pull-request-foldout-filter",
-        &s.branch_filter,
+        &s.pr_filter,
         "Filter pull requests",
-        |s: &mut AppState| &mut s.branch_filter,
+        |s: &mut AppState| &mut s.pr_filter,
     )
     .autofocus();
     let k = theme::kit(t.dark);
     let refresh = k.elevate(
         row()
             .key("pull-request-foldout-refresh")
+            .role("button")
+            .label("Refresh pull requests")
             .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
             .center()
             .radius(RADIUS)
@@ -746,15 +1097,31 @@ fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
             .hover_motion(HOVER_IN, HOVER_OUT)
             .cursor(Cursor::Pointer)
             .press_scale(0.96)
-            .on_press(|s: &mut AppState| s.request_refresh())
+            .on_press(|s: &mut AppState| s.request_github_metadata())
             .child(icon(&icons::SYNC, 13.0).color(t.text_secondary)),
         &k.elevation.button_neutral,
     );
 
-    let rows = pull_requests
-        .into_iter()
-        .map(|pr| pull_request_row(s, t, pr))
-        .collect();
+    let footer = row()
+        .key("pull-request-foldout-footer")
+        .w_full()
+        .h(FOOTER_HEIGHT)
+        .px(SPACING)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(
+            theme::secondary_button(
+                t,
+                "pull-request-foldout-create",
+                "Create Pull Request…",
+                can_create_pr(s),
+                |s: &mut AppState, _| {
+                    s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+                },
+            )
+            .w_full(),
+        );
+
     panel(
         t,
         "branch-foldout",
@@ -768,9 +1135,10 @@ fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
         t,
         "pull-request-foldout-filter-bar",
         filter,
-        refresh,
+        Some(refresh),
     ))
     .child(scroll_list("pull-request-foldout-list", list_h, rows).pb(6.0))
+    .child(footer)
 }
 
 fn tab_bar(s: &AppState, t: &GitTheme) -> El {
@@ -839,12 +1207,13 @@ fn tab_item(
                 s.request_github_metadata();
             }
             s.branch_foldout_tab = target;
+            s.foldout_selected_index = 0;
         })
         .child(row().grow(1.0).w_full().center().child(inner))
         .child(bar)
 }
 
-fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch) -> El {
+fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch, kbd_selected: bool) -> El {
     let head = branch.is_head;
     let is_remote = branch.kind == BranchKind::Remote;
     let switch_name = branch.name.clone();
@@ -855,6 +1224,7 @@ fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch) -> El {
         format!("branch-row-{}", branch.name),
         BRANCH_ROW_HEIGHT,
         head,
+        kbd_selected,
     )
     .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
         let items = branch_menu(&menu_name, is_remote, head);
@@ -876,12 +1246,16 @@ fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch) -> El {
         .color(if head { t.link } else { t.text_secondary }),
     )
     .child(
-        text(&branch.short_name)
-            .font(if head { FONT_UI_SEMIBOLD } else { FONT_UI })
-            .color(t.text)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
+        text(if is_remote {
+            branch.name.as_str()
+        } else {
+            branch.short_name.as_str()
+        })
+        .font(if head { FONT_UI_SEMIBOLD } else { FONT_UI })
+        .color(t.text)
+        .truncate()
+        .grow(1.0)
+        .min_w(0.0),
     );
 
     if let Some(counts) = branch
@@ -970,22 +1344,38 @@ fn branch_footer(s: &AppState, t: &GitTheme) -> El {
                 true,
                 |s: &mut AppState, _| {
                     s.merge_preview = None;
+                    s.merge_filter.clear();
+                    let current = s.status.current_branch.clone();
+                    let default_branch = s.selected_repo().map(|r| r.default_branch.clone());
+                    let preselect =
+                        default_branch.filter(|def| current.as_deref() != Some(def.as_str()));
+                    let repo_path = s.active_repo_path();
+                    s.foldout = Foldout::None;
                     s.dialog = Dialog::MergeOrRebase {
                         mode: MergeDialogMode::Merge,
-                        selected_branch: None,
+                        selected_branch: preselect.clone(),
                     };
+                    if let (Some(p), Some(branch)) = (repo_path, preselect) {
+                        s.send_bg(BgCommand::PreviewMerge {
+                            repo_path: p,
+                            source_branch: branch,
+                        });
+                    }
                 },
             )
             .w_full(),
         )
 }
 
-fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
+fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest, kbd_selected: bool) -> El {
     let number = pr.number;
     let head_ref = pr.head_ref.clone();
     let head_sha = pr.head_sha.clone();
     let head_repo_clone_url = pr.head_repo_clone_url.clone();
     let current = s.status.current_branch.as_deref() == Some(pr.head_ref.as_str());
+    let updated = jiff::Timestamp::from_str(&pr.updated_at)
+        .map(|ts| format_timestamp(ts.as_second(), s.store.prefs.prefer_absolute_dates))
+        .unwrap_or_else(|_| pr.updated_at.clone());
 
     let mut title = row()
         .w_full()
@@ -1011,6 +1401,21 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
         title = title.child(icon(t.check_icon(status), 12.0).color(t.check_color(status)));
     }
 
+    let mut meta = row().w_full().pl(22.0).gap(6.0).center_y().child(
+        text(format!(
+            "#{} opened by {} · {}",
+            pr.number, pr.author_login, updated
+        ))
+        .font(FONT_SM)
+        .color(t.text_secondary)
+        .shrink()
+        .min_w(0.0)
+        .truncate(),
+    );
+    if let Some(parent) = pr.stack_parent_number {
+        meta = meta.child(muted_pill(t, format!("↳ #{parent}")));
+    }
+
     col()
         .key(format!("pull-request-row-{}", pr.number))
         .w_full()
@@ -1020,6 +1425,8 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
         .gap(2.0)
         .fill(if current {
             t.box_selected_bg
+        } else if kbd_selected {
+            t.hover_overlay
         } else {
             Color::TRANSPARENT
         })
@@ -1039,17 +1446,7 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
             })
         })
         .child(title)
-        .child(
-            text(format!(
-                "#{} opened by {} · {}",
-                pr.number, pr.author_login, pr.updated_at
-            ))
-            .font(FONT_SM)
-            .color(t.text_secondary)
-            .w_full()
-            .pl(22.0)
-            .truncate(),
-        )
+        .child(meta)
 }
 
 fn group_header(t: &GitTheme, key: &str, label: &str) -> El {
