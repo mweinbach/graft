@@ -17,11 +17,22 @@ pub fn app_data_dir() -> PathBuf {
 /// Load persisted store from disk, returning a warning if the existing file could not be read
 /// or parsed (attempting to back up unparseable files to `store.json.corrupt-{epoch}-{nanos}`).
 pub fn load_store_checked() -> (PersistedStore, Option<String>) {
-    let store_path = app_data_dir().join("store.json");
+    let dir = app_data_dir();
+    let store_path = dir.join("store.json");
     let raw = match std::fs::read_to_string(&store_path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (default_store(), None);
+            #[cfg(windows)]
+            {
+                let Some(raw) = try_recover_store_backup(&dir, &store_path) else {
+                    return (default_store(), None);
+                };
+                raw
+            }
+            #[cfg(not(windows))]
+            {
+                return (default_store(), None);
+            }
         }
         Err(err) => {
             return (
@@ -55,6 +66,29 @@ pub fn load_store() -> PersistedStore {
     load_store_checked().0
 }
 
+#[cfg(windows)]
+fn try_recover_store_backup(dir: &Path, store_path: &Path) -> Option<String> {
+    let _guard = STORE_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Ok(raw) = std::fs::read_to_string(store_path) {
+        return Some(raw);
+    }
+    let bak_path = dir.join("store.json.bak");
+    if !bak_path.exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&bak_path).ok()?;
+    if let Err(restore_err) = std::fs::rename(&bak_path, store_path) {
+        tracing::warn!(
+            path = %bak_path.display(),
+            %restore_err,
+            "failed to restore backup store"
+        );
+    }
+    Some(raw)
+}
+
 fn backup_corrupt_store(store_path: &Path, reason: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -70,10 +104,25 @@ fn backup_corrupt_store(store_path: &Path, reason: &str) -> String {
         suffix += 1;
     }
     match std::fs::rename(store_path, &backup_path) {
-        Ok(()) => format!(
-            "Saved settings could not be loaded ({reason}). The previous file was backed up to {}.",
-            backup_path.display()
-        ),
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) =
+                    std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(
+                        path = %backup_path.display(),
+                        %err,
+                        "failed to set permissions on corrupt store backup"
+                    );
+                }
+            }
+            format!(
+                "Saved settings could not be loaded ({reason}). The previous file was backed up to {}.",
+                backup_path.display()
+            )
+        }
         Err(_) => format!(
             "Saved settings could not be loaded ({reason}). Starting with defaults (backup to {} failed).",
             backup_path.display()
@@ -95,6 +144,8 @@ fn remove_temp_store(tmp_path: &Path) {
     }
 }
 
+static STORE_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Atomically save store to disk via unique temp file + rename.
 pub fn save_store(store: &PersistedStore) -> Result<()> {
     use std::io::Write;
@@ -102,8 +153,23 @@ pub fn save_store(store: &PersistedStore) -> Result<()> {
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    let _guard = STORE_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            tracing::warn!(
+                path = %dir.display(),
+                %err,
+                "failed to set permissions on app data directory"
+            );
+        }
+    }
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1275,7 +1341,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_binary(name: &str) -> Option<String> {
+pub(crate) fn resolve_binary(name: &str) -> Option<String> {
     if let Some(path) = std::env::var_os("PATH")
         && std::env::split_paths(&path).any(|dir| is_executable_file(&dir.join(name)))
     {
@@ -1383,10 +1449,11 @@ pub fn open_in_editor_with_shell(
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
         let _ = shell;
         let command = editor.command.to_ascii_lowercase();
         if command.ends_with(".cmd") || command.ends_with(".bat") {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let cmd = editor.command.as_str();
             let tgt = target.to_str().ok_or_else(|| {
@@ -1410,10 +1477,28 @@ pub fn open_in_editor_with_shell(
                     "editor target path contains unsupported cmd.exe characters".to_string(),
                 ));
             }
+            let trailing_backslashes = tgt.bytes().rev().take_while(|&b| b == b'\\').count();
+            let escaped_tgt = if trailing_backslashes == 0 {
+                Cow::Borrowed(tgt)
+            } else {
+                Cow::Owned(format!("{tgt}{}", "\\".repeat(trailing_backslashes)))
+            };
             Command::new("cmd")
                 .arg("/C")
-                .raw_arg(format!("\"\"{cmd}\" \"{tgt}\"\""))
+                .raw_arg(format!("\"\"{cmd}\" \"{escaped_tgt}\"\""))
                 .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+            return Ok(());
+        }
+        if is_terminal_editor(editor) {
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let mut process = Command::new(&editor.command);
+            if target.is_dir() {
+                process.current_dir(target);
+            }
+            process
+                .arg(safe_path_arg(target).as_os_str())
+                .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn()?;
             return Ok(());
         }
@@ -1439,10 +1524,6 @@ pub fn open_in_editor(editor: &ExternalEditor, target: &Path) -> Result<()> {
     open_in_editor_with_shell(editor, None, target)
 }
 
-#[cfg(any(
-    target_os = "macos",
-    all(not(target_os = "macos"), not(target_os = "windows"))
-))]
 fn is_terminal_editor(editor: &ExternalEditor) -> bool {
     if matches!(
         editor.id.as_str(),
@@ -1451,12 +1532,24 @@ fn is_terminal_editor(editor: &ExternalEditor) -> bool {
         return true;
     }
     editor.bundle_id.is_none()
-        && matches!(
-            Path::new(&editor.command)
-                .file_name()
-                .and_then(|name| name.to_str()),
-            Some("nvim" | "vim" | "vi" | "hx" | "helix" | "nano" | "emacs")
-        )
+        && Path::new(&editor.command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "nvim"
+                        | "nvim.exe"
+                        | "vim"
+                        | "vim.exe"
+                        | "vi"
+                        | "hx"
+                        | "hx.exe"
+                        | "helix"
+                        | "nano"
+                        | "emacs"
+                )
+            })
 }
 
 #[cfg(target_os = "macos")]
@@ -1700,25 +1793,38 @@ fn open_in_shell_linux(shell: &ExternalShell, repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn nearest_existing_dir(target: &Path) -> &Path {
+    target
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.is_dir())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Reveal a file or directory in Finder / Explorer / file manager.
 pub fn reveal_in_file_manager(target: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let mut command = Command::new("open");
-        if !target.is_dir() {
-            command.arg("-R");
+        if target.symlink_metadata().is_err() {
+            let dir = nearest_existing_dir(target);
+            command.arg("--").arg(safe_path_arg(dir).as_os_str());
+        } else {
+            if !target.is_dir() {
+                command.arg("-R");
+            }
+            command.arg("--").arg(safe_path_arg(target).as_os_str());
         }
-        command
-            .arg("--")
-            .arg(safe_path_arg(target).as_os_str())
-            .spawn()?;
+        command.spawn()?;
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
     {
         let mut command = Command::new("explorer.exe");
-        if target.is_dir() {
+        if target.symlink_metadata().is_err() {
+            command.arg(nearest_existing_dir(target));
+        } else if target.is_dir() {
             command.arg(target);
         } else {
             command.arg(format!("/select,{}", target.display()));
@@ -1732,7 +1838,10 @@ pub fn reveal_in_file_manager(target: &Path) -> Result<()> {
         let dir = if target.is_dir() {
             target
         } else {
-            target.parent().unwrap_or(target)
+            target
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
         };
         Command::new("xdg-open")
             .arg(safe_path_arg(dir).as_os_str())

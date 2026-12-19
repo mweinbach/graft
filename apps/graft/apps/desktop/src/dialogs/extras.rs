@@ -46,6 +46,7 @@ fn mini_button(
     key: String,
     label: &str,
     danger: bool,
+    enabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let (fg, bg, hover_bg, border) = if danger {
@@ -63,7 +64,7 @@ fn mini_button(
             t.border_muted,
         )
     };
-    row()
+    let mut btn = row()
         .key(key)
         .h(22.0)
         .px(7.0)
@@ -72,11 +73,17 @@ fn mini_button(
         .radius(RADIUS_SM)
         .fill(bg)
         .border(1.0, border)
-        .hover_fill(hover_bg)
         .hover_motion(HOVER_IN, HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(text(label.to_string()).font(FONT_SM_MEDIUM).color(fg))
+        .child(text(label.to_string()).font(FONT_SM_MEDIUM).color(fg));
+    if enabled {
+        btn = btn
+            .hover_fill(hover_bg)
+            .cursor(Cursor::Pointer)
+            .on_press(on_press);
+    } else {
+        btn = btn.opacity(0.5).disabled(true);
+    }
+    btn
 }
 
 fn pill_chip(
@@ -154,7 +161,11 @@ fn discard_selected_lines(s: &AppState, t: &GitTheme, path: &str, line_count: us
     let line_word = if line_count == 1 { "line" } else { "lines" };
     let message =
         format!("Discard {line_count} selected {line_word} in {path}? This cannot be undone.");
-    let can_discard = s.active_repo_path().is_some() && s.pending_discard_selection.is_some();
+    let can_discard = s.active_repo_path().is_some()
+        && s.pending_discard_selection.is_some()
+        && s.selected_repo().is_some_and(|r| !r.missing)
+        && s.progress.is_none()
+        && !s.viewing_stash;
 
     let body = dialog_body().child(
         row()
@@ -198,16 +209,21 @@ fn discard_selected_lines(s: &AppState, t: &GitTheme, path: &str, line_count: us
                 "Discard Lines",
                 can_discard,
                 |s: &mut AppState, _| {
-                    if let (Some(repo_path), Some((file, selection))) =
-                        (s.active_repo_path(), s.pending_discard_selection.take())
-                    {
-                        s.send_bg(BgCommand::DiscardSelectedLines {
+                    if s.selected_repo().is_some_and(|r| !r.missing)
+                        && s.progress.is_none()
+                        && !s.viewing_stash
+                        && let (Some(repo_path), Some((file, selection))) =
+                            (s.active_repo_path(), s.pending_discard_selection.clone())
+                        && s.try_send_bg(BgCommand::DiscardSelectedLines {
                             repo_path,
                             file,
                             selection,
-                        });
+                        })
+                        .is_some()
+                    {
+                        s.pending_discard_selection = None;
+                        dismiss_dialog(s);
                     }
-                    dismiss_dialog(s);
                 },
             )),
     )
@@ -459,6 +475,24 @@ fn create_pull_request(
                 names.push(b.name.clone());
             }
         }
+        if names.is_empty() {
+            for b in &s.branches {
+                if b.kind != BranchKind::Remote {
+                    continue;
+                }
+                let stripped = b
+                    .name
+                    .split_once('/')
+                    .map_or(b.name.as_str(), |(_, rest)| rest);
+                if !stripped.is_empty()
+                    && stripped != "HEAD"
+                    && attached_head.as_deref() != Some(stripped)
+                    && !names.iter().any(|n| n == stripped)
+                {
+                    names.push(stripped.to_string());
+                }
+            }
+        }
         names.sort_by(|a, b| {
             let a_default = s.branches.iter().any(|br| br.name == *a && br.is_default);
             let b_default = s.branches.iter().any(|br| br.name == *b && br.is_default);
@@ -617,17 +651,39 @@ fn create_pull_request(
                     t,
                     "create-pr-push-now",
                     "Push now",
-                    s.active_repo_path().is_some() && attached_head.is_some(),
-                    move |s: &mut AppState, _| {
-                        if let (Some(repo_path), Some(branch)) =
-                            (s.active_repo_path(), attached_head_branch(s))
+                    s.active_repo_path().is_some()
+                        && attached_head.is_some()
+                        && !s.status.is_unborn
+                        && s.progress.is_none()
+                        && s.selected_repo()
+                            .is_some_and(|r| !r.missing && r.remote_url.is_some()),
+                    |s: &mut AppState, _| {
+                        if !s.status.is_unborn
+                            && s.progress.is_none()
+                            && s.selected_repo()
+                                .is_some_and(|r| !r.missing && r.remote_url.is_some())
+                            && let (Some(repo_path), Some(branch)) =
+                                (s.active_repo_path(), attached_head_branch(s))
                         {
-                            s.send_bg(BgCommand::Push {
+                            let set_upstream = s.status.upstream.is_none();
+                            if s.try_send_bg(BgCommand::Push {
                                 repo_path,
-                                branch,
-                                set_upstream: needs_upstream,
+                                branch: branch.clone(),
+                                set_upstream,
                                 force_with_lease: false,
-                            });
+                            })
+                            .is_some()
+                            {
+                                s.progress = Some(git_core::GitProgress {
+                                    title: if set_upstream {
+                                        "Publishing branch…".into()
+                                    } else {
+                                        "Pushing origin…".into()
+                                    },
+                                    description: branch,
+                                    fraction: None,
+                                });
+                            }
                         }
                     },
                 )),
@@ -677,8 +733,11 @@ fn create_pull_request(
 
     let can_submit = !s.modal_field_1.text.trim().is_empty()
         && attached_head.is_some()
+        && !s.status.is_unborn
         && !trimmed_base.is_empty()
         && attached_head.as_deref() != Some(trimmed_base)
+        && selected_repo.is_some_and(|r| !r.missing)
+        && s.progress.is_none()
         && selected_account.is_some()
         && repo_target.is_some();
     let submit_label = if draft {
@@ -704,7 +763,13 @@ fn create_pull_request(
                         let Some(head) = attached_head_branch(s) else {
                             return;
                         };
-                        if title.is_empty() || submit_base.is_empty() || head == submit_base {
+                        if title.is_empty()
+                            || submit_base.is_empty()
+                            || head == submit_base
+                            || s.status.is_unborn
+                            || s.selected_repo().is_none_or(|r| r.missing)
+                            || s.progress.is_some()
+                        {
                             return;
                         }
                         if let (Some(account), Some((owner, repo))) =
@@ -718,13 +783,16 @@ fn create_pull_request(
                                 draft,
                                 stack_on: submit_stack_on,
                             };
-                            s.send_bg(BgCommand::CreatePullRequest {
+                            if s.try_send_bg(BgCommand::CreatePullRequest {
                                 account,
                                 owner,
                                 repo,
                                 opts,
-                            });
-                            dismiss_dialog(s);
+                            })
+                            .is_some()
+                            {
+                                dismiss_dialog(s);
+                            }
                         }
                     },
                 )),
@@ -732,7 +800,10 @@ fn create_pull_request(
 }
 
 fn reword_commit(s: &AppState, t: &GitTheme, sha: &str, short_sha: &str) -> El {
-    let can_save = !s.modal_field_1.text.trim().is_empty() && s.active_repo_path().is_some();
+    let can_save = !s.modal_field_1.text.trim().is_empty()
+        && s.active_repo_path().is_some()
+        && s.selected_repo().is_some_and(|r| !r.missing)
+        && s.progress.is_none();
     let sha_owned = sha.to_string();
     let title = format!("Reword Commit {short_sha}");
 
@@ -777,18 +848,23 @@ fn reword_commit(s: &AppState, t: &GitTheme, sha: &str, short_sha: &str) -> El {
                     can_save,
                     move |s: &mut AppState, _| {
                         let summary = s.modal_field_1.text.trim().to_string();
-                        if summary.is_empty() {
+                        if summary.is_empty()
+                            || s.selected_repo().is_none_or(|r| r.missing)
+                            || s.progress.is_some()
+                        {
                             return;
                         }
-                        if let Some(repo_path) = s.active_repo_path() {
-                            s.send_bg(BgCommand::RewordCommit {
+                        if let Some(repo_path) = s.active_repo_path()
+                            && s.try_send_bg(BgCommand::RewordCommit {
                                 repo_path,
                                 sha: sha_owned.clone(),
                                 summary,
                                 description: s.modal_textarea.text.trim().to_string(),
-                            });
+                            })
+                            .is_some()
+                        {
+                            dismiss_dialog(s);
                         }
-                        dismiss_dialog(s);
                     },
                 )),
         )
@@ -837,21 +913,29 @@ fn drop_commit_confirm(
                     t,
                     "drop-commit-confirm",
                     "Drop Commit",
-                    s.active_repo_path().is_some(),
+                    s.active_repo_path().is_some()
+                        && s.selected_repo().is_some_and(|r| !r.missing)
+                        && s.progress.is_none(),
                     move |s: &mut AppState, _| {
-                        if let Some(repo_path) = s.active_repo_path() {
-                            s.send_bg(BgCommand::DropCommit {
+                        if s.selected_repo().is_some_and(|r| !r.missing)
+                            && s.progress.is_none()
+                            && let Some(repo_path) = s.active_repo_path()
+                            && s.try_send_bg(BgCommand::DropCommit {
                                 repo_path,
                                 sha: sha_owned.clone(),
-                            });
+                            })
+                            .is_some()
+                        {
+                            dismiss_dialog(s);
                         }
-                        dismiss_dialog(s);
                     },
                 )),
         )
 }
 
 fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
+    let can_refresh =
+        s.active_repo_path().is_some() && s.selected_repo().is_some_and(|r| !r.missing);
     let mut body = dialog_body().child(dialog_subtitle(
         t,
         "Recover commits, branches, or states lost to reset, rebase, or amend.",
@@ -860,6 +944,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
     if s.reflog_entries.is_empty() {
         body = body.child(empty_list_box(t, "No reflog entries found."));
     } else {
+        let can_mutate = can_refresh && s.progress.is_none();
         let mut list = col().w_full().max_h(400.0).gap(4.0).scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -952,11 +1037,17 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                             format!("reflog-checkout-{entry_key}"),
                             "Checkout",
                             false,
+                            can_mutate,
                             move |s: &mut AppState| {
-                                dismiss_dialog(s);
-                                s.execute_context_action(ContextMenuAction::CheckoutCommit(
-                                    sha_checkout.clone(),
-                                ));
+                                if s.active_repo_path().is_some()
+                                    && s.selected_repo().is_some_and(|r| !r.missing)
+                                    && s.progress.is_none()
+                                {
+                                    dismiss_dialog(s);
+                                    s.execute_context_action(ContextMenuAction::CheckoutCommit(
+                                        sha_checkout.clone(),
+                                    ));
+                                }
                             },
                         ))
                         .child(mini_button(
@@ -964,10 +1055,18 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                             format!("reflog-branch-{entry_key}"),
                             "Branch",
                             false,
+                            can_mutate,
                             move |s: &mut AppState| {
-                                s.execute_context_action(
-                                    ContextMenuAction::CreateBranchFromCommit(sha_branch.clone()),
-                                );
+                                if s.active_repo_path().is_some()
+                                    && s.selected_repo().is_some_and(|r| !r.missing)
+                                    && s.progress.is_none()
+                                {
+                                    s.execute_context_action(
+                                        ContextMenuAction::CreateBranchFromCommit(
+                                            sha_branch.clone(),
+                                        ),
+                                    );
+                                }
                             },
                         ))
                         .child(mini_button(
@@ -975,13 +1074,19 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                             format!("reflog-reset-{entry_key}"),
                             "Reset",
                             true,
+                            can_mutate,
                             move |s: &mut AppState| {
-                                s.dialog = Dialog::ResetConfirm {
-                                    sha: sha_reset.clone(),
-                                    short_sha: short_sha_reset.clone(),
-                                    summary: msg_reset.clone(),
-                                    mode: ResetMode::Mixed,
-                                };
+                                if s.active_repo_path().is_some()
+                                    && s.selected_repo().is_some_and(|r| !r.missing)
+                                    && s.progress.is_none()
+                                {
+                                    s.dialog = Dialog::ResetConfirm {
+                                        sha: sha_reset.clone(),
+                                        short_sha: short_sha_reset.clone(),
+                                        summary: msg_reset.clone(),
+                                        mode: ResetMode::Mixed,
+                                    };
+                                }
                             },
                         )),
                 );
@@ -998,9 +1103,11 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                     t,
                     "reflog-refresh",
                     "Refresh",
-                    s.active_repo_path().is_some(),
+                    can_refresh,
                     |s: &mut AppState, _| {
-                        if let Some(repo_path) = s.active_repo_path() {
+                        if s.selected_repo().is_some_and(|r| !r.missing)
+                            && let Some(repo_path) = s.active_repo_path()
+                        {
                             s.send_bg(BgCommand::LoadReflog { repo_path });
                         }
                     },
@@ -1071,17 +1178,27 @@ fn file_history_dialog(s: &AppState, t: &GitTheme, path: &str) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
                     dismiss_dialog(s);
+                    let can_load = s.selected_repo().is_some_and(|r| !r.missing);
+                    if !s.fixture_mode && !can_load {
+                        return;
+                    }
                     s.set_tab(SidebarTab::History);
+                    let prev_selection = s.selected_commit_shas.clone();
                     s.select_commit(sha.clone(), false, false);
                     s.active_commit_file = Some(target_path.clone());
-                    if !s.fixture_mode
-                        && !s.commits.iter().any(|c| c.sha == sha)
-                        && let Some(repo_path) = s.active_repo_path()
-                    {
-                        s.send_bg(BgCommand::LoadCommitDetails {
-                            repo_path,
-                            commits: vec![selected_commit.clone()],
-                        });
+                    if !s.fixture_mode {
+                        let in_commits = s.commits.iter().any(|c| c.sha == sha);
+                        if in_commits || s.selected_commit_shas == prev_selection {
+                            s.commit_file_diff = None;
+                        }
+                        if (!in_commits || s.selected_commit_shas == prev_selection)
+                            && let Some(repo_path) = s.active_repo_path()
+                        {
+                            s.send_bg(BgCommand::LoadCommitDetails {
+                                repo_path,
+                                commits: vec![selected_commit.clone()],
+                            });
+                        }
                     }
                 })
                 .child(theme::avatar_badge_themed(
@@ -1190,6 +1307,7 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
                     row()
                         .h(18.0)
                         .px(6.0)
+                        .max_w(140.0)
                         .shrink_by(0.0)
                         .center()
                         .radius(RADIUS_SM)
@@ -1197,7 +1315,8 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
                         .child(
                             text(entry.repo_name.clone())
                                 .font(FONT_SM)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .truncate(),
                         ),
                 );
             }
@@ -1213,6 +1332,7 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
                     format!("cmdlog-copy-{}", entry.id),
                     "Copy",
                     false,
+                    true,
                     move |s: &mut AppState| {
                         s.copy_text(copy_payload.clone(), "Copied command");
                     },

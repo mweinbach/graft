@@ -40,6 +40,8 @@ fn operation_conflicts(s: &AppState) -> Vec<ConflictFile> {
 
 pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
     let conflicts = operation_conflicts(s);
+    let has_local = s.selected_repo().is_some_and(|r| !r.missing);
+    let can_mutate = has_local && s.progress.is_none();
     let op = s.status.operation.clone();
     let has_op = !matches!(op, RepoOperationState::None);
     let all_resolved = conflicts.is_empty();
@@ -83,7 +85,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                 ),
         );
     }
-    let can_open_editor = s.selected_editor().is_some();
+    let can_open_editor = has_local && s.selected_editor().is_some();
     for conflict in &conflicts {
         let path = conflict.path.clone();
         let is_previewed = s.conflict_preview_path.as_deref() == Some(path.as_str());
@@ -122,13 +124,17 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                                 .hover_fill(t.box_hover_bg)
                                 .hover_motion(HOVER_IN, HOVER_OUT)
                                 .on_press(move |s: &mut AppState| {
-                                    s.conflict_preview_path = Some(preview_path.clone());
-                                    s.conflict_preview_text.clear();
-                                    if let Some(repo_path) = s.active_repo_path() {
-                                        s.send_bg(BgCommand::LoadConflictPreview {
-                                            repo_path,
-                                            path: preview_path.clone(),
-                                        });
+                                    if s.selected_repo().is_some_and(|r| !r.missing)
+                                        && let Some(repo_path) = s.active_repo_path()
+                                    {
+                                        s.conflict_preview_path = Some(preview_path.clone());
+                                        s.conflict_preview_text.clear();
+                                        s.conflict_preview_loading = s
+                                            .try_send_bg(BgCommand::LoadConflictPreview {
+                                                repo_path,
+                                                path: preview_path.clone(),
+                                            })
+                                            .is_some();
                                     }
                                 }),
                         )
@@ -163,7 +169,9 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             "Open in Editor",
                             can_open_editor,
                             move |s: &mut AppState, _| {
-                                if let Some(repo_path) = s.active_repo_path() {
+                                if s.selected_repo().is_some_and(|r| !r.missing)
+                                    && let Some(repo_path) = s.active_repo_path()
+                                {
                                     s.open_path_in_editor(&repo_path.join(&editor_path));
                                 }
                             },
@@ -172,7 +180,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             t,
                             format!("conflict-ours-{path}"),
                             "Use Ours",
-                            true,
+                            can_mutate,
                             move |s: &mut AppState, _| {
                                 s.execute_context_action(ContextMenuAction::ResolveConflictWith {
                                     path: ours_path.clone(),
@@ -184,7 +192,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             t,
                             format!("conflict-theirs-{path}"),
                             "Use Theirs",
-                            true,
+                            can_mutate,
                             move |s: &mut AppState, _| {
                                 s.execute_context_action(ContextMenuAction::ResolveConflictWith {
                                     path: theirs_path.clone(),
@@ -196,7 +204,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             t,
                             format!("conflict-both-{path}"),
                             "Use Both",
-                            true,
+                            can_mutate && conflict.conflict_markers > 0,
                             move |s: &mut AppState, _| {
                                 s.execute_context_action(ContextMenuAction::ResolveConflictWith {
                                     path: both_path.clone(),
@@ -208,7 +216,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             t,
                             format!("conflict-mark-{path}"),
                             "Mark Resolved",
-                            true,
+                            can_mutate,
                             move |s: &mut AppState, _| {
                                 s.execute_context_action(ContextMenuAction::ResolveConflictWith {
                                     path: resolved_path.clone(),
@@ -227,8 +235,10 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
     if let Some(preview_path) = s.conflict_preview_path.as_deref()
         && conflicts.iter().any(|c| c.path == preview_path)
     {
-        let preview_body = if s.conflict_preview_text.is_empty() {
+        let preview_body = if s.conflict_preview_loading {
             text("Loading preview…").font(FONT_SM).color(t.text_muted)
+        } else if s.conflict_preview_text.is_empty() {
+            text("(empty file)").font(FONT_SM).color(t.text_muted)
         } else {
             text(s.conflict_preview_text.clone())
                 .font(FONT_MONO_SM)
@@ -266,7 +276,7 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
         body = body.child(hint_text(
             t,
             "Binary or delete/modify conflicts show 0 markers and still exist until resolved \
-             with Use Ours, Use Theirs, Use Both, Mark Resolved, or your editor.",
+             with Use Ours, Use Theirs, Mark Resolved, or your editor.",
         ));
     }
 
@@ -278,34 +288,45 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                 t,
                 "conflicts-abort",
                 "Abort",
-                true,
+                can_mutate,
                 move |s: &mut AppState, _| {
-                    if let Some(repo_path) = s.active_repo_path() {
-                        s.send_bg(BgCommand::AbortOp {
+                    if s.selected_repo().is_some_and(|r| !r.missing)
+                        && s.progress.is_none()
+                        && let Some(repo_path) = s.active_repo_path()
+                        && s.try_send_bg(BgCommand::AbortOp {
                             repo_path,
                             op: abort_op.clone(),
-                        });
+                        })
+                        .is_some()
+                    {
+                        s.conflict_preview_path = None;
+                        s.conflict_preview_text.clear();
+                        s.conflict_preview_loading = false;
+                        dismiss_dialog(s);
                     }
-                    s.conflict_preview_path = None;
-                    s.conflict_preview_text.clear();
-                    dismiss_dialog(s);
                 },
             ))
             .child(theme::primary_button(
                 t,
                 "conflicts-continue",
                 "Continue",
-                all_resolved,
+                all_resolved && can_mutate,
                 move |s: &mut AppState, _| {
-                    if let Some(repo_path) = s.active_repo_path() {
-                        s.send_bg(BgCommand::ContinueOp {
+                    if s.selected_repo().is_some_and(|r| !r.missing)
+                        && s.progress.is_none()
+                        && operation_conflicts(s).is_empty()
+                        && let Some(repo_path) = s.active_repo_path()
+                        && s.try_send_bg(BgCommand::ContinueOp {
                             repo_path,
                             op: continue_op.clone(),
-                        });
+                        })
+                        .is_some()
+                    {
+                        s.conflict_preview_path = None;
+                        s.conflict_preview_text.clear();
+                        s.conflict_preview_loading = false;
+                        dismiss_dialog(s);
                     }
-                    s.conflict_preview_path = None;
-                    s.conflict_preview_text.clear();
-                    dismiss_dialog(s);
                 },
             ))
     } else if conflicts.is_empty() {

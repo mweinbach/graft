@@ -154,9 +154,9 @@ pub fn read_conflict_preview(repo_path: &Path, path: &str, max_lines: usize) -> 
     }
     let full_path = repo_path.join(rel);
     let metadata = std::fs::symlink_metadata(&full_path)?;
-    if metadata.file_type().is_symlink() {
+    if !metadata.file_type().is_file() {
         return Err(crate::model::GitError::InvalidInput(format!(
-            "conflict file path cannot be a symlink: {path}"
+            "conflict file path must be a regular file: {path}"
         )));
     }
     let canon_repo = std::fs::canonicalize(repo_path)?;
@@ -362,16 +362,27 @@ pub fn read_commit_details(repo_path: &Path, commits: &[Commit]) -> Result<Commi
 
     let mut files: BTreeMap<String, FileChange> = BTreeMap::new();
     for (additions, deletions, old_path, path) in parse_numstat(&numstat.stdout) {
-        files.insert(
-            path.clone(),
-            file_change(
-                path,
-                old_path,
-                FileStatusKind::Modified,
-                additions,
-                deletions,
-            ),
-        );
+        match files.get_mut(&path) {
+            Some(file) => {
+                file.additions = file.additions.saturating_add(additions);
+                file.deletions = file.deletions.saturating_add(deletions);
+                if old_path.is_some() {
+                    file.old_path = old_path;
+                }
+            }
+            None => {
+                files.insert(
+                    path.clone(),
+                    file_change(
+                        path,
+                        old_path,
+                        FileStatusKind::Modified,
+                        additions,
+                        deletions,
+                    ),
+                );
+            }
+        }
     }
     for (status, old_path, path) in parse_name_status(&status.stdout) {
         match files.get_mut(&path) {

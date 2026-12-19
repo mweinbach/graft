@@ -105,6 +105,21 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
         } => {
             let op = s.status.operation.clone();
             let has_op = !matches!(op, RepoOperationState::None);
+            let is_bisecting = matches!(s.status.operation, RepoOperationState::Bisecting);
+            let live_conflicts = if *conflict_count > 0 {
+                *conflict_count
+            } else {
+                s.status
+                    .files
+                    .iter()
+                    .filter(|f| f.status == FileStatusKind::Conflicted)
+                    .count()
+            };
+            let can_mutate = has_op
+                && !is_bisecting
+                && s.active_repo_path().is_some()
+                && s.selected_repo().is_some_and(|r| !r.missing)
+                && s.progress.is_none();
             let continue_op = op.clone();
             let abort_op = op;
             Some(banner_row(
@@ -124,17 +139,28 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
                         "banner-resolve",
                         "Resolve Conflicts",
                         t.warning_border,
-                        *conflict_count > 0,
-                        |s: &mut AppState, _| s.dialog = Dialog::MergeConflicts,
+                        live_conflicts > 0,
+                        |s: &mut AppState, _| {
+                            s.diff_options_open = false;
+                            s.dialog = Dialog::MergeConflicts;
+                        },
                     ))
                     .child(banner_button(
                         t,
                         "banner-continue",
                         "Continue",
                         t.warning_border,
-                        has_op && *conflict_count == 0,
+                        can_mutate && live_conflicts == 0,
                         move |s: &mut AppState, _| {
-                            if let Some(repo_path) = s.active_repo_path() {
+                            if can_mutate
+                                && !matches!(
+                                    s.status.operation,
+                                    RepoOperationState::None | RepoOperationState::Bisecting
+                                )
+                                && s.selected_repo().is_some_and(|r| !r.missing)
+                                && s.progress.is_none()
+                                && let Some(repo_path) = s.active_repo_path()
+                            {
                                 s.send_bg(BgCommand::ContinueOp {
                                     repo_path,
                                     op: continue_op.clone(),
@@ -147,9 +173,17 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
                         "banner-abort",
                         "Abort",
                         t.warning_border,
-                        has_op,
+                        can_mutate,
                         move |s: &mut AppState, _| {
-                            if let Some(repo_path) = s.active_repo_path() {
+                            if can_mutate
+                                && !matches!(
+                                    s.status.operation,
+                                    RepoOperationState::None | RepoOperationState::Bisecting
+                                )
+                                && s.selected_repo().is_some_and(|r| !r.missing)
+                                && s.progress.is_none()
+                                && let Some(repo_path) = s.active_repo_path()
+                            {
                                 s.send_bg(BgCommand::AbortOp {
                                     repo_path,
                                     op: abort_op.clone(),
@@ -170,7 +204,9 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
                 .filter(|r| !r.is_empty())
                 .unwrap_or("origin");
             let pull_label = format!("Pull {remote}");
-            let can_pull = s.active_repo_path().is_some() && s.progress.is_none();
+            let can_pull = s.active_repo_path().is_some()
+                && s.selected_repo().is_some_and(|r| !r.missing)
+                && s.progress.is_none();
             Some(banner_row(
                 "banner-push-rejected",
                 BannerTone {
@@ -282,7 +318,8 @@ pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
                         text(shortcut.clone())
                             .font(FONT_SM_NUM)
                             .color(t.text_muted)
-                            .group_color(t.text_on_accent),
+                            .group_color(t.text_on_accent)
+                            .shrink_by(0.0),
                     );
                 }
                 if *enabled {
@@ -382,6 +419,7 @@ pub fn toast_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
                     ))
                     .child(toast_action(format!("toast-log-{id}"), "Log").on_press(
                         |s: &mut AppState| {
+                            s.diff_options_open = false;
                             s.execute_context_action(ContextMenuAction::OpenCommandLog);
                         },
                     )),

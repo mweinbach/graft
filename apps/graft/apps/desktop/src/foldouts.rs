@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use git_core::history::format_timestamp;
-use git_core::{AheadBehind, Branch, BranchKind, PullRequest, RepoId, Repository, WorktreeInfo};
+use git_core::{
+    AheadBehind, Branch, BranchKind, PullRequest, RepoHost, RepoId, Repository, WorktreeInfo,
+};
 use rune::{
     Color, Cursor, Cx, El, Key, KeyEvent, PointerPress, ScrollSpec, Transition, Tx, col, el, icon,
     row, text,
@@ -52,14 +54,15 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> Option<El> {
         return None;
     }
     let (segment_x, segment_w) = toolbar::segment_frame(s, cx, s.foldout);
-    let win_size = cx
-        .layout_size("window")
-        .or_else(|| cx.layout_size("graft-root"));
-    let win_w = win_size.map(|sz| sz[0]).filter(|&w| w > 0.0);
-    let avail_h = win_size
-        .map(|sz| sz[1])
-        .filter(|&h| h > 0.0)
-        .map(|h| (h - theme::top_chrome_height()).max(0.0));
+    let [raw_w, raw_h] = cx
+        .layout_size("graft-root")
+        .filter(|sz| sz[0] > 0.0 && sz[1] > 0.0)
+        .unwrap_or_else(|| {
+            let (w, h) = cx.window_size();
+            [w, h]
+        });
+    let win_w = (raw_w > 0.0).then_some(raw_w);
+    let avail_h = (raw_h > 0.0).then_some((raw_h - theme::top_chrome_height()).max(0.0));
     // The repository list starts at the window's edge; the others start on the divider
     // left of their segment, so their left hairline continues that divider straight down.
     let (mut x, mut panel_w) = match s.foldout {
@@ -91,7 +94,8 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> Option<El> {
         .h(1.0)
         .fill(t.toolbar_active_bg);
 
-    let is_top_modal = s.context_menu.is_none() && s.dialog == Dialog::None;
+    let is_top_modal =
+        s.context_menu.as_ref().is_none_or(|m| m.items.is_empty()) && s.dialog == Dialog::None;
     let mut overlay = el()
         .key("foldout-overlay")
         .pin(
@@ -122,8 +126,26 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> Option<El> {
 /// A foldout panel: the open segment's fill, hairlines on its sides and bottom only (the top
 /// is the toolbar's own hairline, bridged under the segment), and Rune's floating drop shadows
 /// without their ring.
-fn panel(t: &GitTheme, key: &str, width: f32, max_h: f32, height: f32, left_edge: bool) -> El {
+fn panel(
+    t: &GitTheme,
+    key: &str,
+    width: f32,
+    max_h: f32,
+    height: f32,
+    left_edge: bool,
+    children: impl IntoIterator<Item = El>,
+) -> El {
     let k = theme::kit(t.dark);
+    // Clip inside an inner body container so fixed chrome cannot paint past a tiny `max_h`
+    // while the outer frame keeps its floating drop shadows unclipped.
+    let body = col()
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .clip_corners([0.0, 0.0, RADIUS, RADIUS])
+        .children(children);
     let mut e = col()
         .key(key)
         .w(width)
@@ -146,7 +168,8 @@ fn panel(t: &GitTheme, key: &str, width: f32, max_h: f32, height: f32, left_edge
             }
         })
         .role("group")
-        .label(key.to_string());
+        .label(key.to_string())
+        .child(body);
     for shadow in k.elevation.floating.iter().filter(|layer| layer.blur > 0.0) {
         e = e.box_shadow(*shadow);
     }
@@ -163,14 +186,8 @@ fn empty_state(t: &GitTheme, key: &str, message: &str) -> El {
         .child(text(message.to_string()).font(FONT_UI).color(t.text_muted))
 }
 
-fn can_create_pr(s: &AppState) -> bool {
-    s.selected_repo().is_some_and(|r| {
-        r.github_owner_repo().is_some()
-            && s.status
-                .current_branch
-                .as_deref()
-                .is_some_and(|b| b != r.default_branch)
-    })
+fn can_mutate_repo(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| !r.missing) && s.progress.is_none()
 }
 
 fn ordered_repos(s: &AppState) -> Vec<(String, Vec<&Repository>)> {
@@ -274,7 +291,10 @@ fn foldout_item_count(s: &AppState) -> usize {
 }
 
 fn handle_foldout_key_preview(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
-    if s.context_menu.is_some() {
+    if s.context_menu.as_ref().is_some_and(|m| !m.items.is_empty())
+        || s.dialog != Dialog::None
+        || key.mods != Default::default()
+    {
         return false;
     }
     match &key.key {
@@ -303,7 +323,7 @@ fn handle_foldout_key_preview(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) ->
 }
 
 fn handle_foldout_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.context_menu.is_some() {
+    if s.context_menu.as_ref().is_some_and(|m| !m.items.is_empty()) || s.dialog != Dialog::None {
         return false;
     }
     if key.key == Key::Enter && key.mods == Default::default() {
@@ -343,12 +363,14 @@ fn activate_selected_foldout_item(s: &mut AppState) {
             };
             if let Some((path, name, stale)) = target {
                 if stale {
-                    s.foldout = Foldout::None;
-                    s.dialog = Dialog::DeleteWorktree {
-                        path,
-                        name,
-                        force: true,
-                    };
+                    if can_mutate_repo(s) {
+                        s.foldout = Foldout::None;
+                        s.dialog = Dialog::DeleteWorktree {
+                            path,
+                            name,
+                            force: true,
+                        };
+                    }
                 } else {
                     s.switch_worktree(path);
                 }
@@ -369,12 +391,15 @@ fn activate_selected_foldout_item(s: &mut AppState) {
                 if let Some((name, is_remote, is_head)) = target {
                     if is_head {
                         s.foldout = Foldout::None;
-                    } else {
+                    } else if can_mutate_repo(s) {
                         s.execute_context_action(ContextMenuAction::SwitchBranch(name, is_remote));
                     }
                 }
             }
             BranchFoldoutTab::PullRequests => {
+                if !can_mutate_repo(s) {
+                    return;
+                }
                 let target = {
                     let list = filtered_pull_requests(s);
                     list.get(idx.min(list.len().saturating_sub(1))).map(|pr| {
@@ -530,9 +555,11 @@ fn repositories(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) ->
         max_h,
         TOP_BAR_HEIGHT + list_h,
         false,
+        [
+            top_bar(t, "repo-foldout-top", filter, Some(add)),
+            scroll_list("repo-foldout-list", list_h, rows).pb(6.0),
+        ],
     )
-    .child(top_bar(t, "repo-foldout-top", filter, Some(add)))
-    .child(scroll_list("repo-foldout-list", list_h, rows).pb(6.0))
 }
 
 /// A secondary button with a trailing chevron, opening a menu.
@@ -632,13 +659,19 @@ fn repo_row(s: &AppState, t: &GitTheme, repo: &Repository, kbd_selected: bool) -
 fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
     let editor = s.selected_editor();
     let shell = s.selected_shell();
+    let missing = s
+        .store
+        .repositories
+        .iter()
+        .find(|r| r.id == id)
+        .is_none_or(|r| r.missing);
     vec![
         menu_action(
             &editor
                 .map(|e| format!("Open in {}", e.name))
                 .unwrap_or_else(|| "Open in editor".to_string()),
             ContextMenuAction::OpenRepoInEditor(id.clone()),
-            editor.is_some(),
+            !missing && editor.is_some(),
             false,
         ),
         menu_action(
@@ -646,13 +679,13 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
                 .map(|e| format!("Open in {}", e.name))
                 .unwrap_or_else(|| "Open in shell".to_string()),
             ContextMenuAction::OpenRepoInShell(id.clone()),
-            shell.is_some(),
+            !missing && shell.is_some(),
             false,
         ),
         menu_action(
             &format!("Show in {}", theme::os_file_manager_name()),
             ContextMenuAction::RevealRepo(id.clone()),
-            true,
+            !missing,
             false,
         ),
         ContextMenuItem::Separator,
@@ -671,7 +704,7 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
         menu_action(
             "New worktree…",
             ContextMenuAction::NewWorktreeForRepo(id.clone()),
-            true,
+            !missing,
             false,
         ),
         ContextMenuItem::Separator,
@@ -718,11 +751,12 @@ fn worktrees(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El
         "Filter worktrees",
         |s: &mut AppState| &mut s.worktree_filter,
     );
+    let can_mutate = can_mutate_repo(s);
     let prune = theme::secondary_button(
         t,
         "worktree-foldout-prune",
         "Prune",
-        true,
+        can_mutate,
         |s: &mut AppState, _| {
             s.execute_context_action(ContextMenuAction::PruneWorktrees);
         },
@@ -731,11 +765,10 @@ fn worktrees(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El
         t,
         "worktree-foldout-new",
         "New Worktree…",
-        true,
+        can_mutate,
         |s: &mut AppState, _| {
             s.foldout = Foldout::None;
-            s.modal_field_1.clear();
-            s.modal_field_2.clear();
+            s.clear_modal_fields();
             s.dialog = Dialog::CreateWorktree {
                 repo_id: None,
                 create_new_branch: true,
@@ -761,10 +794,12 @@ fn worktrees(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El
         max_h,
         TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT,
         true,
+        [
+            top_bar(t, "worktree-foldout-top", filter, None),
+            scroll_list("worktree-foldout-list", list_h, rows).pb(6.0),
+            footer,
+        ],
     )
-    .child(top_bar(t, "worktree-foldout-top", filter, None))
-    .child(scroll_list("worktree-foldout-list", list_h, rows).pb(6.0))
-    .child(footer)
 }
 
 fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: bool) -> El {
@@ -773,6 +808,7 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: boo
         None => wt.is_main,
     };
     let stale = wt.missing || wt.is_prunable;
+    let is_main = wt.is_main;
     let open_path = wt.path.clone();
     let open_name = wt.name.clone();
     let menu_path = wt.path.clone();
@@ -845,18 +881,27 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: boo
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState| {
             if stale {
-                s.foldout = Foldout::None;
-                s.dialog = Dialog::DeleteWorktree {
-                    path: open_path.clone(),
-                    name: open_name.clone(),
-                    force: true,
-                };
+                if can_mutate_repo(s) {
+                    s.foldout = Foldout::None;
+                    s.dialog = Dialog::DeleteWorktree {
+                        path: open_path.clone(),
+                        name: open_name.clone(),
+                        force: true,
+                    };
+                }
             } else {
                 s.switch_worktree(open_path.clone());
             }
         })
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
-            let items = worktree_menu(s, menu_path.clone(), menu_name.clone(), menu_locked);
+            let items = worktree_menu(
+                s,
+                menu_path.clone(),
+                menu_name.clone(),
+                menu_locked,
+                is_main,
+                stale,
+            );
             s.context_menu = Some(ContextMenuState {
                 x: press.x,
                 y: press.y,
@@ -915,16 +960,24 @@ fn muted_pill(t: &GitTheme, label: String) -> El {
         .child(text(label).font(FONT_SM).color(t.text_muted))
 }
 
-fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec<ContextMenuItem> {
+fn worktree_menu(
+    s: &AppState,
+    path: PathBuf,
+    name: String,
+    locked: bool,
+    is_main: bool,
+    missing: bool,
+) -> Vec<ContextMenuItem> {
     let editor = s.selected_editor();
     let shell = s.selected_shell();
+    let idle = s.progress.is_none();
     vec![
         menu_action(
             &editor
                 .map(|e| format!("Open in {}", e.name))
                 .unwrap_or_else(|| "Open in editor".to_string()),
             ContextMenuAction::OpenWorktreeInEditor(path.clone()),
-            editor.is_some(),
+            !missing && editor.is_some(),
             false,
         ),
         menu_action(
@@ -932,20 +985,20 @@ fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec
                 .map(|e| format!("Open in {}", e.name))
                 .unwrap_or_else(|| "Open in shell".to_string()),
             ContextMenuAction::OpenWorktreeInShell(path.clone()),
-            shell.is_some(),
+            !missing && shell.is_some(),
             false,
         ),
         menu_action(
             &format!("Show in {}", theme::os_file_manager_name()),
             ContextMenuAction::RevealWorktree(path.clone()),
-            true,
+            !missing,
             false,
         ),
         ContextMenuItem::Separator,
         menu_action(
             "Rename worktree…",
             ContextMenuAction::RenameWorktree(path.clone(), name.clone()),
-            !locked,
+            !is_main && !missing && !locked && idle,
             false,
         ),
         menu_action(
@@ -955,14 +1008,14 @@ fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec
                 "Lock worktree"
             },
             ContextMenuAction::ToggleLockWorktree(path.clone(), !locked),
-            true,
+            !is_main && idle,
             false,
         ),
         ContextMenuItem::Separator,
         menu_action(
             "Delete worktree…",
             ContextMenuAction::DeleteWorktree(path, name),
-            true,
+            !is_main && idle,
             true,
         ),
     ]
@@ -1034,7 +1087,7 @@ fn branch_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> 
         t,
         "branch-foldout-new",
         "New Branch",
-        true,
+        can_mutate_repo(s),
         |s: &mut AppState, _| {
             s.foldout = Foldout::None;
             s.modal_field_1.clear();
@@ -1045,11 +1098,20 @@ fn branch_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> 
         },
     );
 
-    panel(t, "branch-foldout", width, max_h, panel_h, true)
-        .child(tab_bar(s, t))
-        .child(top_bar(t, "branch-foldout-filter-bar", filter, Some(new)))
-        .child(scroll_list("branch-foldout-list", list_h, rows).pb(6.0))
-        .child(branch_footer(s, t))
+    panel(
+        t,
+        "branch-foldout",
+        width,
+        max_h,
+        panel_h,
+        true,
+        [
+            tab_bar(s, t),
+            top_bar(t, "branch-foldout-filter-bar", filter, Some(new)),
+            scroll_list("branch-foldout-list", list_h, rows).pb(6.0),
+            branch_footer(s, t),
+        ],
+    )
 }
 
 fn pull_request_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
@@ -1092,8 +1154,12 @@ fn pull_request_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32
         "Filter pull requests",
         |s: &mut AppState| &mut s.pr_filter,
     );
+    let can_refresh = s
+        .selected_repo()
+        .is_some_and(|r| r.github_owner_repo().is_some())
+        && s.progress.is_none();
     let k = theme::kit(t.dark);
-    let refresh = k.elevate(
+    let mut refresh = k.elevate(
         row()
             .key("pull-request-foldout-refresh")
             .role("button")
@@ -1102,14 +1168,19 @@ fn pull_request_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32
             .center()
             .radius(RADIUS)
             .fill(t.secondary_btn_bg)
+            .child(icon(&icons::SYNC, 13.0).color(t.text_secondary)),
+        &k.elevation.button_neutral,
+    );
+    if can_refresh {
+        refresh = refresh
             .hover_fill(t.secondary_btn_hover_bg)
             .hover_motion(HOVER_IN, HOVER_OUT)
             .cursor(Cursor::Pointer)
             .press_scale(0.96)
-            .on_press(|s: &mut AppState| s.request_github_metadata())
-            .child(icon(&icons::SYNC, 13.0).color(t.text_secondary)),
-        &k.elevation.button_neutral,
-    );
+            .on_press(|s: &mut AppState| s.request_github_metadata());
+    } else {
+        refresh = refresh.opacity(0.5).disabled(true);
+    }
 
     let footer = row()
         .key("pull-request-foldout-footer")
@@ -1123,24 +1194,30 @@ fn pull_request_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32
                 t,
                 "pull-request-foldout-create",
                 "Create Pull Request…",
-                can_create_pr(s),
+                toolbar::can_create_pr(s) && s.progress.is_none(),
                 |s: &mut AppState, _| {
-                    s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+                    if toolbar::can_create_pr(s) && s.progress.is_none() {
+                        s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
+                    }
                 },
             )
             .w_full(),
         );
 
-    panel(t, "branch-foldout", width, max_h, panel_h, true)
-        .child(tab_bar(s, t))
-        .child(top_bar(
-            t,
-            "pull-request-foldout-filter-bar",
-            filter,
-            Some(refresh),
-        ))
-        .child(scroll_list("pull-request-foldout-list", list_h, rows).pb(6.0))
-        .child(footer)
+    panel(
+        t,
+        "branch-foldout",
+        width,
+        max_h,
+        panel_h,
+        true,
+        [
+            tab_bar(s, t),
+            top_bar(t, "pull-request-foldout-filter-bar", filter, Some(refresh)),
+            scroll_list("pull-request-foldout-list", list_h, rows).pb(6.0),
+            footer,
+        ],
+    )
 }
 
 fn tab_bar(s: &AppState, t: &GitTheme) -> El {
@@ -1223,13 +1300,24 @@ fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch, kbd_selected: bool) -
 
     let mut r = list_row(
         t,
-        format!("branch-row-{}", branch.name),
+        format!(
+            "branch-row-{}-{}",
+            if is_remote { "remote" } else { "local" },
+            branch.name
+        ),
         BRANCH_ROW_HEIGHT,
         head,
         kbd_selected,
     )
     .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
-        let items = branch_menu(&menu_name, is_remote, head);
+        let items = branch_menu(
+            &menu_name,
+            is_remote,
+            head,
+            can_mutate_repo(s),
+            s.status.is_detached,
+            s.status.is_unborn,
+        );
         s.context_menu = Some(ContextMenuState {
             x: press.x,
             y: press.y,
@@ -1274,56 +1362,66 @@ fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch, kbd_selected: bool) -
         .font(FONT_SM_NUM)
         .color(t.text_muted),
     );
-    if !head {
+    if !head && can_mutate_repo(s) {
         r = r.cursor(Cursor::Pointer).on_press(move |s: &mut AppState| {
-            s.execute_context_action(ContextMenuAction::SwitchBranch(
-                switch_name.clone(),
-                is_remote,
-            ))
+            if can_mutate_repo(s) {
+                s.execute_context_action(ContextMenuAction::SwitchBranch(
+                    switch_name.clone(),
+                    is_remote,
+                ));
+            }
         });
     }
     r
 }
 
-fn branch_menu(name: &str, is_remote: bool, is_head: bool) -> Vec<ContextMenuItem> {
+fn branch_menu(
+    name: &str,
+    is_remote: bool,
+    is_head: bool,
+    can_mutate: bool,
+    is_detached: bool,
+    is_unborn: bool,
+) -> Vec<ContextMenuItem> {
     let local = !is_remote;
+    let can_integrate = can_mutate && !is_head && !is_detached && !is_unborn;
     vec![
         menu_action(
             "Switch to branch",
             ContextMenuAction::SwitchBranch(name.to_string(), is_remote),
-            !is_head,
+            can_mutate && !is_head,
             false,
         ),
         menu_action(
             "Rename branch…",
             ContextMenuAction::RenameBranch(name.to_string()),
-            !is_head && local,
+            can_mutate && !is_head && local,
             false,
         ),
         menu_action(
             "Delete branch…",
             ContextMenuAction::DeleteBranch(name.to_string()),
-            !is_head && local,
+            can_mutate && !is_head && local,
             true,
         ),
         ContextMenuItem::Separator,
         menu_action(
             "Merge into current branch…",
             ContextMenuAction::MergeBranchIntoCurrent(name.to_string()),
-            !is_head,
+            can_integrate,
             false,
         ),
         menu_action(
             "Rebase current branch onto…",
             ContextMenuAction::RebaseCurrentOnto(name.to_string()),
-            !is_head,
+            can_integrate,
             false,
         ),
         ContextMenuItem::Separator,
         menu_action(
             "Create worktree…",
             ContextMenuAction::CreateWorktreeForBranch(name.to_string()),
-            true,
+            can_mutate,
             false,
         ),
     ]
@@ -1331,6 +1429,7 @@ fn branch_menu(name: &str, is_remote: bool, is_head: bool) -> Vec<ContextMenuIte
 
 fn branch_footer(s: &AppState, t: &GitTheme) -> El {
     let current = s.current_branch_name().to_string();
+    let can_merge = can_mutate_repo(s) && !s.status.is_detached && !s.status.is_unborn;
     row()
         .key("branch-foldout-footer")
         .w_full()
@@ -1343,7 +1442,7 @@ fn branch_footer(s: &AppState, t: &GitTheme) -> El {
                 t,
                 "branch-foldout-merge",
                 format!("Choose a branch to merge into {current}"),
-                true,
+                can_merge,
                 |s: &mut AppState, _| {
                     s.merge_preview = None;
                     s.merge_filter.clear();
@@ -1369,12 +1468,80 @@ fn branch_footer(s: &AppState, t: &GitTheme) -> El {
         )
 }
 
+fn is_current_pr(s: &AppState, pr: &PullRequest) -> bool {
+    let Some(branch) = s.status.current_branch.as_deref() else {
+        return false;
+    };
+    if branch == format!("pr/{}", pr.number) {
+        return true;
+    }
+    if branch != pr.head_ref {
+        return false;
+    }
+    let Some(head_url) = pr.head_repo_clone_url.as_deref() else {
+        return true;
+    };
+    if !pr.head_sha.is_empty() && s.status.head_sha.as_deref() == Some(pr.head_sha.as_str()) {
+        return true;
+    }
+    s.selected_repo().is_some_and(|repo| {
+        match (
+            git_core::git_exec::parse_github_remote(head_url),
+            &repo.host,
+        ) {
+            (
+                RepoHost::GitHub {
+                    owner: ho,
+                    name: hn,
+                    enterprise_host: hh,
+                },
+                RepoHost::GitHub {
+                    owner: ro,
+                    name: rn,
+                    enterprise_host: rh,
+                },
+            ) => {
+                ho.eq_ignore_ascii_case(ro)
+                    && hn.eq_ignore_ascii_case(rn)
+                    && match (hh.as_deref(), rh.as_deref()) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (
+                RepoHost::Origin {
+                    owner: ho,
+                    name: hn,
+                    host: hh,
+                },
+                RepoHost::Origin {
+                    owner: ro,
+                    name: rn,
+                    host: rh,
+                },
+            ) => {
+                ho.eq_ignore_ascii_case(ro)
+                    && hn.eq_ignore_ascii_case(rn)
+                    && hh.eq_ignore_ascii_case(rh)
+            }
+            _ => repo.remote_url.as_deref().is_some_and(|remote| {
+                fn trim_git_url(u: &str) -> &str {
+                    let u = u.trim_end_matches('/');
+                    u.strip_suffix(".git").unwrap_or(u)
+                }
+                trim_git_url(head_url).eq_ignore_ascii_case(trim_git_url(remote))
+            }),
+        }
+    })
+}
+
 fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest, kbd_selected: bool) -> El {
     let number = pr.number;
     let head_ref = pr.head_ref.clone();
     let head_sha = pr.head_sha.clone();
     let head_repo_clone_url = pr.head_repo_clone_url.clone();
-    let current = s.status.current_branch.as_deref() == Some(pr.head_ref.as_str());
+    let current = is_current_pr(s, pr);
     let updated = jiff::Timestamp::from_str(&pr.updated_at)
         .map(|ts| format_timestamp(ts.as_second(), s.store.prefs.prefer_absolute_dates))
         .unwrap_or_else(|_| pr.updated_at.clone());
@@ -1418,7 +1585,7 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest, kbd_selected: 
         meta = meta.child(muted_pill(t, format!("↳ #{parent}")));
     }
 
-    col()
+    let mut r = col()
         .key(format!("pull-request-row-{}", pr.number))
         .w_full()
         .h(PR_ROW_HEIGHT)
@@ -1438,17 +1605,21 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest, kbd_selected: 
             t.hover_overlay
         })
         .hover_motion(HOVER_IN, HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| {
-            s.execute_context_action(ContextMenuAction::CheckoutPullRequest {
-                number,
-                head_ref: head_ref.clone(),
-                head_sha: head_sha.clone(),
-                head_repo_clone_url: head_repo_clone_url.clone(),
-            })
-        })
         .child(title)
-        .child(meta)
+        .child(meta);
+    if can_mutate_repo(s) {
+        r = r.cursor(Cursor::Pointer).on_press(move |s: &mut AppState| {
+            if can_mutate_repo(s) {
+                s.execute_context_action(ContextMenuAction::CheckoutPullRequest {
+                    number,
+                    head_ref: head_ref.clone(),
+                    head_sha: head_sha.clone(),
+                    head_repo_clone_url: head_repo_clone_url.clone(),
+                });
+            }
+        });
+    }
+    r
 }
 
 fn group_header(t: &GitTheme, key: &str, label: &str) -> El {

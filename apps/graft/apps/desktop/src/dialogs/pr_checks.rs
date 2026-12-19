@@ -10,6 +10,10 @@ use crate::theme::{
     self, FONT_SM, FONT_SM_NUM, FONT_UI, GitTheme, HOVER_IN, HOVER_OUT, RADIUS, RADIUS_SM,
 };
 
+fn can_mutate_checks(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| !r.missing) && s.progress.is_none()
+}
+
 pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
     let Some(pr) = s.pull_requests.iter().find(|p| p.number == pr_number) else {
         return dialog_card(t, "dialog-checks", "Checks", 520.0)
@@ -36,6 +40,7 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
 
     let account = s.account_for_selected_repo().cloned();
     let is_origin = account.as_ref().is_some_and(|a| a.is_origin());
+    let repo_ready = can_mutate_checks(s);
     let target = s.selected_repo().and_then(|r| {
         r.github_owner_repo()
             .map(|(owner, name)| (owner.to_string(), name.to_string()))
@@ -129,32 +134,39 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
             && let (Some(ext_id), Some(acc), Some((owner, repo))) =
                 (check.external_id.clone(), account.clone(), target.clone())
         {
-            check_row = check_row.child(
-                row()
-                    .key(format!("check-rerun-{}", check.id))
-                    .role("button")
-                    .label(format!("Re-run {}", check.name))
-                    .h(22.0)
-                    .px(7.0)
-                    .mr(4.0)
-                    .shrink_by(0.0)
-                    .center()
-                    .radius(RADIUS_SM)
-                    .fill(t.box_alt_bg)
-                    .border(1.0, t.border_muted)
+            let mut rerun_btn = row()
+                .key(format!("check-rerun-{}", check.id))
+                .role("button")
+                .label(format!("Re-run {}", check.name))
+                .h(22.0)
+                .px(7.0)
+                .mr(4.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(RADIUS_SM)
+                .fill(t.box_alt_bg)
+                .border(1.0, t.border_muted)
+                .child(text("Re-run").font(FONT_SM).color(t.text_secondary));
+            if repo_ready {
+                rerun_btn = rerun_btn
                     .hover_fill(t.box_hover_bg)
                     .hover_motion(HOVER_IN, HOVER_OUT)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState| {
+                        if !can_mutate_checks(s) {
+                            return;
+                        }
                         s.send_bg(BgCommand::RerunCheckRun {
                             account: acc.clone(),
                             owner: owner.clone(),
                             repo: repo.clone(),
                             check_run_id: ext_id.clone(),
                         });
-                    })
-                    .child(text("Re-run").font(FONT_SM).color(t.text_secondary)),
-            );
+                    });
+            } else {
+                rerun_btn = rerun_btn.opacity(0.5).disabled(true);
+            }
+            check_row = check_row.child(rerun_btn);
         }
         list = list.child(check_row);
     }
@@ -249,7 +261,8 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
     failed_rerequestable_ids.sort();
     failed_rerequestable_ids.dedup();
 
-    let can_rerun = account.is_some()
+    let can_rerun = repo_ready
+        && account.is_some()
         && target.is_some()
         && if is_origin {
             !rerequestable_ids.is_empty()
@@ -278,6 +291,9 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
                     "Re-run failed",
                     can_rerun_failed,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_checks(s) {
+                            return;
+                        }
                         let (Some(account), Some((owner, repo))) =
                             (failed_account.clone(), failed_target.clone())
                         else {
@@ -311,6 +327,9 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
                     "Re-run all",
                     can_rerun,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_checks(s) {
+                            return;
+                        }
                         let (Some(account), Some((owner, repo))) =
                             (account.clone(), target.clone())
                         else {

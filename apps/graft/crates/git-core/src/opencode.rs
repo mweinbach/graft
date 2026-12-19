@@ -434,7 +434,9 @@ pub(crate) fn parse_commit_message(raw: &str) -> Result<GeneratedCommitMessage> 
 /// Return true if `path` names a well-known dependency lockfile whose full diff should be omitted.
 pub(crate) fn is_lockfile(path: &str) -> bool {
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    LOCKFILE_NAMES.contains(&file_name)
+    LOCKFILE_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(file_name))
 }
 
 fn opencode_error(status: u16, message: impl Into<String>) -> GitError {
@@ -533,7 +535,7 @@ fn discover_service() -> ServiceEndpoint {
             .url
             .as_deref()
             .map(str::trim)
-            .filter(|u| !u.is_empty())
+            .filter(|u| is_loopback_http_url(u))
     {
         let password = state_service
             .password
@@ -610,9 +612,63 @@ fn ping_service(endpoint: &ServiceEndpoint) -> std::result::Result<(), String> {
     Err(extract_error_message(&body, status))
 }
 
+fn is_loopback_http_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let rest = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_part)) => host_part,
+        None => authority,
+    };
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((addr, remainder)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !remainder.is_empty() {
+            let Some(port) = remainder.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        addr
+    } else if let Some((h, port)) = host_port.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        host_port
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn read_state_service() -> Option<ServiceJson> {
     for path in state_service_paths() {
-        if let Ok(content) = fs::read_to_string(&path)
+        if is_regular_file(&path)
+            && let Ok(content) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<ServiceJson>(&content)
         {
             return Some(parsed);
@@ -623,7 +679,8 @@ fn read_state_service() -> Option<ServiceJson> {
 
 fn read_config_password() -> Option<String> {
     for path in config_service_paths() {
-        if let Ok(content) = fs::read_to_string(&path)
+        if is_regular_file(&path)
+            && let Ok(content) = fs::read_to_string(&path)
             && let Ok(parsed) = serde_json::from_str::<ServiceJson>(&content)
             && let Some(password) = parsed
                 .password

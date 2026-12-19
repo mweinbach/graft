@@ -37,14 +37,18 @@ thread_local! {
 
 pub(super) fn dismiss_dialog(s: &mut AppState) {
     if matches!(s.dialog, Dialog::Preferences { .. }) {
-        s.modal_textarea.clear();
+        s.modal_field_1.clear();
+        s.modal_field_2.clear();
         s.modal_field_3.clear();
+        s.modal_textarea.clear();
+        s.remote_url_input.clear();
     }
     s.dialog = Dialog::None;
     s.merge_preview = None;
     s.pending_discard_selection = None;
     s.conflict_preview_path = None;
     s.conflict_preview_text.clear();
+    s.conflict_preview_loading = false;
 }
 
 pub(super) fn dialog_scrim(t: &GitTheme, card: El) -> El {
@@ -179,12 +183,31 @@ pub(super) fn form_field(t: &GitTheme, label: &str, control: El) -> El {
         .child(control)
 }
 
+/// Expand a leading `~` or `~/...` against the user's home directory on native targets.
+pub(super) fn expand_tilde(raw: &str) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(rest) = raw.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+        && let Some(home) = std::env::home_dir()
+    {
+        let suffix = rest.trim_start_matches('/');
+        return if suffix.is_empty() {
+            home
+        } else {
+            home.join(suffix)
+        };
+    }
+    PathBuf::from(raw)
+}
+
 /// Return the first existing directory along `path`'s ancestors so native folder pickers don't
 /// receive a nonexistent initial URL.
 pub(super) fn existing_directory(path: &std::path::Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
+    let expanded = path.to_str().map(expand_tilde);
+    let path = expanded.as_deref().unwrap_or(path);
     path.ancestors()
         .find(|p| !p.as_os_str().is_empty() && p.is_dir())
         .map(PathBuf::from)
@@ -207,7 +230,7 @@ pub(super) fn choose_folder_button(
             let candidate = if typed.is_empty() {
                 start.clone()
             } else {
-                PathBuf::from(typed)
+                expand_tilde(&typed)
             };
             tx.open_folder(
                 FileDialogOptions {
@@ -526,7 +549,7 @@ pub(super) fn commit_label(s: &AppState, sha: &str) -> String {
 
 /// The active modal, dimmed behind a full-window scrim.
 pub fn dialog_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
-    DIALOG_IS_TOP_MODAL.set(s.context_menu.is_none());
+    DIALOG_IS_TOP_MODAL.set(s.context_menu.as_ref().is_none_or(|m| m.items.is_empty()));
     let card = match &s.dialog {
         Dialog::None => return None,
         Dialog::CloneRepository { tab, selected_url } => {
@@ -578,7 +601,7 @@ pub fn dialog_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
             branch::rename_worktree(s, t, old_path, old_name)
         }
         Dialog::DeleteWorktree { path, name, force } => {
-            branch::delete_worktree(t, path, name, *force)
+            branch::delete_worktree(s, t, path, name, *force)
         }
         Dialog::CreateTag {
             target_sha,
@@ -598,7 +621,7 @@ pub fn dialog_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
         }
         Dialog::ConfirmRemoveRepo { repo_id, name } => repo::confirm_remove_repo(t, repo_id, name),
         Dialog::ConfirmDiscardStash { index, branch } => {
-            branch::confirm_discard_stash(t, *index, branch)
+            branch::confirm_discard_stash(s, t, *index, branch)
         }
         Dialog::ForcePushConfirm { branch } => branch::force_push_confirm(s, t, branch),
         Dialog::ResetConfirm {

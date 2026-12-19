@@ -4,7 +4,9 @@
 //! In the browser (wasm32) there are no threads, processes or files: the same channels are
 //! answered on the UI thread, inside `poll`, by the in-memory demo repository (`web_git.rs`).
 
-use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::ffi::OsStr;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,11 +14,13 @@ use std::io::Read;
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -228,6 +232,22 @@ fn apply_pending(s: &mut AppState, tx: &mut Tx) -> bool {
             {
                 continue;
             }
+            BgEvent::StashFilesLoaded { .. }
+                if is_stale_seq(seq, s.pending_stash_files_seq.get()) =>
+            {
+                continue;
+            }
+            BgEvent::ReflogLoaded(_) if is_stale_seq(seq, s.pending_reflog_seq.get()) => {
+                continue;
+            }
+            BgEvent::FileHistoryLoaded { .. }
+                if is_stale_seq(seq, s.pending_file_history_seq.get()) =>
+            {
+                continue;
+            }
+            BgEvent::RemotesLoaded(_) if is_stale_seq(seq, s.pending_remotes_seq.get()) => {
+                continue;
+            }
             _ => {}
         }
         changed |= apply_event_with_gen(s, event, same_gen, seq, tx);
@@ -336,17 +356,22 @@ fn apply_event_with_gen(
                     file.selection = selection.clone();
                 }
             }
-            // Preserve lazily loaded stash file lists across refreshes.
-            let loaded_stashes: HashMap<String, Vec<FileChange>> = s
+            // Preserve lazily loaded stash file lists across refreshes by stable identity.
+            let prev_viewed_stash = s
+                .viewing_stash
+                .then(|| s.status.stashes.get(s.active_stash_index))
+                .flatten()
+                .map(stash_identity);
+            let loaded_stashes: HashMap<(String, String, i64), Vec<FileChange>> = s
                 .status
                 .stashes
                 .iter()
                 .filter(|stash| stash.files_loaded)
-                .map(|stash| (stash.ref_name.clone(), stash.files.clone()))
+                .map(|stash| (stash_identity(stash), stash.files.clone()))
                 .collect();
             for stash in &mut status.stashes {
                 if !stash.files_loaded
-                    && let Some(files) = loaded_stashes.get(&stash.ref_name)
+                    && let Some(files) = loaded_stashes.get(&stash_identity(stash))
                 {
                     stash.files = files.clone();
                     stash.files_loaded = true;
@@ -355,8 +380,15 @@ fn apply_event_with_gen(
             s.status = status;
             s.branches = branches;
             s.worktrees = worktrees;
-            s.loading_more_commits = false;
-            s.history_loading = false;
+            if seq != 0 && seq == s.pending_refresh_seq.get() {
+                s.pending_refresh_seq.set(0);
+            }
+            if s.pending_more_commits_seq.get() == 0 {
+                s.loading_more_commits = false;
+            }
+            if s.history_search_active.is_none() && s.pending_search_seq.get() == 0 {
+                s.history_loading = false;
+            }
             if s.history_search_active.is_none() {
                 s.has_more_commits = commits.len() >= COMMIT_PAGE;
                 s.commits = commits;
@@ -398,10 +430,32 @@ fn apply_event_with_gen(
             }
             if s.status.stashes.is_empty() {
                 s.active_stash_index = 0;
-                s.viewing_stash = false;
-                s.active_stash_file = None;
-            } else if s.active_stash_index >= s.status.stashes.len() {
-                s.active_stash_index = s.status.stashes.len() - 1;
+                if s.viewing_stash {
+                    s.viewing_stash = false;
+                    s.active_stash_file = None;
+                    s.active_diff = None;
+                    s.diff_revision = s.diff_revision.wrapping_add(1);
+                } else {
+                    s.active_stash_file = None;
+                }
+            } else {
+                let mut clamped = false;
+                if s.active_stash_index >= s.status.stashes.len() {
+                    s.active_stash_index = s.status.stashes.len() - 1;
+                    clamped = true;
+                }
+                if s.viewing_stash {
+                    let cur_viewed_stash = s
+                        .status
+                        .stashes
+                        .get(s.active_stash_index)
+                        .map(stash_identity);
+                    if clamped || cur_viewed_stash != prev_viewed_stash {
+                        s.active_stash_file = None;
+                        s.active_diff = None;
+                        s.diff_revision = s.diff_revision.wrapping_add(1);
+                    }
+                }
             }
             if s.foldout == Foldout::Worktrees && s.worktrees.len() <= 1 {
                 s.foldout = Foldout::None;
@@ -411,6 +465,9 @@ fn apply_event_with_gen(
                 && !s.worktrees.iter().any(|worktree| worktree.path == active)
             {
                 s.active_worktree_path = None;
+                s.reset_repo_scoped_state();
+                s.request_refresh();
+                return true;
             }
             cache_repo_state(s, &repo_path);
             sync_operation_banner(s, tx);
@@ -481,6 +538,7 @@ fn apply_event_with_gen(
         BgEvent::MoreCommitsLoaded { commits, has_more } => {
             s.has_more_commits = has_more;
             s.loading_more_commits = false;
+            s.pending_more_commits_seq.set(0);
             let mut appended = false;
             for commit in commits {
                 if s.commits.iter().any(|existing| existing.sha == commit.sha) {
@@ -495,6 +553,12 @@ fn apply_event_with_gen(
             true
         }
         BgEvent::SearchCommitsLoaded { commits } => {
+            s.pending_search_seq.set(0);
+            if s.history_search_active.is_none() {
+                let was_loading = s.history_loading;
+                s.history_loading = false;
+                return was_loading;
+            }
             s.commits = commits;
             s.has_more_commits = false;
             s.history_loading = false;
@@ -503,7 +567,11 @@ fn apply_event_with_gen(
             true
         }
         BgEvent::BranchCompareLoaded { compare } => {
+            if !s.compare_mode {
+                return false;
+            }
             s.compare_data = Some(compare);
+            s.history_revision = s.history_revision.wrapping_add(1);
             true
         }
         BgEvent::MergePreviewLoaded { preview } => {
@@ -512,6 +580,10 @@ fn apply_event_with_gen(
         }
         BgEvent::CommitCreated { undo } => {
             s.commit_in_flight = false;
+            s.pending_commit_seq.set(0);
+            s.generating_commit_message = false;
+            s.commit_msg_snapshot = None;
+            s.pending_commit_msg_seq.set(0);
             s.undo_commit = Some(undo);
             s.commit_summary.clear();
             s.commit_description.clear();
@@ -592,14 +664,18 @@ fn apply_event_with_gen(
             true
         }
         BgEvent::RemoteReposLoaded(repos) => {
-            for repo in repos {
-                if let Some(existing) = s.remote_repos.iter_mut().find(|existing| {
-                    existing.account_id == repo.account_id && existing.full_name == repo.full_name
-                }) {
-                    *existing = repo;
-                } else {
-                    s.remote_repos.push(repo);
-                }
+            let mut incoming: Vec<RemoteRepoInfo> = repos
+                .into_iter()
+                .filter(|repo| s.store.accounts.iter().any(|acc| acc.id == repo.account_id))
+                .collect();
+            let accounts: HashSet<String> = incoming
+                .iter()
+                .map(|repo| repo.account_id.clone())
+                .collect();
+            if !accounts.is_empty() {
+                s.remote_repos
+                    .retain(|existing| !accounts.contains(&existing.account_id));
+                s.remote_repos.append(&mut incoming);
             }
             true
         }
@@ -667,9 +743,24 @@ fn apply_event_with_gen(
             push_rejected,
         } => {
             if same_gen {
-                s.history_loading = false;
-                s.loading_more_commits = false;
-                s.commit_in_flight = false;
+                if seq != 0 && seq == s.pending_commit_seq.get() {
+                    s.commit_in_flight = false;
+                    s.pending_commit_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_search_seq.get() {
+                    s.history_loading = false;
+                    s.pending_search_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_refresh_seq.get() {
+                    s.pending_refresh_seq.set(0);
+                    if s.pending_search_seq.get() == 0 {
+                        s.history_loading = false;
+                    }
+                }
+                if seq != 0 && seq == s.pending_more_commits_seq.get() {
+                    s.loading_more_commits = false;
+                    s.pending_more_commits_seq.set(0);
+                }
                 if seq == s.pending_undo_seq.get() {
                     s.undo_in_flight = false;
                     s.pending_undo_seq.set(0);
@@ -677,6 +768,22 @@ fn apply_event_with_gen(
                 if seq == s.pending_stash_seq.get() {
                     s.stash_in_flight = false;
                     s.pending_stash_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_stash_files_seq.get() {
+                    s.pending_stash_files_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_reflog_seq.get() {
+                    s.pending_reflog_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_file_history_seq.get() {
+                    s.pending_file_history_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_remotes_seq.get() {
+                    s.pending_remotes_seq.set(0);
+                }
+                if seq != 0 && seq == s.pending_conflict_preview_seq.get() {
+                    s.pending_conflict_preview_seq.set(0);
+                    s.conflict_preview_loading = false;
                 }
             }
             if push_rejected {
@@ -698,6 +805,7 @@ fn apply_event_with_gen(
             false
         }
         BgEvent::StashFilesLoaded { stash_ref, files } => {
+            s.pending_stash_files_seq.set(0);
             let mut updated = false;
             for stash in &mut s.status.stashes {
                 if stash.ref_name == stash_ref {
@@ -729,10 +837,12 @@ fn apply_event_with_gen(
             updated
         }
         BgEvent::ReflogLoaded(entries) => {
+            s.pending_reflog_seq.set(0);
             s.reflog_entries = entries;
             true
         }
         BgEvent::FileHistoryLoaded { path, commits } => {
+            s.pending_file_history_seq.set(0);
             if matches!(&s.dialog, crate::state::Dialog::FileHistory { path: p } if p == &path) {
                 s.file_history_commits = commits;
                 true
@@ -741,11 +851,20 @@ fn apply_event_with_gen(
             }
         }
         BgEvent::ConflictPreviewLoaded { path, preview } => {
+            s.pending_conflict_preview_seq.set(0);
+            if !matches!(s.dialog, crate::state::Dialog::MergeConflicts)
+                || s.conflict_preview_path.as_deref() != Some(path.as_str())
+            {
+                s.conflict_preview_loading = false;
+                return false;
+            }
             s.conflict_preview_path = Some(path);
             s.conflict_preview_text = preview;
+            s.conflict_preview_loading = false;
             true
         }
         BgEvent::RemotesLoaded(remotes) => {
+            s.pending_remotes_seq.set(0);
             s.remotes = remotes;
             true
         }
@@ -821,6 +940,14 @@ fn apply_event_with_gen(
     }
 }
 
+fn stash_identity(stash: &StashEntry) -> (String, String, i64) {
+    (
+        stash.branch_name.clone(),
+        stash.message.clone(),
+        stash.timestamp,
+    )
+}
+
 /// Ask the worker for a periodic fetch once the configured interval has elapsed. The browser's
 /// demo repository has no remote to fetch from.
 fn auto_fetch(s: &mut AppState, t: f64) {
@@ -835,7 +962,13 @@ fn auto_fetch(s: &mut AppState, t: f64) {
     {
         return;
     }
-    if s.selected_repo().is_none_or(|r| r.remote_url.is_none()) {
+    if s.selected_repo()
+        .is_none_or(|r| r.remote_url.is_none() || r.missing)
+    {
+        return;
+    }
+    if t < s.last_auto_fetch_secs {
+        s.last_auto_fetch_secs = t;
         return;
     }
     if t - s.last_auto_fetch_secs < interval as f64 {
@@ -874,14 +1007,33 @@ fn refresh_changes_selection(s: &mut AppState) {
 
 /// Keep a commit selected, loading its details when the current one left the history.
 fn ensure_commit_selection(s: &mut AppState) {
-    let selected = s
-        .selected_commit_shas
-        .first()
-        .is_some_and(|sha| s.commits.iter().any(|commit| &commit.sha == sha));
-    if selected {
+    let before = s.selected_commit_shas.len();
+    s.selected_commit_shas
+        .retain(|sha| s.commits.iter().any(|commit| &commit.sha == sha));
+    if !s.selected_commit_shas.is_empty() {
+        if s.selected_commit_shas.len() != before {
+            s.commit_details = None;
+            s.active_commit_file = None;
+            s.commit_file_diff = None;
+            if !s.fixture_mode
+                && let Some(repo_path) = s.active_repo_path()
+            {
+                let selected: Vec<Commit> = s
+                    .commits
+                    .iter()
+                    .filter(|c| s.selected_commit_shas.contains(&c.sha))
+                    .cloned()
+                    .collect();
+                if !selected.is_empty() {
+                    s.send_bg(BgCommand::LoadCommitDetails {
+                        repo_path,
+                        commits: selected,
+                    });
+                }
+            }
+        }
         return;
     }
-    s.selected_commit_shas.clear();
     s.commit_details = None;
     s.active_commit_file = None;
     s.commit_file_diff = None;
@@ -949,7 +1101,13 @@ fn sync_operation_banner(s: &mut AppState, tx: &mut Tx) {
             }
         }
         None => {
-            if matches!(s.banner, Banner::OperationInProgress { .. }) {
+            let clear = matches!(s.banner, Banner::OperationInProgress { .. })
+                || matches!(
+                    &s.banner,
+                    Banner::PushRejected { branch }
+                        if s.status.current_branch.as_deref() != Some(branch.as_str())
+                );
+            if clear {
                 s.banner = Banner::None;
                 tx.animated();
             }
@@ -1194,6 +1352,7 @@ fn mutating_repo_path(cmd: &BgCommand) -> Option<PathBuf> {
 #[derive(Clone, Copy)]
 enum FailedCommandKind {
     Other,
+    WithProgress,
     FetchOpenCodeModels,
     GenerateCommitMessage,
 }
@@ -1201,6 +1360,10 @@ enum FailedCommandKind {
 #[cfg(not(target_arch = "wasm32"))]
 fn command_kind(cmd: &BgCommand) -> FailedCommandKind {
     match cmd {
+        BgCommand::Fetch { .. }
+        | BgCommand::Pull { .. }
+        | BgCommand::Push { .. }
+        | BgCommand::CloneRepo { .. } => FailedCommandKind::WithProgress,
         BgCommand::FetchOpenCodeModels { .. } => FailedCommandKind::FetchOpenCodeModels,
         BgCommand::GenerateCommitMessage { .. } => FailedCommandKind::GenerateCommitMessage,
         _ => FailedCommandKind::Other,
@@ -1211,16 +1374,18 @@ fn command_kind(cmd: &BgCommand) -> FailedCommandKind {
 fn fail_command(kind: FailedCommandKind, msg: String, reply: ReplyCtx<'_>) {
     match kind {
         FailedCommandKind::FetchOpenCodeModels => {
-            reply.send(BgEvent::OpenCodeModelsFailed(msg.clone()));
+            reply.send(BgEvent::OpenCodeModelsFailed(msg));
+            return;
         }
         FailedCommandKind::GenerateCommitMessage => {
             reply.send(BgEvent::CommitMessageFailed(msg));
-            reply.send(BgEvent::Progress(None));
             return;
+        }
+        FailedCommandKind::WithProgress => {
+            reply.send(BgEvent::Progress(None));
         }
         FailedCommandKind::Other => {}
     }
-    reply.send(BgEvent::Progress(None));
     reply.send(BgEvent::ActionFailed {
         message: msg,
         push_rejected: false,
@@ -1239,28 +1404,70 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn execute_request(
-    req: BgRequest,
-    events: &Events,
-    repo_locks: &RepoLocks,
-    watched: &mut Option<WatchedRepo>,
-    signals: &Sender<()>,
-) {
+fn execute_locked(req: BgRequest, events: &Events, watched: &mut Option<WatchedRepo>) {
     let reply = events.ctx(req.generation, req.seq);
     let kind = command_kind(&req.cmd);
-    let lock = mutating_repo_path(&req.cmd).map(|path| repo_lock_for(repo_locks, &path));
     let cmd = req.cmd;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _guard = lock
-            .as_ref()
-            .map(|mutex| mutex.lock().unwrap_or_else(|e| e.into_inner()));
-        run_command(cmd, reply, watched, signals);
+        run_command(cmd, reply, watched);
     }));
     if let Err(payload) = result {
         let msg = panic_message(payload.as_ref());
         tracing::error!(panic = %msg, "worker panicked while handling command");
         fail_command(kind, format!("Internal worker error: {msg}"), reply);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_request(
+    req: BgRequest,
+    events: &Events,
+    repo_locks: &RepoLocks,
+    watched: &mut Option<WatchedRepo>,
+) {
+    let lock = mutating_repo_path(&req.cmd).map(|path| repo_lock_for(repo_locks, &path));
+    let _guard = lock
+        .as_ref()
+        .map(|mutex| mutex.lock().unwrap_or_else(|e| e.into_inner()));
+    execute_locked(req, events, watched);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_deferred(
+    deferred: &mut VecDeque<(Arc<Mutex<()>>, BgRequest)>,
+    events: &Events,
+    watched: &mut Option<WatchedRepo>,
+) {
+    if deferred.is_empty() {
+        return;
+    }
+    let mut still_deferred = VecDeque::with_capacity(deferred.len());
+    let mut blocked_locks: Vec<Arc<Mutex<()>>> = Vec::new();
+    while let Some((lock, req)) = deferred.pop_front() {
+        if blocked_locks.iter().any(|b| Arc::ptr_eq(b, &lock)) {
+            still_deferred.push_back((lock, req));
+            continue;
+        }
+        let would_block = match lock.try_lock() {
+            Ok(guard) => {
+                execute_locked(req, events, watched);
+                drop(guard);
+                None
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let guard = poisoned.into_inner();
+                execute_locked(req, events, watched);
+                drop(guard);
+                None
+            }
+            Err(TryLockError::WouldBlock) => Some(req),
+        };
+        if let Some(req) = would_block {
+            blocked_locks.push(Arc::clone(&lock));
+            still_deferred.push_back((lock, req));
+        }
+    }
+    *deferred = still_deferred;
 }
 
 /// Local worker lane: handles fast local git commands, forwards network commands, and polls fs watcher.
@@ -1271,11 +1478,13 @@ fn local_worker_loop(
     events: Events,
     repo_locks: RepoLocks,
 ) {
-    let (signal_tx, signal_rx) = mpsc::channel::<()>();
     let mut watched: Option<WatchedRepo> = None;
+    let mut deferred: VecDeque<(Arc<Mutex<()>>, BgRequest)> = VecDeque::new();
 
     loop {
-        let request = if watched.is_some() {
+        drain_deferred(&mut deferred, &events, &mut watched);
+
+        let request = if watched.is_some() || !deferred.is_empty() {
             match cmd_rx.recv_timeout(FS_TICK) {
                 Ok(req) => Some(req),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1288,6 +1497,8 @@ fn local_worker_loop(
             }
         };
 
+        drain_deferred(&mut deferred, &events, &mut watched);
+
         if let Some(req) = request {
             if is_network_command(&req.cmd) {
                 let kind = command_kind(&req.cmd);
@@ -1296,19 +1507,42 @@ fn local_worker_loop(
                     let reply = events.ctx(err.0.generation, err.0.seq);
                     fail_command(kind, "Network worker is unavailable.".to_string(), reply);
                 }
+            } else if let Some(path) = mutating_repo_path(&req.cmd) {
+                let repo_lock = repo_lock_for(&repo_locks, &path);
+                if deferred.iter().any(|(l, _)| Arc::ptr_eq(l, &repo_lock)) {
+                    deferred.push_back((repo_lock, req));
+                } else {
+                    let would_block = match repo_lock.try_lock() {
+                        Ok(guard) => {
+                            execute_locked(req, &events, &mut watched);
+                            drop(guard);
+                            None
+                        }
+                        Err(TryLockError::Poisoned(poisoned)) => {
+                            let guard = poisoned.into_inner();
+                            execute_locked(req, &events, &mut watched);
+                            drop(guard);
+                            None
+                        }
+                        Err(TryLockError::WouldBlock) => Some(req),
+                    };
+                    if let Some(req) = would_block {
+                        deferred.push_back((repo_lock, req));
+                    }
+                }
             } else {
-                execute_request(req, &events, &repo_locks, &mut watched, &signal_tx);
+                execute_locked(req, &events, &mut watched);
             }
         }
 
-        let mut notified = false;
-        while signal_rx.try_recv().is_ok() {
-            notified = true;
-        }
         if let Some(watched) = watched.as_mut() {
-            if notified {
+            if watched.signal.swap(false, Ordering::AcqRel) {
+                let now = Instant::now();
+                if !watched.dirty {
+                    watched.first_event = Some(now);
+                }
                 watched.dirty = true;
-                watched.last_event = Instant::now();
+                watched.last_event = now;
             }
             if watched.settled() {
                 events.send(
@@ -1326,21 +1560,15 @@ fn local_worker_loop(
 /// Network worker lane: executes remote git and GitHub API calls concurrently with the local lane.
 #[cfg(not(target_arch = "wasm32"))]
 fn net_worker_loop(net_rx: Receiver<BgRequest>, events: Events, repo_locks: RepoLocks) {
-    let (dummy_tx, _dummy_rx) = mpsc::channel::<()>();
     let mut dummy_watched: Option<WatchedRepo> = None;
     while let Ok(req) = net_rx.recv() {
-        execute_request(req, &events, &repo_locks, &mut dummy_watched, &dummy_tx);
+        execute_request(req, &events, &repo_locks, &mut dummy_watched);
     }
 }
 
 /// Execute one command, emitting the events it produces tagged with the request's envelope.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_command(
-    cmd: BgCommand,
-    events: ReplyCtx<'_>,
-    watched: &mut Option<WatchedRepo>,
-    signals: &Sender<()>,
-) {
+fn run_command(cmd: BgCommand, events: ReplyCtx<'_>, watched: &mut Option<WatchedRepo>) {
     match cmd {
         BgCommand::BootstrapApp {
             initial_path,
@@ -1894,11 +2122,14 @@ fn run_command(
             user_name,
             user_email,
         } => {
-            report(
-                events,
-                save_repo_settings(&repo_path, &remote_url, &gitignore, &user_name, &user_email),
-                "",
-            );
+            let result =
+                save_repo_settings(&repo_path, &remote_url, &gitignore, &user_name, &user_email);
+            if result.is_ok()
+                && let Ok(repo) = remote_ops::inspect_local_repository(&repo_path)
+            {
+                events.send(BgEvent::RepoAdded(repo));
+            }
+            report(events, result, "");
         }
         BgCommand::DiscoverGitHubAccount => {
             if let Some(account) = github::discover_gh_cli_account() {
@@ -1963,7 +2194,7 @@ fn run_command(
                 .as_ref()
                 .is_some_and(|current| current.path == repo_path);
             if !already_watching {
-                *watched = WatchedRepo::start(repo_path, signals.clone());
+                *watched = WatchedRepo::start(repo_path);
             }
         }
         BgCommand::LoadStashFiles {
@@ -2268,7 +2499,17 @@ fn save_repo_settings(
     if !remote_url.trim().is_empty() {
         remote_ops::set_origin_url(repo_path, remote_url.trim())?;
     }
-    remote_ops::write_gitignore(repo_path, gitignore)?;
+    let gitignore_path = repo_path.join(".gitignore");
+    let should_write_gitignore = match gitignore_path.symlink_metadata().ok() {
+        Some(meta) if meta.file_type().is_file() => {
+            std::fs::read_to_string(&gitignore_path).ok().as_deref() != Some(gitignore)
+        }
+        Some(_) => true,
+        None => !gitignore.is_empty(),
+    };
+    if should_write_gitignore {
+        remote_ops::write_gitignore(repo_path, gitignore)?;
+    }
     if user_name.trim().is_empty() {
         git_exec::unset_config(Some(repo_path), "user.name")?;
     } else {
@@ -2424,14 +2665,16 @@ struct WatchedRepo {
     path: PathBuf,
     /// Kept alive for as long as the repository is watched.
     _watcher: RecommendedWatcher,
+    signal: Arc<AtomicBool>,
     dirty: bool,
+    first_event: Option<Instant>,
     last_event: Instant,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WatchedRepo {
     /// Start watching `path`, ignoring churn that cannot change what the UI shows.
-    fn start(path: PathBuf, signals: Sender<()>) -> Option<Self> {
+    fn start(path: PathBuf) -> Option<Self> {
         let canonical_repo = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let git_dir = git_exec::resolve_git_dir(&path)
             .ok()
@@ -2473,6 +2716,8 @@ impl WatchedRepo {
         }
 
         let repo_root = path.clone();
+        let signal = Arc::new(AtomicBool::new(false));
+        let handler_signal = Arc::clone(&signal);
         let handler = move |result: notify::Result<notify::Event>| {
             let Ok(event) = result else {
                 return;
@@ -2487,8 +2732,7 @@ impl WatchedRepo {
             {
                 return;
             }
-            // The worker ignores signals once its receiver is gone.
-            _ = signals.send(());
+            handler_signal.store(true, Ordering::Release);
         };
         let mut watcher = match notify::recommended_watcher(handler) {
             Ok(watcher) => watcher,
@@ -2501,7 +2745,33 @@ impl WatchedRepo {
             tracing::warn!(%err, path = %path.display(), "failed to watch repository");
             return None;
         }
+        let common_watched = if watch_common_dir && let Some(dir) = &common_dir {
+            match watcher.watch(dir, RecursiveMode::Recursive) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        common_dir = %dir.display(),
+                        "failed to watch linked worktree git common dir"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let git_dir_covered_by_common = common_watched
+            && common_dir
+                .as_ref()
+                .zip(canonical_common_dir.as_ref())
+                .is_some_and(|(cdir, ccanon)| {
+                    git_dir.as_deref().is_some_and(|gd| gd.starts_with(cdir))
+                        || canonical_git_dir
+                            .as_deref()
+                            .is_some_and(|gc| gc.starts_with(ccanon))
+                });
         if watch_git_dir
+            && !git_dir_covered_by_common
             && let Some(dir) = &git_dir
             && let Err(err) = watcher.watch(dir, RecursiveMode::Recursive)
         {
@@ -2511,30 +2781,26 @@ impl WatchedRepo {
                 "failed to watch linked worktree git dir"
             );
         }
-        if watch_common_dir
-            && let Some(dir) = &common_dir
-            && let Err(err) = watcher.watch(dir, RecursiveMode::Recursive)
-        {
-            tracing::warn!(
-                %err,
-                common_dir = %dir.display(),
-                "failed to watch linked worktree git common dir"
-            );
-        }
         Some(Self {
             path,
             _watcher: watcher,
+            signal,
             dirty: false,
+            first_event: None,
             last_event: Instant::now(),
         })
     }
 
-    /// True once the changes have been quiet for the debounce window.
+    /// True once the changes have been quiet for the debounce window or a burst hit the cap.
     fn settled(&mut self) -> bool {
-        if !self.dirty || self.last_event.elapsed() < FS_DEBOUNCE {
+        let max_wait_elapsed = self
+            .first_event
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+        if !self.dirty || (self.last_event.elapsed() < FS_DEBOUNCE && !max_wait_elapsed) {
             return false;
         }
         self.dirty = false;
+        self.first_event = None;
         true
     }
 }
@@ -2613,19 +2879,27 @@ fn is_ignored_path(
         }
         return false;
     }
+    let is_ignored_git_entry = |part: &OsStr| {
+        is_ignored_git_component(part)
+            || part == "MERGE_MSG"
+            || part == "rebase-merge"
+            || part == "rebase-apply"
+    };
     for (raw, canonical) in external_git_dirs {
         if let Some(rel) = strip_any_prefix(path, raw, canonical) {
-            let is_top_ignored = rel.components().next().is_some_and(|component| {
-                let part = component.as_os_str();
-                is_ignored_git_component(part)
-                    || part == "MERGE_MSG"
-                    || part == "rebase-merge"
-                    || part == "rebase-apply"
-            });
+            let mut components = rel.components();
+            let first = components.next().map(|component| component.as_os_str());
+            let is_top_ignored = first.is_some_and(is_ignored_git_entry);
+            let is_worktree_entry_ignored = first == Some(OsStr::new("worktrees"))
+                && components.next().is_some()
+                && components.next().is_some_and(|component| {
+                    let part = component.as_os_str();
+                    is_ignored_git_entry(part) || part.as_encoded_bytes().ends_with(b".lock")
+                });
             let is_lock_file = rel
                 .file_name()
                 .is_some_and(|name| name.as_encoded_bytes().ends_with(b".lock"));
-            return is_top_ignored || is_lock_file;
+            return is_top_ignored || is_worktree_entry_ignored || is_lock_file;
         }
     }
     false

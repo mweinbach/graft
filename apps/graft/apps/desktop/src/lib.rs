@@ -386,9 +386,11 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
     let repo_id = repo.map(|r| r.id.clone());
     let has_repo = repo_id.is_some();
     let missing = repo.is_some_and(|r| r.missing);
+    let has_present_repo = has_repo && !missing;
     let has_remote = repo.is_some_and(|r| r.remote_url.is_some());
     let has_github = repo.is_some_and(|r| r.github_owner_repo().is_some());
-    let has_branch = s.status.current_branch.is_some() && !s.status.is_detached;
+    let has_branch =
+        s.status.current_branch.is_some() && !s.status.is_detached && !s.status.is_unborn;
     let can_create_pr = toolbar::can_create_pr(s);
     let has_changes = !s.status.files.is_empty();
     let idle = s.progress.is_none();
@@ -472,21 +474,21 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             s.execute_context_action(ContextMenuAction::ViewRepoOnGitHub);
             true
         }
-        NewWorktree => match repo_id {
+        NewWorktree if has_present_repo => match repo_id {
             Some(id) => {
                 s.execute_context_action(ContextMenuAction::NewWorktreeForRepo(id));
                 true
             }
             None => false,
         },
-        RepositorySettings => match repo_id {
+        RepositorySettings if has_present_repo => match repo_id {
             Some(id) => {
                 s.execute_context_action(ContextMenuAction::OpenRepositorySettings(id));
                 true
             }
             None => false,
         },
-        NewBranch if has_repo => {
+        NewBranch if has_present_repo => {
             s.clear_modal_fields();
             s.dialog = Dialog::CreateBranch {
                 from_commit: None,
@@ -494,7 +496,7 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             };
             true
         }
-        MergeIntoCurrentBranch if has_repo => {
+        MergeIntoCurrentBranch if has_present_repo => {
             open_merge_dialog(s);
             true
         }
@@ -503,7 +505,7 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             true
         }
         GenerateCommitMessage
-            if has_repo && s.selected_file_count() > 0 && !s.generating_commit_message =>
+            if has_present_repo && s.selected_file_count() > 0 && !s.generating_commit_message =>
         {
             s.set_tab(SidebarTab::Changes);
             s.trigger_generate_commit_message();
@@ -527,7 +529,7 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             s.request_refresh();
             true
         }
-        OpenReflog if has_repo => {
+        OpenReflog if has_present_repo => {
             s.execute_context_action(ContextMenuAction::OpenReflog);
             true
         }
@@ -539,15 +541,15 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             s.request_refresh();
             true
         }
-        PruneWorktrees if has_repo => {
+        PruneWorktrees if has_present_repo => {
             s.execute_context_action(ContextMenuAction::PruneWorktrees);
             true
         }
-        StashAllChanges if has_repo && has_changes && idle && !s.stash_in_flight => {
+        StashAllChanges if has_present_repo && has_changes && idle && !s.stash_in_flight => {
             s.execute_context_action(ContextMenuAction::StashAllChanges);
             true
         }
-        DiscardAllChanges if has_repo && has_changes => {
+        DiscardAllChanges if has_present_repo && has_changes => {
             s.execute_context_action(ContextMenuAction::DiscardAllChanges);
             true
         }
@@ -912,6 +914,7 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             // Undo the last commit, as GitHub Desktop's banner does. A focused text field has
             // already had ⌘Z for its own undo.
             if !tx.key_repeat()
+                && s.selected_repo().is_some_and(|r| !r.missing)
                 && !s.undo_in_flight
                 && s.progress.is_none()
                 && s.undo_commit.is_some()
@@ -947,7 +950,9 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
                 && !foreign
                 && !shift =>
         {
-            if s.active_tab == SidebarTab::Changes
+            if !tx.key_repeat()
+                && s.selected_repo().is_some_and(|r| !r.missing)
+                && s.active_tab == SidebarTab::Changes
                 && s.dialog == Dialog::None
                 && s.foldout == Foldout::None
                 && s.context_menu.is_none()
@@ -970,6 +975,45 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
         {
             let forward = key.key == Key::Down;
             match s.active_tab {
+                SidebarTab::Changes if s.viewing_stash => {
+                    let Some((stash_ref, next_file)) = diff_view::viewed_stash(s).and_then(|st| {
+                        if st.files.is_empty() {
+                            return None;
+                        }
+                        let cur = s
+                            .active_stash_file
+                            .as_deref()
+                            .and_then(|p| st.files.iter().position(|f| f.path == p));
+                        let next = match (cur, forward) {
+                            (Some(i), true) => (i + 1).min(st.files.len() - 1),
+                            (Some(i), false) => i.saturating_sub(1),
+                            (None, true) => 0,
+                            (None, false) => st.files.len() - 1,
+                        };
+                        let file = &st.files[next];
+                        if s.active_stash_file.as_deref() == Some(file.path.as_str()) {
+                            return None;
+                        }
+                        Some((st.ref_name.clone(), file.clone()))
+                    }) else {
+                        return false;
+                    };
+                    s.active_stash_file = Some(next_file.path.clone());
+                    s.diff_revision = s.diff_revision.wrapping_add(1);
+                    if !s.fixture_mode {
+                        s.active_diff = None;
+                        if let Some(repo_path) = s.active_repo_path() {
+                            let seq = s.send_bg_tracked(BgCommand::LoadStashFileDiff {
+                                repo_path,
+                                stash_ref,
+                                file: next_file,
+                                hide_whitespace: s.store.prefs.hide_whitespace_changes,
+                            });
+                            s.pending_stash_diff_seq.set(seq);
+                        }
+                    }
+                    true
+                }
                 SidebarTab::Changes => {
                     let query = s.changes_filter.text.trim().to_lowercase();
                     let indices: Vec<usize> = s
@@ -1251,7 +1295,12 @@ fn titlebar_strip(_s: &AppState, t: &theme::GitTheme, _cx: &Cx<AppState>) -> Opt
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Web-style focus: every button, tab and checkbox is a Tab stop and takes focus on click.
     cx.web_focus();
-    let t = s.theme_for(cx.system_dark());
+    let sys_dark = if cfg!(target_arch = "wasm32") || s.fixture_mode {
+        s.system_dark
+    } else {
+        cx.system_dark()
+    };
+    let t = s.theme_for(sys_dark);
     let branch_rect = cx.layout("toolbar-branch");
 
     let strip = titlebar_strip(s, &t, cx);

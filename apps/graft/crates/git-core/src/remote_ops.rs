@@ -2,6 +2,7 @@
 //! remote URL management, and .gitignore / license template helpers.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::git_exec::{self, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
@@ -12,11 +13,13 @@ use crate::model::{
 
 /// Fetch from the current branch's upstream remote (or `origin`) with progress reporting.
 pub fn fetch(repo_path: &Path, prune: bool, on_progress: impl FnMut(GitProgress)) -> Result<()> {
-    let remote = resolve_default_remote(repo_path);
+    let remote = resolve_default_remote(repo_path)?;
+    git_exec::validate_ref_name(&remote)?;
     let mut args: Vec<&str> = vec!["fetch", "--progress"];
     if prune {
         args.push("--prune");
     }
+    args.push("--");
     args.push(&remote);
     git_exec::run_git_with_progress(Some(repo_path), &args, &[], NETWORK_TIMEOUT, on_progress)?;
     Ok(())
@@ -24,11 +27,13 @@ pub fn fetch(repo_path: &Path, prune: bool, on_progress: impl FnMut(GitProgress)
 
 /// Pull from upstream (merge or `--rebase`) with progress reporting.
 pub fn pull(repo_path: &Path, rebase: bool, on_progress: impl FnMut(GitProgress)) -> Result<()> {
-    let remote = resolve_default_remote(repo_path);
+    let remote = resolve_default_remote(repo_path)?;
+    git_exec::validate_ref_name(&remote)?;
     let mut args: Vec<&str> = vec!["pull", "--progress"];
     if rebase {
         args.push("--rebase");
     }
+    args.push("--");
     args.push(&remote);
     git_exec::run_git_with_progress(Some(repo_path), &args, &[], NETWORK_TIMEOUT, on_progress)?;
     Ok(())
@@ -44,7 +49,7 @@ pub fn push(
     push_tags: bool,
     on_progress: impl FnMut(GitProgress),
 ) -> Result<()> {
-    let remote = resolve_default_remote(repo_path);
+    let remote = resolve_default_remote(repo_path)?;
     push_impl(
         repo_path,
         &remote,
@@ -116,6 +121,7 @@ fn push_impl(
     if push_tags {
         args.push("--follow-tags");
     }
+    args.push("--");
     args.push(remote);
     args.push(branch_name);
     git_exec::run_git_with_progress(Some(repo_path), &args, &env, NETWORK_TIMEOUT, on_progress)?;
@@ -173,7 +179,7 @@ pub fn clone_repository(
 /// Initialize a brand new local repository with optional README, .gitignore, and LICENSE.
 pub fn init_repository(opts: &InitRepoOptions) -> Result<Repository> {
     git_exec::validate_ref_name(&opts.default_branch)?;
-    if opts.path.join(".git").exists() {
+    if opts.path.join(".git").symlink_metadata().is_ok() {
         return Err(GitError::InvalidInput(format!(
             "a git repository already exists at {}",
             opts.path.display()
@@ -189,21 +195,20 @@ pub fn init_repository(opts: &InitRepoOptions) -> Result<Repository> {
 
     let mut generated: Vec<&str> = Vec::new();
 
-    if opts.init_readme && !opts.path.join("README.md").exists() {
+    if opts.init_readme {
         let readme = format!("# {}\n\n{}\n", opts.name, opts.description);
-        std::fs::write(opts.path.join("README.md"), readme)?;
-        generated.push("README.md");
+        if write_new_file_no_symlink(&opts.path.join("README.md"), &readme)? {
+            generated.push("README.md");
+        }
     }
     if let Some(content) = gitignore_template_content(opts.gitignore_template.as_deref())
-        && !opts.path.join(".gitignore").exists()
+        && write_new_file_no_symlink(&opts.path.join(".gitignore"), content)?
     {
-        std::fs::write(opts.path.join(".gitignore"), content)?;
         generated.push(".gitignore");
     }
     if let Some(content) = license_template_content(opts.license_template.as_deref())
-        && !opts.path.join("LICENSE").exists()
+        && write_new_file_no_symlink(&opts.path.join("LICENSE"), content)?
     {
-        std::fs::write(opts.path.join("LICENSE"), content)?;
         generated.push("LICENSE");
     }
 
@@ -211,11 +216,32 @@ pub fn init_repository(opts: &InitRepoOptions) -> Result<Repository> {
         let mut add_args: Vec<&str> = vec!["add", "--"];
         add_args.extend(generated.iter().copied());
         git_exec::run_git(&opts.path, &add_args, DEFAULT_TIMEOUT)?;
-        git_exec::run_git(
+        if let Err(err) = git_exec::run_git(
             &opts.path,
             &["commit", "-m", "Initial commit"],
             DEFAULT_TIMEOUT,
-        )?;
+        ) {
+            return Err(match err {
+                GitError::CommandFailed {
+                    args,
+                    code,
+                    mut stderr,
+                } => {
+                    let missing_identity = git_exec::get_config(Some(&opts.path), "user.name")
+                        .is_none_or(|value| value.is_empty())
+                        || git_exec::get_config(Some(&opts.path), "user.email")
+                            .is_none_or(|value| value.is_empty());
+                    if missing_identity {
+                        stderr.truncate(stderr.trim_end().len());
+                        stderr.push_str(
+                            " (repository was initialized without an initial commit — configure user.name and user.email and commit manually)",
+                        );
+                    }
+                    GitError::CommandFailed { args, code, stderr }
+                }
+                other => other,
+            });
+        }
     }
 
     inspect_local_repository(&opts.path)
@@ -375,8 +401,42 @@ pub fn read_gitignore(repo_path: &Path) -> String {
 }
 
 pub fn write_gitignore(repo_path: &Path, content: &str) -> Result<()> {
-    std::fs::write(repo_path.join(".gitignore"), content)?;
+    let path = repo_path.join(".gitignore");
+    if let Ok(meta) = path.symlink_metadata()
+        && meta.file_type().is_symlink()
+    {
+        return Err(GitError::InvalidInput(format!(
+            "refusing to write .gitignore through symlink: {}",
+            path.display()
+        )));
+    }
+    std::fs::write(path, content)?;
     Ok(())
+}
+
+/// Write `content` to `path` only when nothing exists there yet, rejecting symlinks.
+fn write_new_file_no_symlink(path: &Path, content: &str) -> Result<bool> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                Err(GitError::InvalidInput(format!(
+                    "refusing to write through symlink: {}",
+                    path.display()
+                )))
+            } else {
+                Ok(false)
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Standard .gitignore template names offered in the Create New Repository dialog.
@@ -402,7 +462,7 @@ pub fn resolve_clone_destination(base_dir: &Path, repo_name: &str) -> PathBuf {
     let name = sanitize_clone_name(repo_name);
     let mut destination = base_dir.join(&name);
     let mut suffix = 2;
-    while destination.exists() {
+    while destination.symlink_metadata().is_ok() {
         destination = base_dir.join(format!("{name}-{suffix}"));
         suffix += 1;
     }
@@ -425,16 +485,25 @@ fn run_git_line(repo_path: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// Upstream remote configured for the current branch, falling back to `origin`.
-fn resolve_default_remote(repo_path: &Path) -> String {
+fn resolve_default_remote(repo_path: &Path) -> Result<String> {
     if let Some(branch) = run_git_line(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         && let Some(remote) =
             git_exec::get_config(Some(repo_path), &format!("branch.{branch}.remote"))
         && !remote.is_empty()
         && remote != "."
     {
-        return remote;
+        if remote.starts_with('-')
+            || remote
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(GitError::InvalidInput(format!(
+                "invalid remote name in branch config: {remote}"
+            )));
+        }
+        return Ok(remote);
     }
-    "origin".to_string()
+    Ok("origin".to_string())
 }
 
 /// Default branch from `origin/HEAD`, otherwise the checked-out branch, otherwise `main`.

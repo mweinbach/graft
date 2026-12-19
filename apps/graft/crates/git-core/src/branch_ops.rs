@@ -9,6 +9,9 @@ use crate::model::{
     MergeTreePreview, Result, WorktreeInfo,
 };
 
+/// Upper bound on conflicted file size read into memory for `ConflictResolution::Both`.
+const MAX_CONFLICT_MERGE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// List all local and remote branches sorted by recency with ahead/behind counts.
 pub fn list_branches(repo_path: &Path, default_branch: &str) -> Result<Vec<Branch>> {
     let output = git_exec::run_git(
@@ -16,7 +19,7 @@ pub fn list_branches(repo_path: &Path, default_branch: &str) -> Result<Vec<Branc
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)%09%(refname:short)%09%(objectname:short)%09%(committerdate:unix)%09%(authorname)%09%(upstream:short)%09%(HEAD)%09%(upstream:track)",
+            "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(committerdate:unix)%1f%(authorname)%1f%(upstream:short)%1f%(HEAD)%1f%(upstream:track)%1f%(symref)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -25,8 +28,8 @@ pub fn list_branches(repo_path: &Path, default_branch: &str) -> Result<Vec<Branc
 
     let mut branches = Vec::new();
     for line in output.stdout_str().lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 8 {
+        let fields: Vec<&str> = line.split('\u{1f}').collect();
+        if fields.len() < 9 {
             continue;
         }
         let refname = fields[0];
@@ -37,8 +40,9 @@ pub fn list_branches(repo_path: &Path, default_branch: &str) -> Result<Vec<Branc
         } else {
             continue;
         };
+        let symref = fields[8].trim();
         // `origin/HEAD` is a symbolic ref pointing at the remote's default branch.
-        if refname.ends_with("/HEAD") {
+        if kind == BranchKind::Remote && refname.ends_with("/HEAD") && !symref.is_empty() {
             continue;
         }
 
@@ -100,40 +104,61 @@ pub fn switch_branch(
     stash_first: bool,
 ) -> Result<()> {
     git_exec::validate_ref_name(branch_name)?;
-    let local_name = if is_remote {
-        let local = branch_name
-            .split_once('/')
-            .map(|(_, short)| short)
-            .unwrap_or(branch_name);
-        git_exec::validate_ref_name(local)?;
-        Some(local)
+    let remote_target = if is_remote {
+        let (remote, local) = split_remote_branch(repo_path, branch_name)?;
+        git_exec::validate_ref_name(&local)?;
+        let local_ref = format!("refs/heads/{local}");
+        let existing = git_exec::run_git_allow_fail(
+            repo_path,
+            &["show-ref", "--verify", "--quiet", &local_ref],
+            DEFAULT_TIMEOUT,
+        )?;
+        let has_local = existing.exit_code == 0;
+        if has_local
+            && let Some(expected_remote) = remote.as_deref()
+            && let Some(tracked_remote) =
+                git_exec::get_config(Some(repo_path), &format!("branch.{local}.remote"))
+            && !tracked_remote.is_empty()
+            && tracked_remote != expected_remote
+        {
+            return Err(GitError::InvalidInput(format!(
+                "local branch '{local}' tracks remote '{tracked_remote}', not '{expected_remote}'"
+            )));
+        }
+        Some((local, has_local))
     } else {
         None
     };
 
-    if stash_first {
-        let current = current_branch(repo_path)?;
+    let prior_stash = if stash_first {
+        let before = stash_top_sha(repo_path)?;
+        let current = current_branch(repo_path).unwrap_or_else(|_| "HEAD".to_string());
         crate::commit_ops::stash_all_changes(repo_path, &current)?;
-    }
-    let Some(local_name) = local_name else {
-        git_exec::run_git(repo_path, &["checkout", branch_name], DEFAULT_TIMEOUT)?;
-        return Ok(());
+        Some(before)
+    } else {
+        None
     };
 
-    let local_ref = format!("refs/heads/{local_name}");
-    let existing = git_exec::run_git_allow_fail(
-        repo_path,
-        &["show-ref", "--verify", "--quiet", &local_ref],
-        DEFAULT_TIMEOUT,
-    )?;
-    if existing.exit_code == 0 {
-        git_exec::run_git(repo_path, &["checkout", local_name], DEFAULT_TIMEOUT)?;
-    } else {
-        git_exec::run_git(
+    let checkout_result = match remote_target {
+        None => git_exec::run_git(repo_path, &["checkout", branch_name], DEFAULT_TIMEOUT),
+        Some((local_name, true)) => {
+            git_exec::run_git(repo_path, &["checkout", &local_name], DEFAULT_TIMEOUT)
+        }
+        Some((local_name, false)) => git_exec::run_git(
             repo_path,
-            &["checkout", "--track", branch_name],
+            &["checkout", "-b", &local_name, "--track", branch_name],
             DEFAULT_TIMEOUT,
-        )?;
+        ),
+    };
+
+    if let Err(err) = checkout_result {
+        if let Some(before) = prior_stash
+            && let Ok(Some(after)) = stash_top_sha(repo_path)
+            && before.as_deref() != Some(after.as_str())
+        {
+            drop(crate::commit_ops::restore_stash(repo_path, 0, true));
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -160,29 +185,70 @@ pub fn delete_branch(
     git_exec::validate_ref_name(branch_name)?;
     let remote_target = if delete_remote {
         let remote = git_exec::get_config(Some(repo_path), &format!("branch.{branch_name}.remote"))
-            .filter(|remote| !remote.is_empty() && remote != ".")
-            .unwrap_or_else(|| "origin".to_string());
+            .filter(|remote| !remote.is_empty() && remote != ".");
         let merge = git_exec::get_config(Some(repo_path), &format!("branch.{branch_name}.merge"));
         let remote_branch = merge
             .as_deref()
             .and_then(|merge_ref| merge_ref.strip_prefix("refs/heads/"))
-            .unwrap_or(branch_name)
-            .to_string();
+            .filter(|branch| !branch.is_empty());
+        let (Some(remote), Some(remote_branch)) = (remote, remote_branch) else {
+            return Err(GitError::InvalidInput(format!(
+                "branch '{branch_name}' does not track a remote branch"
+            )));
+        };
+        let remote_branch = remote_branch.to_string();
         git_exec::validate_ref_name(&remote)?;
         git_exec::validate_ref_name(&remote_branch)?;
+        if is_checked_out_branch(repo_path, branch_name)? {
+            return Err(GitError::InvalidInput(
+                "cannot delete the currently checked-out branch".to_string(),
+            ));
+        }
         Some((remote, remote_branch))
     } else {
         None
     };
-    let flag = if force { "-D" } else { "-d" };
-    git_exec::run_git(repo_path, &["branch", flag, branch_name], DEFAULT_TIMEOUT)?;
+    // Delete the remote branch first so a failed network call preserves local branch and config.
     if let Some((remote, remote_branch)) = remote_target {
+        let local_ref = format!("refs/heads/{branch_name}");
+        if let Some(worktree) = list_worktrees(repo_path)?.into_iter().find(|wt| {
+            wt.branch.as_deref() == Some(branch_name)
+                || wt.branch.as_deref() == Some(local_ref.as_str())
+        }) {
+            return Err(GitError::InvalidInput(format!(
+                "cannot delete branch '{branch_name}' because it is checked out in worktree '{}'",
+                worktree.path.display()
+            )));
+        }
+        if !force {
+            let upstream_ref = format!("refs/remotes/{remote}/{remote_branch}");
+            let is_ancestor = |target: &str| -> Result<bool> {
+                Ok(git_exec::run_git_allow_fail(
+                    repo_path,
+                    &["merge-base", "--is-ancestor", &local_ref, target],
+                    DEFAULT_TIMEOUT,
+                )?
+                .exit_code
+                    == 0)
+            };
+            if !is_ancestor("HEAD")? && !is_ancestor(&upstream_ref)? {
+                return Err(GitError::InvalidInput(format!(
+                    "branch '{branch_name}' is not fully merged; force delete to proceed"
+                )));
+            }
+        }
         git_exec::run_git(
             repo_path,
             &["push", &remote, "--delete", "--", &remote_branch],
             NETWORK_TIMEOUT,
         )?;
     }
+    let flag = if force { "-D" } else { "-d" };
+    git_exec::run_git(
+        repo_path,
+        &["branch", flag, "--", branch_name],
+        DEFAULT_TIMEOUT,
+    )?;
     Ok(())
 }
 
@@ -346,10 +412,15 @@ pub fn resolve_conflict_with(repo_path: &Path, path: &str, mode: ConflictResolut
             let rel_path = crate::commit_ops::validate_relative_path(path)?;
             let full_path = repo_path.join(&rel_path);
             let metadata = std::fs::symlink_metadata(&full_path)?;
-            if metadata.file_type().is_symlink() {
+            if !metadata.file_type().is_file() {
                 return Err(GitError::InvalidInput(format!(
-                    "refusing to resolve conflict on symlink: {path}"
+                    "refusing to resolve conflict on non-regular file: {path}"
                 )));
+            }
+            if metadata.len() > MAX_CONFLICT_MERGE_BYTES {
+                return Err(GitError::InvalidInput(
+                    "conflict file is too large to auto-merge".to_string(),
+                ));
             }
             let canon_repo = std::fs::canonicalize(repo_path)?;
             let canon_full = std::fs::canonicalize(&full_path)?;
@@ -435,7 +506,7 @@ pub fn list_worktrees(repo_path: &Path) -> Result<Vec<WorktreeInfo>> {
             if let Some(worktree) = current.take() {
                 worktrees.push(worktree);
             }
-            let path = PathBuf::from(path.trim());
+            let path = PathBuf::from(path.trim_end_matches(['\r', '\n']));
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -503,14 +574,14 @@ pub fn create_worktree(
     start_point: Option<&str>,
 ) -> Result<WorktreeInfo> {
     git_exec::validate_ref_name(branch_name)?;
-    let target = target_path.to_string_lossy().into_owned();
-    reject_leading_dash(&target, "worktree path")?;
+    let target = path_to_utf8(target_path)?;
+    reject_leading_dash(target, "worktree path")?;
     let mut args: Vec<&str> = vec!["worktree", "add"];
     if create_new_branch {
         args.push("-b");
         args.push(branch_name);
     }
-    args.push(&target);
+    args.push(target);
     if create_new_branch {
         if let Some(start_point) = start_point {
             git_exec::validate_ref_name(start_point)?;
@@ -521,9 +592,10 @@ pub fn create_worktree(
     }
     git_exec::run_git(repo_path, &args, DEFAULT_TIMEOUT)?;
 
+    let resolved_target = repo_path.join(target_path);
     list_worktrees(repo_path)?
         .into_iter()
-        .find(|worktree| paths_match(&worktree.path, target_path))
+        .find(|worktree| paths_match(&worktree.path, &resolved_target))
         .ok_or_else(|| {
             GitError::InvalidInput(format!(
                 "worktree not found after creation: {}",
@@ -552,31 +624,49 @@ pub fn rename_worktree(repo_path: &Path, old_path: &Path, new_name: &str) -> Res
         ))
     })?;
     let new_path = parent.join(new_name);
-    let old = old_path.to_string_lossy().into_owned();
-    let new = new_path.to_string_lossy().into_owned();
-    reject_leading_dash(&old, "worktree path")?;
-    reject_leading_dash(&new, "worktree path")?;
-    git_exec::run_git(
-        repo_path,
-        &["worktree", "move", &old, &new],
-        DEFAULT_TIMEOUT,
-    )?;
+    let old = path_to_utf8(old_path)?;
+    let new = path_to_utf8(&new_path)?;
+    reject_leading_dash(old, "worktree path")?;
+    reject_leading_dash(new, "worktree path")?;
+    git_exec::run_git(repo_path, &["worktree", "move", old, new], DEFAULT_TIMEOUT)?;
     Ok(new_path)
 }
 
-/// Remove a linked worktree (and prune if its folder is already missing).
+/// Remove a linked worktree (including one whose directory is already missing).
 pub fn delete_worktree(repo_path: &Path, worktree_path: &Path, force: bool) -> Result<()> {
-    if !worktree_path.exists() {
-        let _ = prune_worktrees(repo_path)?;
-        return Ok(());
+    let path = path_to_utf8(worktree_path)?;
+    reject_leading_dash(path, "worktree path")?;
+    let resolved_path = repo_path.join(worktree_path);
+    let entry = list_worktrees(repo_path)?
+        .into_iter()
+        .find(|worktree| paths_match(&worktree.path, &resolved_path));
+    let is_missing = !resolved_path.exists() && resolved_path.symlink_metadata().is_err();
+    if is_missing {
+        let Some(entry) = entry.as_ref() else {
+            return Err(GitError::InvalidInput(format!(
+                "worktree not found: {}",
+                worktree_path.display()
+            )));
+        };
+        if entry.is_locked && !force {
+            return Err(GitError::InvalidInput(
+                "worktree is locked; force removal to delete it".to_string(),
+            ));
+        }
     }
-    let path = worktree_path.to_string_lossy().into_owned();
-    reject_leading_dash(&path, "worktree path")?;
     let mut args: Vec<&str> = vec!["worktree", "remove"];
     if force {
+        if entry.as_ref().is_some_and(|worktree| worktree.is_locked) {
+            args.push("-f");
+            args.push("-f");
+        } else {
+            args.push("--force");
+        }
+    } else if is_missing {
+        // Git refuses to remove a missing worktree without `--force`.
         args.push("--force");
     }
-    args.push(&path);
+    args.push(path);
     git_exec::run_git(repo_path, &args, DEFAULT_TIMEOUT)?;
     Ok(())
 }
@@ -588,10 +678,10 @@ pub fn set_worktree_locked(
     lock: bool,
     reason: Option<&str>,
 ) -> Result<()> {
-    let path = worktree_path.to_string_lossy().into_owned();
-    reject_leading_dash(&path, "worktree path")?;
+    let path = path_to_utf8(worktree_path)?;
+    reject_leading_dash(path, "worktree path")?;
     if !lock {
-        git_exec::run_git(repo_path, &["worktree", "unlock", &path], DEFAULT_TIMEOUT)?;
+        git_exec::run_git(repo_path, &["worktree", "unlock", path], DEFAULT_TIMEOUT)?;
         return Ok(());
     }
     let mut args: Vec<&str> = vec!["worktree", "lock"];
@@ -600,7 +690,7 @@ pub fn set_worktree_locked(
         args.push("--reason");
         args.push(reason);
     }
-    args.push(&path);
+    args.push(path);
     git_exec::run_git(repo_path, &args, DEFAULT_TIMEOUT)?;
     Ok(())
 }
@@ -708,15 +798,27 @@ fn conflicted_files(repo_path: &Path) -> Vec<ConflictFile> {
         .collect()
 }
 
-/// Compare two paths after resolving symlinks, falling back to literal equality.
+/// Compare two paths after resolving symlinks (falling back to the parent when missing).
 fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    a == b || normalize_for_match(a) == normalize_for_match(b)
+}
+
+fn normalize_for_match(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
     }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = parent.canonicalize()
+    {
+        return canon_parent.join(name);
     }
+    path.to_path_buf()
+}
+
+fn path_to_utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| GitError::InvalidInput("path is not valid UTF-8".to_string()))
 }
 
 /// Check out a GitHub Pull Request branch (handling fork PRs by fetching refs/pull/<n>/head into pr/<n>).
@@ -759,16 +861,20 @@ pub fn checkout_pull_request(
     // Skip the network when an earlier checkout already left the PR branch at this head.
     if current_sha.as_deref() != Some(head_sha) {
         let (remote, source) = match head_repo_clone_url {
-            Some(url) => {
-                reject_leading_dash(url, "pull request remote URL")?;
-                (url, format!("refs/heads/{head_ref}"))
-            }
+            Some(url) => (
+                validate_fork_remote_url(url)?,
+                format!("refs/heads/{head_ref}"),
+            ),
             // Deleted forks and PRs without a head repo URL still resolve via `refs/pull/<n>/head`.
             None => ("origin", format!("refs/pull/{number}/head")),
         };
         if is_current {
             let refspec = format!("+{source}");
-            git_exec::run_git(repo_path, &["fetch", remote, &refspec], NETWORK_TIMEOUT)?;
+            git_exec::run_git(
+                repo_path,
+                &["fetch", "--", remote, &refspec],
+                NETWORK_TIMEOUT,
+            )?;
             git_exec::run_git(
                 repo_path,
                 &["reset", "--keep", "FETCH_HEAD"],
@@ -778,12 +884,59 @@ pub fn checkout_pull_request(
         }
         let branch_ref = format!("refs/heads/{branch}");
         let refspec = format!("+{source}:{branch_ref}");
-        git_exec::run_git(repo_path, &["fetch", remote, &refspec], NETWORK_TIMEOUT)?;
+        git_exec::run_git(
+            repo_path,
+            &["fetch", "--", remote, &refspec],
+            NETWORK_TIMEOUT,
+        )?;
     }
     if !is_current {
         git_exec::run_git(repo_path, &["checkout", &branch], DEFAULT_TIMEOUT)?;
     }
     Ok(())
+}
+
+/// Allow only network URL schemes or SCP-like `user@host:path` URLs for fork PR fetches.
+fn validate_fork_remote_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::InvalidInput(
+            "pull request remote URL cannot be empty".to_string(),
+        ));
+    }
+    reject_leading_dash(trimmed, "pull request remote URL")?;
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(GitError::InvalidInput(
+            "pull request remote URL contains invalid control characters".to_string(),
+        ));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let allowed = scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("ssh")
+            || scheme.eq_ignore_ascii_case("git");
+        if allowed && !rest.is_empty() {
+            return Ok(trimmed);
+        }
+        return Err(GitError::InvalidInput(format!(
+            "unsupported pull request remote URL scheme: {scheme}"
+        )));
+    }
+    if let Some((user_host, path)) = git_exec::split_scp_remote_url(trimmed)
+        && let Some((user, host)) = user_host.split_once('@')
+        && !user.is_empty()
+        && !host.is_empty()
+        && !user_host.contains(['/', '\\'])
+        && !user_host.bytes().any(|b| b.is_ascii_whitespace())
+        && !path.is_empty()
+        && !path.starts_with(':')
+        && !host.starts_with('-')
+    {
+        return Ok(trimmed);
+    }
+    Err(GitError::InvalidInput(format!(
+        "unsupported pull request remote URL: {trimmed}"
+    )))
 }
 
 fn reject_leading_dash(value: &str, label: &str) -> Result<()> {
@@ -844,20 +997,25 @@ fn merge_conflict_both(content: &str) -> String {
         Theirs,
     }
 
+    fn is_marker(line: &str, marker: &str) -> bool {
+        line.strip_prefix(marker)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    }
+
     let mut section = Section::Normal;
     let mut out = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
         let stripped = line.trim_end_matches(['\r', '\n']);
         match section {
             Section::Normal => {
-                if stripped.starts_with("<<<<<<<") {
+                if is_marker(stripped, "<<<<<<<") {
                     section = Section::Ours;
                 } else {
                     out.push_str(line);
                 }
             }
             Section::Ours => {
-                if stripped.starts_with("|||||||") {
+                if is_marker(stripped, "|||||||") {
                     section = Section::Base;
                 } else if stripped == "=======" {
                     section = Section::Theirs;
@@ -871,7 +1029,7 @@ fn merge_conflict_both(content: &str) -> String {
                 }
             }
             Section::Theirs => {
-                if stripped.starts_with(">>>>>>>") {
+                if is_marker(stripped, ">>>>>>>") {
                     section = Section::Normal;
                 } else {
                     out.push_str(line);
@@ -976,7 +1134,46 @@ fn local_branch_sha(repo_path: &Path, branch: &str) -> Result<Option<String>> {
     Ok((!sha.is_empty()).then_some(sha))
 }
 
-/// Whether the side chosen for a conflict deleted the file, from its unmerged status code.
+/// Split a remote-tracking branch name into `(remote, branch)` using the longest configured remote.
+fn split_remote_branch(repo_path: &Path, branch_name: &str) -> Result<(Option<String>, String)> {
+    let output = git_exec::run_git(repo_path, &["remote"], DEFAULT_TIMEOUT)?;
+    let stdout = output.stdout_str();
+    let mut remotes: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|remote| !remote.is_empty())
+        .collect();
+    remotes.sort_by_key(|remote| std::cmp::Reverse(remote.len()));
+    for remote in remotes {
+        if let Some(rest) = branch_name.strip_prefix(remote)
+            && let Some(local) = rest.strip_prefix('/')
+            && !local.is_empty()
+        {
+            return Ok((Some(remote.to_string()), local.to_string()));
+        }
+    }
+    let (remote, local) = match branch_name.split_once('/') {
+        Some((remote, local)) => (Some(remote.to_string()), local.to_string()),
+        None => (None, branch_name.to_string()),
+    };
+    Ok((remote, local))
+}
+
+/// Tip SHA of `stash@{0}`, or `None` when no stash entry exists.
+fn stash_top_sha(repo_path: &Path) -> Result<Option<String>> {
+    let output = git_exec::run_git_allow_fail(
+        repo_path,
+        &["rev-parse", "--verify", "--quiet", "stash@{0}"],
+        DEFAULT_TIMEOUT,
+    )?;
+    if output.exit_code != 0 {
+        return Ok(None);
+    }
+    let sha = output.stdout_str().trim().to_string();
+    Ok((!sha.is_empty()).then_some(sha))
+}
+
+/// Whether the side chosen for a conflict lacks the file, from its unmerged status code.
 fn chosen_side_deleted(repo_path: &Path, rel_path: &str, use_theirs: bool) -> Result<bool> {
     let output = git_exec::run_git_allow_fail(
         repo_path,
@@ -991,7 +1188,26 @@ fn chosen_side_deleted(repo_path: &Path, rel_path: &str, use_theirs: bool) -> Re
         .split(|byte| *byte == 0)
         .next()
         .unwrap_or_default();
-    // Unmerged status has two columns, ours first and theirs second; `D` means that side deleted it.
-    let column = if use_theirs { 1 } else { 0 };
-    Ok(record.get(column) == Some(&b'D'))
+    let (Some(&x), Some(&y)) = (record.first(), record.get(1)) else {
+        return Ok(false);
+    };
+    let is_unmerged = matches!(
+        (x, y),
+        (b'D', b'D')
+            | (b'A', b'U')
+            | (b'U', b'D')
+            | (b'U', b'A')
+            | (b'D', b'U')
+            | (b'A', b'A')
+            | (b'U', b'U')
+    );
+    if !is_unmerged {
+        return Ok(false);
+    }
+    // Unmerged status has two columns (ours, theirs); `AU` is absent in theirs, `UA` in ours.
+    if use_theirs {
+        Ok(matches!((x, y), (_, b'D') | (b'A', b'U')))
+    } else {
+        Ok(matches!((x, y), (b'D', _) | (b'U', b'A')))
+    }
 }

@@ -112,28 +112,25 @@ fn flatten_dir(root: &DirNode, collapsed: &BTreeSet<String>, out: &mut Vec<TreeR
         };
 
         // Push files first (reversed) so the LIFO stack emits sorted dirs before sorted files.
-        let mut files = node.files.clone();
-        files.sort_by(|a, b| {
-            a.0.to_ascii_lowercase()
-                .cmp(&b.0.to_ascii_lowercase())
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        for (name, file_index) in files.into_iter().rev() {
+        let mut files: Vec<(String, &str, usize)> = node
+            .files
+            .iter()
+            .map(|(name, idx)| (name.to_lowercase(), name.as_str(), *idx))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, name, file_index) in files.into_iter().rev() {
             stack.push(FlattenWork::Row(TreeRow::File {
                 file_index,
-                name,
+                name: name.to_string(),
                 depth,
             }));
         }
 
-        let mut dir_keys: Vec<&String> = node.dirs.keys().collect();
-        dir_keys.sort_by(|a, b| {
-            a.to_ascii_lowercase()
-                .cmp(&b.to_ascii_lowercase())
-                .then_with(|| a.cmp(b))
-        });
+        let mut dir_keys: Vec<(String, &String)> =
+            node.dirs.keys().map(|k| (k.to_lowercase(), k)).collect();
+        dir_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-        for key in dir_keys.into_iter().rev() {
+        for (_, key) in dir_keys.into_iter().rev() {
             let mut display = key.clone();
             let mut full_key = if prefix.is_empty() {
                 key.clone()
@@ -141,7 +138,10 @@ fn flatten_dir(root: &DirNode, collapsed: &BTreeSet<String>, out: &mut Vec<TreeR
                 format!("{prefix}/{key}")
             };
             let mut current = &node.dirs[key];
-            while current.dirs.len() == 1 && current.files.is_empty() {
+            while current.dirs.len() == 1
+                && current.files.is_empty()
+                && !collapsed.contains(&full_key)
+            {
                 let (next_name, next_node) = current.dirs.iter().next().expect("len == 1");
                 display.push('/');
                 display.push_str(next_name);

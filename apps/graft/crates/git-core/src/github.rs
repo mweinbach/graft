@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::github_links::encode_path_segment;
 pub use crate::github_links::{
     origin_web_commit_url, origin_web_compare_url, origin_web_pull_url, origin_web_repo_url,
     web_commit_url, web_commit_url_for_host, web_compare_url, web_compare_url_for_host,
@@ -27,8 +28,14 @@ pub fn discover_gh_cli_account() -> Option<GitAccount> {
 /// Verify a personal access token against `endpoint` (e.g. `https://api.github.com`)
 /// and return the authenticated `GitAccount`.
 pub fn authenticate_token(endpoint: &str, token: &str, is_enterprise: bool) -> Result<GitAccount> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(GitError::InvalidInput(
+            "authentication token must not be empty".into(),
+        ));
+    }
     let is_origin = crate::origin::is_origin_endpoint(endpoint);
-    if is_origin || token.trim().starts_with("oit_") {
+    if is_origin || token.starts_with("oit_") {
         let origin_endpoint = if is_origin {
             endpoint
         } else {
@@ -103,10 +110,14 @@ pub fn list_pull_requests(
     if account.is_origin() {
         return crate::origin::list_pull_requests(account, owner, repo);
     }
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
     let agent = http_agent();
     let url = api_url(
         account,
-        &format!("/repos/{owner}/{repo}/pulls?state=open&per_page=50&sort=updated&direction=desc"),
+        &format!(
+            "/repos/{owner_seg}/{repo_seg}/pulls?state=open&per_page=50&sort=updated&direction=desc"
+        ),
     );
     let responses: Vec<PullRequestResponse> = get_json(&agent, &account.token, &url)?;
     let mut pulls: Vec<PullRequest> = responses.into_iter().map(to_pull_request).collect();
@@ -133,7 +144,9 @@ pub fn create_pull_request(
     if account.is_origin() {
         return crate::origin::create_pull_request(account, owner, repo, opts);
     }
-    let url = api_url(account, &format!("/repos/{owner}/{repo}/pulls"));
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let url = api_url(account, &format!("/repos/{owner_seg}/{repo_seg}/pulls"));
     let body = CreatePullRequestRequest {
         title: &opts.title,
         body: &opts.body,
@@ -170,6 +183,13 @@ pub fn rerun_workflow(
     workflow_run_id: u64,
     failed_only: bool,
 ) -> Result<()> {
+    if account.is_origin() {
+        return Err(GitError::InvalidInput(
+            "workflow reruns are not supported on Origin; use check-run rerequest".into(),
+        ));
+    }
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
     let action = if failed_only {
         "rerun-failed-jobs"
     } else {
@@ -177,7 +197,7 @@ pub fn rerun_workflow(
     };
     let url = api_url(
         account,
-        &format!("/repos/{owner}/{repo}/actions/runs/{workflow_run_id}/{action}"),
+        &format!("/repos/{owner_seg}/{repo_seg}/actions/runs/{workflow_run_id}/{action}"),
     );
     let mut response = with_headers(http_agent().post(&url), &account.token)
         .send_json(serde_json::json!({}))
@@ -196,7 +216,10 @@ pub fn publish_repository(
         return crate::origin::publish_repository(account, repo_path, opts);
     }
     let url = match &opts.org {
-        Some(org) => api_url(account, &format!("/orgs/{org}/repos")),
+        Some(org) => {
+            let org_seg = encode_path_segment(org)?;
+            api_url(account, &format!("/orgs/{org_seg}/repos"))
+        }
         None => api_url(account, "/user/repos"),
     };
     let body = CreateRepoRequest {
@@ -265,17 +288,19 @@ pub fn fetch_autocomplete_items(
     if account.is_origin() {
         return crate::origin::fetch_autocomplete_items(account, owner, repo);
     }
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
     let agent = http_agent();
     let issues_url = api_url(
         account,
-        &format!("/repos/{owner}/{repo}/issues?state=open&per_page=40"),
+        &format!("/repos/{owner_seg}/{repo_seg}/issues?state=open&per_page=40"),
     );
     let issues: Vec<IssueResponse> = get_json(&agent, &account.token, &issues_url)?;
 
     // Listing collaborators needs push access; fall back to issues only.
     let collaborators_url = api_url(
         account,
-        &format!("/repos/{owner}/{repo}/collaborators?per_page=40"),
+        &format!("/repos/{owner_seg}/{repo_seg}/collaborators?per_page=40"),
     );
     let collaborators: Vec<LoginResponse> =
         match get_json(&agent, &account.token, &collaborators_url) {
@@ -532,7 +557,8 @@ fn api_error(method: &str, url: &str, err: ureq::Error) -> GitError {
 
 /// Run `gh auth token`, giving up after 5 seconds.
 fn gh_auth_token() -> Option<String> {
-    let mut cmd = Command::new("gh");
+    let gh = crate::persist::resolve_binary("gh").unwrap_or_else(|| "gh".to_string());
+    let mut cmd = Command::new(gh);
     cmd.args(["auth", "token"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -575,9 +601,12 @@ fn fetch_check_runs(
     repo: &str,
     commit_sha: &str,
 ) -> Result<Vec<CheckRun>> {
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let sha_seg = encode_path_segment(commit_sha)?;
     let url = api_url(
         account,
-        &format!("/repos/{owner}/{repo}/commits/{commit_sha}/check-runs?per_page=50"),
+        &format!("/repos/{owner_seg}/{repo_seg}/commits/{sha_seg}/check-runs?per_page=50"),
     );
     let response: CheckRunsResponse = get_json(agent, &account.token, &url)?;
     Ok(response.check_runs.into_iter().map(to_check_run).collect())

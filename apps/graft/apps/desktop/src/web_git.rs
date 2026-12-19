@@ -168,8 +168,9 @@ impl Twin {
                 vec![BgEvent::CommitFileDiffLoaded { path: file.path.clone(), diff }]
             }),
             LoadStashFileDiff { repo_path, stash_ref, file, hide_whitespace } => self.with(&repo_path, |repo, _| {
-                let index = stash_index(&stash_ref);
-                let Some(stash) = repo.stashes.get(index) else { return Vec::new() };
+                let Some(stash) = stash_index(&stash_ref).and_then(|index| repo.stashes.get(index)) else {
+                    return Vec::new();
+                };
                 let old = repo.tree_at(Some(&stash.base));
                 let before = old.get(file.old_path.as_deref().unwrap_or(&file.path)).map_or("", |c| c.as_ref());
                 let after = stash.tree.get(&file.path).map_or("", |c| c.as_ref());
@@ -223,20 +224,28 @@ impl Twin {
                 }
                 done("Reset to commit")
             }),
-            CheckoutCommit { repo_path, sha } => self.with_mut(&repo_path, |repo, wt, _| match repo.switch_tree(wt, &sha) {
-                Ok(()) => {
-                    repo.worktrees[wt].head = Head::Detached(sha.clone());
-                    done("Checked out commit")
+            CheckoutCommit { repo_path, sha } => self.with_mut(&repo_path, |repo, wt, _| {
+                if !repo.commits.contains_key(&sha) {
+                    return failed("That commit is gone.");
                 }
-                Err(paths) => conflict("Checking out that commit", &paths),
+                match repo.switch_tree(wt, &sha) {
+                    Ok(()) => {
+                        repo.worktrees[wt].head = Head::Detached(sha.clone());
+                        done("Checked out commit")
+                    }
+                    Err(paths) => conflict("Checking out that commit", &paths),
+                }
             }),
             CherryPick { repo_path, target_branch, shas } => self.cherry_pick(&repo_path, &target_branch, &shas),
             SquashCommits { repo_path, target_sha, source_shas, summary, description } => {
                 let mut involved = vec![target_sha];
                 involved.extend(source_shas);
                 self.rewrite(&repo_path, "Squashed commits", "Squashing", |order, repo| {
+                    if !involved.iter().all(|s| order.contains(s)) {
+                        return None;
+                    }
                     let mut picked: Vec<String> = order.iter().filter(|sha| involved.contains(sha)).cloned().collect();
-                    if picked.is_empty() {
+                    if picked.len() < 2 {
                         return None;
                     }
                     let first = picked.remove(0);
@@ -384,8 +393,11 @@ impl Twin {
                 done("Updated .gitignore")
             }),
             StashAll { repo_path, branch_name } => self.with_mut(&repo_path, |repo, wt, now| {
-                repo.stash(wt, &branch_name, now);
-                done("Stashed changes")
+                if repo.stash(wt, &branch_name, now) {
+                    done("Stashed changes")
+                } else {
+                    failed("No local changes to save.")
+                }
             }),
             RestoreStash { repo_path, index, drop_after } => self.with_mut(&repo_path, |repo, wt, _| {
                 let Some(stash) = repo.stashes.get(index) else { return failed("That stash is gone.") };
@@ -426,7 +438,7 @@ impl Twin {
                 if repo.worktrees.iter().any(|w| w.path == target_path) {
                     return failed(format!("{} is already a worktree.", target_path.display()));
                 }
-                let branch = branch_ops::sanitize_branch_name(&branch_name);
+                let mut branch = branch_ops::sanitize_branch_name(&branch_name);
                 if branch.is_empty() {
                     return failed("A branch needs a name.");
                 }
@@ -438,12 +450,36 @@ impl Twin {
                         return failed("There's nothing to start the branch from.");
                     };
                     repo.branches.insert(branch.clone(), start);
-                } else if let Some(worktree) = repo.worktrees.iter().find(|w| w.head == Head::Branch(branch.clone())) {
-                    return failed(format!("{branch} is already checked out at {}.", worktree.path.display()));
-                } else if !repo.branches.contains_key(&branch) {
-                    let Some(tip) = repo.remotes.get(&format!("origin/{branch}")).cloned() else { return failed(format!("There's no branch named {branch}.")) };
-                    repo.branches.insert(branch.clone(), tip);
-                    repo.upstreams.insert(branch.clone(), format!("origin/{branch}"));
+                } else {
+                    let remote = if !repo.branches.contains_key(&branch) {
+                        if repo.remotes.contains_key(&branch) {
+                            let remote = branch;
+                            branch = remote
+                                .split_once('/')
+                                .map_or(remote.as_str(), |(_, short)| short)
+                                .to_string();
+                            Some(remote)
+                        } else {
+                            let candidate = format!("origin/{branch}");
+                            repo.remotes.contains_key(&candidate).then_some(candidate)
+                        }
+                    } else {
+                        None
+                    };
+                    if remote.is_some() && repo.branches.contains_key(&branch) {
+                        return failed(format!("A branch named {branch} already exists."));
+                    }
+                    if let Some(worktree) = repo.worktrees.iter().find(|w| w.head == Head::Branch(branch.clone())) {
+                        return failed(format!("{branch} is already checked out at {}.", worktree.path.display()));
+                    }
+                    if !repo.branches.contains_key(&branch) {
+                        let Some(remote) = remote else {
+                            return failed(format!("There's no branch named {branch}."));
+                        };
+                        let tip = repo.remotes[&remote].clone();
+                        repo.branches.insert(branch.clone(), tip);
+                        repo.upstreams.insert(branch.clone(), remote);
+                    }
                 }
                 let work = repo.tree_at(repo.branches.get(&branch).map(String::as_str));
                 repo.worktrees.push(DemoWorktree { path: target_path.clone(), head: Head::Branch(branch), work, lock: None });
@@ -451,6 +487,9 @@ impl Twin {
             }),
             RenameWorktree { old_path, new_name, .. } => {
                 let Some((r, w)) = self.at(&old_path) else { return failed("That worktree is gone.") };
+                if w == 0 {
+                    return failed("The main worktree can't be renamed.");
+                }
                 let new_name = new_name.trim();
                 if new_name.is_empty() {
                     return failed("A worktree needs a name.");
@@ -494,9 +533,13 @@ impl Twin {
             RerunWorkflow { .. } => unavailable("Re-running checks needs GitHub: the live demo's checks are made up."),
             InitRepo { opts } => self.init(opts),
             SaveRepoSettings { repo_path, remote_url, gitignore, user_name, user_email } => self.with_mut(&repo_path, |repo, wt, _| {
-                if !remote_url.trim().is_empty() {
-                    repo.meta.remote_url = Some(remote_url.trim().to_string());
-                }
+                let trimmed = remote_url.trim();
+                repo.meta.remote_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                repo.meta.host = repo
+                    .meta
+                    .remote_url
+                    .as_deref()
+                    .map_or(RepoHost::Other, git_core::git_exec::parse_github_remote);
                 if !gitignore.is_empty() || repo.worktrees[wt].work.contains_key(".gitignore") {
                     repo.worktrees[wt].work.insert(".gitignore".into(), gitignore.as_str().into());
                 }
@@ -527,11 +570,14 @@ impl Twin {
             PreviewRebase { repo_path, base_branch } => self.with(&repo_path, |repo, wt| {
                 let target_branch = repo.branch_name(wt).unwrap_or_else(|| "HEAD".into());
                 let (Some(head), Some(base)) = (repo.head_sha(wt), repo.rev(&base_branch)) else { return Vec::new() };
+                let ours = repo.ancestors(&head);
                 let theirs = repo.ancestors(&base);
-                let commits_to_merge = repo.ancestors(&head).iter().filter(|sha| !theirs.contains(*sha)).count() as u32;
-                let conflicting_files = match repo.merged_tree(&head, &base) {
-                    Err(paths) if commits_to_merge > 0 => paths,
-                    _ => Vec::new(),
+                let commits_to_merge = ours.iter().filter(|sha| !theirs.contains(*sha)).count() as u32;
+                let is_already_up_to_date = ours.contains(&base);
+                let conflicting_files = if !is_already_up_to_date && commits_to_merge > 0 {
+                    repo.merged_tree(&head, &base).err().unwrap_or_default()
+                } else {
+                    Vec::new()
                 };
                 vec![BgEvent::MergePreviewLoaded {
                     preview: MergeTreePreview {
@@ -539,7 +585,7 @@ impl Twin {
                         source_branch: base_branch,
                         commits_to_merge,
                         conflicting_files,
-                        is_already_up_to_date: commits_to_merge == 0,
+                        is_already_up_to_date,
                     },
                 }]
             }),
@@ -677,10 +723,15 @@ impl Twin {
                 LineSelection::Partial(_) => {
                     let old = head_tree.get(old_path).map_or("", |c| c.as_ref());
                     let new = work.get(&file.path).map_or("", |c| c.as_ref());
-                    tree.insert(
-                        file.path.clone(),
-                        with_selection(file, old, new, &file.selection, false).into(),
-                    );
+                    let content = with_selection(file, old, new, &file.selection, false);
+                    if content.is_empty() && !head_tree.contains_key(old_path) {
+                        continue;
+                    }
+                    if content.is_empty() && !work.contains_key(&file.path) {
+                        tree.remove(&file.path);
+                    } else {
+                        tree.insert(file.path.clone(), content.into());
+                    }
                 }
             }
             if file.old_path.is_some() {
@@ -874,6 +925,12 @@ impl Twin {
         if keep == order.len() && folds.is_empty() {
             return done("");
         }
+        if original[keep..]
+            .iter()
+            .any(|sha| repo.commits.get(sha).is_some_and(|c| c.parents.len() > 1))
+        {
+            return failed("Can't rewrite across a merge commit.");
+        }
         let seeds: Vec<String> = order[keep..]
             .iter()
             .map(|sha| format!("{what} {sha}"))
@@ -896,7 +953,19 @@ impl Twin {
                 folds.iter().find(|(at, ..)| *at == keep + i)
             {
                 steps.extend(taken.iter().cloned());
-                text = (summary.clone(), body.clone(), author.clone(), Vec::new());
+                let mut co_authors: Vec<CoAuthor> = Vec::new();
+                for step in &steps {
+                    for co in &repo.commits[step].co_authors {
+                        if !co_authors.iter().any(|existing| {
+                            existing == co
+                                || (!co.email.is_empty()
+                                    && existing.email.eq_ignore_ascii_case(&co.email))
+                        }) {
+                            co_authors.push(co.clone());
+                        }
+                    }
+                }
+                text = (summary.clone(), body.clone(), author.clone(), co_authors);
             }
             steps.sort_by_key(|step| repo.commits[step].time);
             for step in &steps {
@@ -1231,14 +1300,14 @@ impl DemoRepo {
         )
     }
 
-    fn stash(&mut self, wt: usize, branch: &str, now: i64) {
+    fn stash(&mut self, wt: usize, branch: &str, now: i64) -> bool {
         let Some(base) = self.head_sha(wt) else {
-            return;
+            return false;
         };
         let head = self.tree_at(Some(&base));
         let work = std::mem::replace(&mut self.worktrees[wt].work, head);
         if self.worktrees[wt].work == work {
-            return;
+            return false;
         }
         // `git stash push`: the newest is stash@{0}.
         self.stashes.insert(
@@ -1251,6 +1320,7 @@ impl DemoRepo {
                 tree: work,
             },
         );
+        true
     }
 
     fn switch(
@@ -1289,8 +1359,9 @@ impl DemoRepo {
                 (tip, true)
             }
         };
-        if stash_first && let Some(current) = self.branch_name(wt) {
-            self.stash(wt, &current, now);
+        if stash_first {
+            let current = self.branch_name(wt).unwrap_or_else(|| "HEAD".into());
+            let _ = self.stash(wt, &current, now);
         }
         if let Err(paths) = self.switch_tree(wt, &tip) {
             return failed(format!(
@@ -1364,12 +1435,11 @@ fn repo_remotes(repo: &DemoRepo) -> Vec<RemoteInfo> {
     }
 }
 
-fn stash_index(stash_ref: &str) -> usize {
+fn stash_index(stash_ref: &str) -> Option<usize> {
     stash_ref
         .strip_prefix("stash@{")
         .and_then(|rest| rest.strip_suffix('}'))
         .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
 }
 
 /// The file with only the selected lines of its diff applied (`invert`: the working file with
@@ -1401,7 +1471,9 @@ fn with_selection(
         let picked = selection.is_line_selected(line.flat_index);
         let number = if invert { line.new_line } else { line.old_line };
         if let Some(number) = number {
-            let index = number as usize - 1;
+            let Some(index) = (number as usize).checked_sub(1) else {
+                continue;
+            };
             out.extend(base.get(at..index).unwrap_or_default());
             at = index + 1;
         }

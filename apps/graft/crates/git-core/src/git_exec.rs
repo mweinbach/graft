@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::model::{GitCommandLog, GitError, GitProgress, RepoHost, Result};
@@ -26,10 +26,38 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Argument substrings that make an argument secret, and must not reach error messages.
 const SENSITIVE_ARG_MARKERS: &[&str] = &["extraheader", "authorization", "credential", "token"];
+/// Query-string parameter names whose values are scrubbed by `redact_text`.
+const SENSITIVE_QUERY_PARAMS: &[&[u8]] = &[
+    b"token",
+    b"access_token",
+    b"private_token",
+    b"api_key",
+    b"apikey",
+    b"client_secret",
+];
+/// Known raw forge token prefixes scrubbed by `redact_text`.
+const FORGE_TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "oit_",
+];
+const MIN_BASIC_TOKEN_LEN: usize = 8;
+const MIN_FORGE_TOKEN_BODY_LEN: usize = 10;
+
+const MAX_PIPE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STDERR_PIPE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROGRESS_LINE_BYTES: usize = 64 * 1024;
+const MIN_READER_JOIN_WAIT: Duration = Duration::from_millis(500);
+const MAX_READER_JOIN_WAIT: Duration = Duration::from_secs(5);
 
 const MAX_COMMAND_LOGS: usize = 200;
 const MAX_LOG_STDERR_CHARS: usize = 2000;
 const MAX_LOG_STDOUT_CHARS: usize = 400;
+const MAX_LOG_STDOUT_EXTEND_BYTES: usize = 1024;
 
 static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
 static COMMAND_LOGS: OnceLock<Mutex<VecDeque<GitCommandLog>>> = OnceLock::new();
@@ -80,7 +108,10 @@ pub(crate) fn run_git_allow_fail_bounded(
         .stdout
         .take()
         .map(|pipe| spawn_bounded_reader(pipe, max_stdout_bytes, Arc::clone(&limit_hit)));
-    let stderr = child.stderr.take().map(spawn_reader);
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(pipe, MAX_STDERR_PIPE_BYTES));
 
     let start = Instant::now();
     let status = loop {
@@ -110,11 +141,11 @@ pub(crate) fn run_git_allow_fail_bounded(
         thread::sleep(POLL_INTERVAL);
     };
 
+    let join_deadline = reader_join_deadline(start, timeout);
     let Some(status) = status else {
         drop(stderr);
         let mut stdout = stdout
-            .and_then(|handle| handle.join().ok())
-            .and_then(std::result::Result::ok)
+            .and_then(|rx| join_reader_bounded(rx, join_deadline).ok())
             .unwrap_or_default();
         stdout.truncate(max_stdout_bytes);
         return Ok((
@@ -128,11 +159,11 @@ pub(crate) fn run_git_allow_fail_bounded(
     };
 
     let mut stdout = match stdout {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => Vec::new(),
     };
     let stderr = match stderr {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => Vec::new(),
     };
     let truncated = stdout.len() > max_stdout_bytes;
@@ -203,7 +234,10 @@ pub fn run_git_with_progress(
     }
     let mut child = cmd.spawn()?;
 
-    let stdout = child.stdout.take().map(spawn_reader);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(pipe, MAX_STDERR_PIPE_BYTES));
     let (progress_tx, progress_rx) = mpsc::channel();
     let stderr = child
         .stderr
@@ -212,12 +246,13 @@ pub fn run_git_with_progress(
 
     let status = wait_with_progress(&mut child, timeout, args, &progress_rx, &mut on_progress)?;
 
+    let join_deadline = reader_join_deadline(started_at, timeout);
     let stdout = match stdout {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => Vec::new(),
     };
     let stderr = match stderr {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => String::new(),
     };
     // Progress lines queued while the child exited still belong to this operation.
@@ -453,7 +488,16 @@ fn record_command_log(
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let preview_bytes = &stdout[..stdout.len().min(MAX_LOG_STDOUT_CHARS * 4)];
+    let base_end = stdout.len().min(MAX_LOG_STDOUT_CHARS * 4);
+    let max_end = stdout.len().min(base_end + MAX_LOG_STDOUT_EXTEND_BYTES);
+    let mut preview_end = base_end;
+    while preview_end < max_end
+        && !stdout[preview_end].is_ascii_whitespace()
+        && !matches!(stdout[preview_end], b'\'' | b'"' | b'\0')
+    {
+        preview_end += 1;
+    }
+    let preview_bytes = &stdout[..preview_end];
     let stdout_text = String::from_utf8_lossy(preview_bytes);
     let stderr = redact_text(stderr);
     let stdout_redacted = redact_text(&stdout_text);
@@ -470,17 +514,33 @@ fn record_command_log(
     push_command_log(entry);
 }
 
+fn decode_git_path(stdout: &[u8], repo_path: &Path) -> Result<std::path::PathBuf> {
+    let bytes = match stdout.strip_suffix(b"\n") {
+        Some(rest) => rest.strip_suffix(b"\r").unwrap_or(rest),
+        None => stdout,
+    };
+    if bytes.is_empty() {
+        return Err(GitError::NotARepository(repo_path.to_path_buf()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| GitError::InvalidInput("git returned a non-UTF-8 path".to_string()))?;
+        Ok(std::path::PathBuf::from(text))
+    }
+}
+
 /// Resolve the git common directory / .git path for a working tree (supports worktrees).
 pub fn resolve_git_dir(repo_path: &Path) -> Result<std::path::PathBuf> {
     let output = run_git(repo_path, &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT)?;
-    let dir = output.stdout_str();
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return Err(GitError::NotARepository(repo_path.to_path_buf()));
-    }
-    let path = Path::new(dir);
+    let path = decode_git_path(&output.stdout, repo_path)?;
     if path.is_absolute() {
-        Ok(path.to_path_buf())
+        Ok(path)
     } else {
         Ok(repo_path.join(path))
     }
@@ -492,12 +552,10 @@ pub fn resolve_toplevel(path: &Path) -> Result<std::path::PathBuf> {
         return Err(GitError::MissingRepository(path.to_path_buf()));
     }
     let output = run_git_allow_fail(path, &["rev-parse", "--show-toplevel"], DEFAULT_TIMEOUT)?;
-    let toplevel = output.stdout_str();
-    let toplevel = toplevel.trim();
-    if output.exit_code != 0 || toplevel.is_empty() {
+    if output.exit_code != 0 {
         return Err(GitError::NotARepository(path.to_path_buf()));
     }
-    Ok(std::path::PathBuf::from(toplevel))
+    decode_git_path(&output.stdout, path)
 }
 
 /// Return `true` when `host` is a Cursor Origin forge hostname (production, staging, test,
@@ -592,8 +650,14 @@ fn exec_git(
     }
     let mut child = cmd.spawn()?;
 
-    let stdout = child.stdout.take().map(spawn_reader);
-    let stderr = child.stderr.take().map(spawn_reader);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(pipe, MAX_PIPE_BYTES));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(pipe, MAX_STDERR_PIPE_BYTES));
     let stdin = match (stdin_bytes, child.stdin.take()) {
         (Some(bytes), Some(pipe)) => Some(spawn_writer(pipe, bytes.to_vec())),
         _ => None,
@@ -610,16 +674,17 @@ fn exec_git(
         }
     };
 
+    let join_deadline = reader_join_deadline(started_at, timeout);
     let stdout = match stdout {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => Vec::new(),
     };
     let stderr = match stderr {
-        Some(handle) => join_thread(handle)?,
+        Some(rx) => join_reader_bounded(rx, join_deadline)?,
         None => Vec::new(),
     };
-    if let Some(handle) = stdin {
-        join_thread(handle)?;
+    if let Some(rx) = stdin {
+        join_reader_bounded(rx, join_deadline)?;
     }
 
     let output = GitOutput {
@@ -706,70 +771,115 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     pipe: R,
     max_bytes: usize,
     truncated: Arc<AtomicBool>,
-) -> JoinHandle<std::io::Result<Vec<u8>>> {
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
     let limit = max_bytes.saturating_add(1) as u64;
     thread::spawn(move || {
-        let mut output = Vec::new();
-        let mut limited = pipe.take(limit);
-        limited.read_to_end(&mut output)?;
-        drop(limited.into_inner());
-        if output.len() > max_bytes {
-            truncated.store(true, Ordering::Release);
-        }
-        Ok(output)
-    })
+        let result = (|| {
+            let mut output = Vec::new();
+            let mut limited = pipe.take(limit);
+            limited.read_to_end(&mut output)?;
+            drop(limited.into_inner());
+            if output.len() > max_bytes {
+                truncated.store(true, Ordering::Release);
+            }
+            Ok(output)
+        })();
+        drop(tx.send(result));
+    });
+    rx
 }
 
-/// Read a child pipe to EOF on its own thread so large output cannot fill the OS pipe buffer.
-fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<std::io::Result<Vec<u8>>> {
+/// Read a child pipe to EOF on its own thread so large output cannot fill the OS pipe buffer,
+/// retaining at most `max_bytes` while continuing to drain any excess bytes until EOF.
+fn spawn_reader<R: Read + Send + 'static>(
+    mut pipe: R,
+    max_bytes: usize,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut output = Vec::new();
-        pipe.read_to_end(&mut output)?;
-        Ok(output)
-    })
+        let mut buf = [0u8; 8192];
+        let result = loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break Ok(output),
+                Ok(read) => {
+                    let remaining = max_bytes.saturating_sub(output.len());
+                    if remaining > 0 {
+                        output.extend_from_slice(&buf[..read.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        drop(tx.send(result));
+    });
+    rx
 }
 
 /// Feed stdin from its own thread so a large patch cannot deadlock against stdout and stderr.
-fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> JoinHandle<std::io::Result<()>> {
-    thread::spawn(
-        move || match pipe.write_all(&bytes).and_then(|()| pipe.flush()) {
+fn spawn_writer(mut pipe: ChildStdin, bytes: Vec<u8>) -> mpsc::Receiver<std::io::Result<()>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = match pipe.write_all(&bytes).and_then(|()| pipe.flush()) {
             // The child may exit before reading all of stdin; its exit status is the real result.
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
             result => result,
-        },
-    )
+        };
+        drop(pipe);
+        drop(tx.send(result));
+    });
+    rx
 }
 
-/// Read stderr in real time, forwarding parsed progress and collecting the full text.
+/// Read stderr in real time, forwarding parsed progress and collecting capped text.
 fn spawn_progress_reader<R: Read + Send + 'static>(
     mut pipe: R,
     progress: mpsc::Sender<GitProgress>,
-) -> JoinHandle<std::io::Result<String>> {
+) -> mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut stderr = String::new();
-        let mut line = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let read = pipe.read(&mut buf)?;
-            if read == 0 {
-                break;
-            }
-            for &byte in &buf[..read] {
-                if byte == b'\r' || byte == b'\n' {
-                    if !flush_stderr_line(&mut line, &mut stderr, &progress) {
-                        return Ok(stderr);
+        let result = (|| {
+            let mut stderr = String::new();
+            let mut line = Vec::new();
+            let mut line_overflowed = false;
+            let mut buf = [0u8; 8192];
+            loop {
+                let read = match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                };
+                for &byte in &buf[..read] {
+                    if byte == b'\r' || byte == b'\n' {
+                        if line_overflowed {
+                            line_overflowed = false;
+                        } else if !flush_stderr_line(&mut line, &mut stderr, &progress) {
+                            return Ok(stderr);
+                        }
+                    } else if !line_overflowed {
+                        if line.len() < MAX_PROGRESS_LINE_BYTES {
+                            line.push(byte);
+                        } else {
+                            line.clear();
+                            line_overflowed = true;
+                        }
                     }
-                } else {
-                    line.push(byte);
                 }
             }
-        }
-        flush_stderr_line(&mut line, &mut stderr, &progress);
-        Ok(stderr)
-    })
+            if !line_overflowed {
+                flush_stderr_line(&mut line, &mut stderr, &progress);
+            }
+            Ok(stderr)
+        })();
+        drop(tx.send(result));
+    });
+    rx
 }
 
-/// Emit one completed stderr line and append it to the collected text.
+/// Emit one completed stderr line and append it to the collected text (up to `MAX_STDERR_PIPE_BYTES`).
 /// Returns false once the progress receiver is gone.
 fn flush_stderr_line(
     line: &mut Vec<u8>,
@@ -787,8 +897,17 @@ fn flush_stderr_line(
         {
             return false;
         }
-        stderr.push_str(text);
-        stderr.push('\n');
+        let remaining = MAX_STDERR_PIPE_BYTES.saturating_sub(stderr.len());
+        if remaining > 0 {
+            let mut take = text.len().min(remaining);
+            while take > 0 && !text.is_char_boundary(take) {
+                take -= 1;
+            }
+            stderr.push_str(&text[..take]);
+            if take == text.len() && stderr.len() < MAX_STDERR_PIPE_BYTES {
+                stderr.push('\n');
+            }
+        }
     }
     line.clear();
     true
@@ -804,11 +923,29 @@ fn progress_from_line(line: &str) -> Option<GitProgress> {
     })
 }
 
-/// Join a reader or writer thread, reporting a panic as an I/O error.
-fn join_thread<T>(handle: JoinHandle<std::io::Result<T>>) -> Result<T> {
-    match handle.join() {
-        Ok(result) => Ok(result?),
-        Err(_) => Err(std::io::Error::other("git subprocess thread panicked").into()),
+/// Compute the bounded deadline for draining child pipes after the process exits.
+fn reader_join_deadline(started_at: Instant, timeout: Duration) -> Instant {
+    let now = Instant::now();
+    let remaining = timeout.saturating_sub(now.saturating_duration_since(started_at));
+    now + remaining.clamp(MIN_READER_JOIN_WAIT, MAX_READER_JOIN_WAIT)
+}
+
+/// Wait for a reader or writer thread up to `deadline`, detaching it on timeout so an inherited
+/// pipe held open by a descendant cannot deadlock the caller.
+fn join_reader_bounded<T>(
+    rx: mpsc::Receiver<std::io::Result<T>>,
+    deadline: Instant,
+) -> std::io::Result<T> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for git subprocess pipe to close",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("git subprocess thread panicked"))
+        }
     }
 }
 
@@ -852,7 +989,7 @@ fn auth_host(stderr: &str) -> String {
     };
     let host = if marker == "git@" {
         let token = remainder
-            .split(['/', '\'', '"', ' ', '\t', '\r', '\n'])
+            .split(['/', '?', '#', '\'', '"', ' ', '\t', '\r', '\n'])
             .next()
             .unwrap_or(remainder);
         if let Some(end) = token.strip_prefix('[').and_then(|s| s.find(']')) {
@@ -862,7 +999,7 @@ fn auth_host(stderr: &str) -> String {
         }
     } else {
         let authority = remainder
-            .split(['/', '\'', '"', ' ', '\t', '\r', '\n'])
+            .split(['/', '?', '#', '\'', '"', ' ', '\t', '\r', '\n'])
             .next()
             .unwrap_or(remainder);
         let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -887,28 +1024,66 @@ fn parse_percentage(detail: &str) -> Option<f32> {
         .rev()
         .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
         .map_or(0, |(index, c)| index + c.len_utf8());
+    if before
+        .get(..number_start)
+        .is_some_and(|head| head.ends_with('-'))
+    {
+        return None;
+    }
     let percent: f32 = before[number_start..].parse().ok()?;
+    if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
     Some(percent / 100.0)
+}
+
+/// Split an SCP-like `user@host:path` remote URL into `(user_host, path)`,
+/// keeping bracketed IPv6 hosts such as `git@[::1]:owner/repo.git` intact.
+pub(crate) fn split_scp_remote_url(url: &str) -> Option<(&str, &str)> {
+    if let Some((user, after_at)) = url.split_once('@')
+        && !user.contains([':', '/', '\\'])
+        && let Some(after_bracket) = after_at.strip_prefix('[')
+    {
+        let close = after_bracket.find("]:")?;
+        if close == 0 || after_bracket[..close].contains(['[', ']']) {
+            return None;
+        }
+        // Account for '@', '[', and ']' around the bracketed host.
+        let colon = user.len() + close + 3;
+        return Some((&url[..colon], &url[colon + 1..]));
+    }
+    url.split_once(':')
 }
 
 /// Split a remote URL into host and path, supporting `https://`, `http://`, `ssh://` and scp-like forms.
 fn split_remote_url(url: &str) -> Option<(&str, &str)> {
-    let (authority, path) = if let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-    {
+    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !(scheme.eq_ignore_ascii_case("https")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("ssh"))
+        {
+            return None;
+        }
         rest.split_once('/')?
     } else {
-        let (authority, path) = url.split_once(':')?;
-        if !authority.contains('@') {
+        let (authority, path) = split_scp_remote_url(url)?;
+        if !authority.contains('@') || authority.contains('/') {
             return None;
         }
         (authority, path)
     };
     // Strip user info (`git@`) and an optional port from the authority.
     let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split(':').next().unwrap_or(host);
+    let host = if let Some(inner) = host.strip_prefix('[') {
+        let end = inner.find(']')?;
+        let after = &inner[end + 1..];
+        if end == 0 || (!after.is_empty() && !after.starts_with(':')) {
+            return None;
+        }
+        &host[..=end + 1]
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
     if host.is_empty() {
         None
     } else {
@@ -933,12 +1108,17 @@ pub(crate) fn arg_list(args: &[&str]) -> Vec<String> {
 fn redact_args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
     let mut out = Vec::with_capacity(args.len());
     let mut prev_was_config_flag = false;
+    let mut skip_next_subcommand_arg = false;
+    let mut subcommand_seen = false;
+    let mut in_config_subcommand = false;
+    let mut after_double_dash = false;
     let mut redact_next = false;
-    for &arg in args {
+    for (i, &arg) in args.iter().enumerate() {
         if redact_next {
             out.push(Cow::Borrowed("<redacted>"));
             redact_next = false;
             prev_was_config_flag = false;
+            skip_next_subcommand_arg = false;
             continue;
         }
         if prev_was_config_flag {
@@ -948,15 +1128,68 @@ fn redact_args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
                 if !arg.contains('=') {
                     redact_next = true;
                 }
-                continue;
+            } else {
+                if !subcommand_seen
+                    && !arg.contains('=')
+                    && args.get(i + 1).copied() != Some("config")
+                {
+                    skip_next_subcommand_arg = true;
+                }
+                out.push(redact_arg(arg));
             }
+            continue;
         }
-        if arg == "-c" {
+        if skip_next_subcommand_arg {
+            skip_next_subcommand_arg = false;
+            out.push(redact_arg(arg));
+            continue;
+        }
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            out.push(Cow::Borrowed(arg));
+            continue;
+        }
+        if !after_double_dash && arg == "-c" {
             out.push(Cow::Borrowed(arg));
             prev_was_config_flag = true;
             continue;
         }
-        if arg.starts_with('-') && !arg.contains('=') && has_sensitive_marker(arg) {
+        if !after_double_dash
+            && !subcommand_seen
+            && matches!(
+                arg,
+                "-C" | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--exec-path"
+                    | "--super-prefix"
+                    | "--config-env"
+            )
+        {
+            out.push(Cow::Borrowed(arg));
+            skip_next_subcommand_arg = true;
+            continue;
+        }
+        if !after_double_dash
+            && arg.starts_with('-')
+            && !arg.contains('=')
+            && has_sensitive_marker(arg)
+        {
+            out.push(Cow::Borrowed("<redacted>"));
+            redact_next = true;
+            continue;
+        }
+        if !subcommand_seen && !after_double_dash && !arg.starts_with('-') {
+            subcommand_seen = true;
+            in_config_subcommand = arg == "config";
+            out.push(redact_arg(arg));
+            continue;
+        }
+        if in_config_subcommand
+            && (after_double_dash || !arg.starts_with('-'))
+            && !arg.contains('=')
+            && has_sensitive_marker(arg)
+        {
             out.push(Cow::Borrowed("<redacted>"));
             redact_next = true;
             continue;
@@ -982,41 +1215,55 @@ fn has_sensitive_marker(text: &str) -> bool {
 }
 
 /// Scrub URL userinfo (`https://`, `http://`, `ssh://`), `Authorization:` values,
-/// and `Bearer` tokens from `text`. Returns `Cow::Borrowed` when nothing needs redaction.
+/// `Bearer` and `Basic` tokens, sensitive query parameters, and raw forge tokens from `text`.
+/// Returns `Cow::Borrowed` when nothing needs redaction.
 pub(crate) fn redact_text(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let has_url_at = text.contains("://") && text.contains('@');
     let has_auth = find_ascii_case_insensitive(bytes, b"authorization:", 0).is_some();
     let has_bearer = find_ascii_case_insensitive(bytes, b"bearer ", 0).is_some()
         || find_ascii_case_insensitive(bytes, b"bearer\t", 0).is_some();
-    if !has_url_at && !has_auth && !has_bearer {
+    let has_basic = find_ascii_case_insensitive(bytes, b"basic ", 0).is_some()
+        || find_ascii_case_insensitive(bytes, b"basic\t", 0).is_some();
+    let has_query = text.contains('=') && (text.contains('?') || text.contains('&'));
+    let has_forge_token = text.contains('_')
+        && FORGE_TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| text.contains(prefix));
+    if !has_url_at && !has_auth && !has_bearer && !has_basic && !has_query && !has_forge_token {
         return Cow::Borrowed(text);
     }
 
-    let mut current = if has_url_at {
-        redact_url_userinfo(text)
-    } else {
-        Cow::Borrowed(text)
-    };
+    let mut current = Cow::Borrowed(text);
+    if has_url_at {
+        apply_redactor(&mut current, redact_url_userinfo);
+    }
     if has_auth {
-        let next = match redact_authorization_headers(&current) {
-            Cow::Owned(redacted) => Some(redacted),
-            Cow::Borrowed(_) => None,
-        };
-        if let Some(redacted) = next {
-            current = Cow::Owned(redacted);
-        }
+        apply_redactor(&mut current, redact_authorization_headers);
     }
     if has_bearer {
-        let next = match redact_bearer_tokens(&current) {
-            Cow::Owned(redacted) => Some(redacted),
-            Cow::Borrowed(_) => None,
-        };
-        if let Some(redacted) = next {
-            current = Cow::Owned(redacted);
-        }
+        apply_redactor(&mut current, redact_bearer_tokens);
+    }
+    if has_basic {
+        apply_redactor(&mut current, redact_basic_tokens);
+    }
+    if has_query {
+        apply_redactor(&mut current, redact_query_tokens);
+    }
+    if has_forge_token {
+        apply_redactor(&mut current, redact_forge_tokens);
     }
     current
+}
+
+fn apply_redactor(current: &mut Cow<'_, str>, redactor: fn(&str) -> Cow<'_, str>) {
+    let next = match redactor(current) {
+        Cow::Owned(redacted) => Some(redacted),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(redacted) = next {
+        *current = Cow::Owned(redacted);
+    }
 }
 
 fn redact_url_userinfo(text: &str) -> Cow<'_, str> {
@@ -1158,6 +1405,170 @@ fn redact_bearer_tokens(text: &str) -> Cow<'_, str> {
         buf.push_str("<redacted>");
         cursor = tok_end;
         search_from = tok_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_basic_tokens(text: &str) -> Cow<'_, str> {
+    const NEEDLE: &[u8] = b"basic";
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(pos) = find_ascii_case_insensitive(bytes, NEEDLE, search_from) {
+        let after_word = pos + NEEDLE.len();
+        if !matches!(bytes.get(after_word), Some(b' ' | b'\t')) {
+            search_from = after_word;
+            continue;
+        }
+        let after_prefix = after_word + 1;
+        if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+            search_from = after_prefix;
+            continue;
+        }
+        let mut tok_start = after_prefix;
+        while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+            tok_start += 1;
+        }
+        let mut tok_end = tok_start;
+        while tok_end < bytes.len()
+            && !bytes[tok_end].is_ascii_control()
+            && !matches!(
+                bytes[tok_end],
+                b' ' | b'\'' | b'"' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+            )
+        {
+            tok_end += 1;
+        }
+        let tok_bytes = &bytes[tok_start..tok_end];
+        let looks_like_base64 = tok_bytes
+            .iter()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
+            || (tok_bytes.iter().any(u8::is_ascii_uppercase)
+                && tok_bytes.iter().any(u8::is_ascii_lowercase));
+        if tok_bytes.len() < MIN_BASIC_TOKEN_LEN
+            || !looks_like_base64
+            || !tok_bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+        {
+            search_from = tok_start;
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..tok_start]);
+        buf.push_str("<redacted>");
+        cursor = tok_end;
+        search_from = tok_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_query_tokens(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'?' | b'&') {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        let rest = &bytes[key_start..];
+        let matched = SENSITIVE_QUERY_PARAMS.iter().find_map(|&param| {
+            let after_key = rest.get(param.len())?;
+            if *after_key == b'=' && rest[..param.len()].eq_ignore_ascii_case(param) {
+                Some(key_start + param.len() + 1)
+            } else {
+                None
+            }
+        });
+        let Some(val_start) = matched else {
+            i += 1;
+            continue;
+        };
+        let mut val_end = val_start;
+        while val_end < bytes.len()
+            && !bytes[val_end].is_ascii_control()
+            && !matches!(bytes[val_end], b'&' | b'#' | b' ' | b'\'' | b'"' | b'>')
+        {
+            val_end += 1;
+        }
+        let val_bytes = &bytes[val_start..val_end];
+        if val_bytes.is_empty() || val_bytes == b"<redacted>" {
+            i = val_end;
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..val_start]);
+        buf.push_str("<redacted>");
+        cursor = val_end;
+        i = val_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_forge_tokens(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'g' | b'o')
+            || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i..];
+        let Some(prefix_len) = FORGE_TOKEN_PREFIXES
+            .iter()
+            .find_map(|prefix| rest.starts_with(prefix.as_bytes()).then_some(prefix.len()))
+        else {
+            i += 1;
+            continue;
+        };
+        let body_start = i + prefix_len;
+        let mut tok_end = body_start;
+        while tok_end < bytes.len()
+            && (bytes[tok_end].is_ascii_alphanumeric() || bytes[tok_end] == b'_')
+        {
+            tok_end += 1;
+        }
+        if tok_end - body_start < MIN_FORGE_TOKEN_BODY_LEN {
+            i = tok_end;
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..i]);
+        buf.push_str("<redacted>");
+        cursor = tok_end;
+        i = tok_end;
     }
 
     match out {

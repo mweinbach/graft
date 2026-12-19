@@ -74,7 +74,7 @@ pub(super) fn keyboard_shortcuts(t: &GitTheme) -> El {
                             .min_w(0.0)
                             .truncate(),
                     )
-                    .child(theme::kbd(t, shortcut_keys(keys))),
+                    .child(theme::kbd(t, shortcut_keys(keys)).shrink_by(0.0)),
             );
         }
         list

@@ -16,17 +16,36 @@ use crate::theme::{
     RADIUS, RADIUS_SM,
 };
 
+const INVALID_REPO_NAME_MSG: &str = "Repository name cannot be '.' or '..', end with '.' or a space, contain '/', '\\', ':', control characters, or use a reserved Windows name.";
+
 fn repo_name_from_url(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['/', '\\']);
     let segment = trimmed
-        .rsplit(['/', ':'])
+        .rsplit(['/', '\\', ':'])
         .find(|part| !part.is_empty())
         .unwrap_or("repository");
     let name = segment.strip_suffix(".git").unwrap_or(segment);
-    if name.is_empty() {
+    let sanitized: String = name
+        .replace("..", "-")
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | ':') {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches(['-', '.']);
+    if sanitized.is_empty() {
         "repository".to_string()
     } else {
-        name.to_string()
+        sanitized.to_string()
     }
 }
 
@@ -34,9 +53,42 @@ fn repo_name_from_url(url: &str) -> String {
 fn clone_url_host(url: &str) -> Option<&str> {
     let rest = url.trim();
     let rest = rest.split_once("://").map_or(rest, |(_, rest)| rest);
-    let authority = rest.split('/').next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        let end = inner.find(']')?;
+        let after = &inner[end + 1..];
+        if end == 0 || (!after.is_empty() && !after.starts_with(':')) {
+            return None;
+        }
+        &host_port[..=end + 1]
+    } else {
+        host_port.split(':').next()?
+    };
     (!host.is_empty()).then_some(host)
+}
+
+fn is_cursor_codebase_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some((authority, rest_after_slash)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.contains(['?', '#']) {
+        return false;
+    }
+    let Some(host) = clone_url_host(url) else {
+        return false;
+    };
+    let path = rest_after_slash
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest_after_slash);
+    host.eq_ignore_ascii_case("cursor.com") && path.starts_with("codebase/")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,12 +118,49 @@ fn path_field_submit(
     )
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn is_valid_repo_name(name: &str) -> bool {
-    name != "."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with(['.', ' '])
         && !name.chars().any(char::is_control)
+        && !is_windows_reserved_name(name)
+}
+
+fn is_valid_org_name(org: &str) -> bool {
+    !org.contains(['/', '\\', '?', '#'])
+        && !org.contains("..")
+        && !org.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -106,6 +195,7 @@ pub(super) fn clone_repository(
                 return;
             }
             if target == CloneTab::Url {
+                s.modal_field_1.clear();
                 s.modal_field_2
                     .replace_text(s.store.prefs.clone_base_dir.to_string_lossy().to_string());
             }
@@ -311,7 +401,8 @@ pub(super) fn clone_repository(
         CloneTab::Url => s.modal_field_1.text.trim().to_string(),
         _ => selected_url.unwrap_or_default().to_string(),
     };
-    let enabled = !url.is_empty() && !s.modal_field_2.text.trim().is_empty();
+    let enabled =
+        !url.is_empty() && !s.modal_field_2.text.trim().is_empty() && s.progress.is_none();
 
     dialog_card(t, "dialog-clone", "Clone a repository", 540.0)
         .child(body)
@@ -324,12 +415,36 @@ pub(super) fn clone_repository(
                     "Clone",
                     enabled,
                     move |s: &mut AppState, _| {
-                        let mut destination = PathBuf::from(s.modal_field_2.text.trim());
-                        if same_dir(&destination, &s.store.prefs.clone_base_dir) {
-                            destination = destination.join(repo_name_from_url(&url));
+                        if s.progress.is_some() {
+                            return;
                         }
-                        let is_origin_url =
-                            clone_url_host(&url).is_some_and(git_core::git_exec::is_origin_host);
+                        let mut destination = super::expand_tilde(s.modal_field_2.text.trim());
+                        let clone_base = s
+                            .store
+                            .prefs
+                            .clone_base_dir
+                            .to_str()
+                            .map(super::expand_tilde);
+                        let clone_base = clone_base
+                            .as_deref()
+                            .unwrap_or(&s.store.prefs.clone_base_dir);
+                        if same_dir(&destination, clone_base) {
+                            let repo_name = repo_name_from_url(&url);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                destination = git_core::remote_ops::resolve_clone_destination(
+                                    &destination,
+                                    &repo_name,
+                                );
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                destination = destination.join(repo_name);
+                            }
+                        }
+                        let is_origin_url = clone_url_host(&url)
+                            .is_some_and(git_core::git_exec::is_origin_host)
+                            || is_cursor_codebase_url(&url);
                         let enterprise_host = clone_url_host(&url).filter(|host| {
                             !host.eq_ignore_ascii_case("github.com")
                                 && !host.eq_ignore_ascii_case("www.github.com")
@@ -358,7 +473,11 @@ pub(super) fn clone_repository(
                             .and_then(|id| s.store.accounts.iter().find(|a| a.id == id))
                             .or_else(|| {
                                 if is_origin_url {
-                                    clone_url_host(&url).and_then(|h| s.account_for_origin(h))
+                                    if is_cursor_codebase_url(&url) {
+                                        s.account_for_origin("origin.cursor.com")
+                                    } else {
+                                        clone_url_host(&url).and_then(|h| s.account_for_origin(h))
+                                    }
                                 } else {
                                     s.account_for_host(enterprise_host)
                                 }
@@ -469,12 +588,10 @@ pub(super) fn create_repository(
         ));
     if invalid_name {
         body = body.child(
-            text(
-                "Repository name cannot be '.' or contain '/', '\\', '..', or control characters.",
-            )
-            .font(FONT_SM)
-            .color(t.danger)
-            .wrap(),
+            text(INVALID_REPO_NAME_MSG)
+                .font(FONT_SM)
+                .color(t.danger)
+                .wrap(),
         );
     }
     let body = body
@@ -558,7 +675,7 @@ pub(super) fn create_repository(
                         if name.is_empty() || !is_valid_repo_name(&name) {
                             return;
                         }
-                        let path = PathBuf::from(s.modal_field_3.text.trim()).join(&name);
+                        let path = super::expand_tilde(s.modal_field_3.text.trim()).join(&name);
                         let opts = InitRepoOptions {
                             path,
                             name,
@@ -582,7 +699,7 @@ pub(super) fn add_local_repository(s: &AppState, t: &GitTheme) -> El {
         if trimmed.is_empty() {
             return;
         }
-        let path = PathBuf::from(trimmed);
+        let path = super::expand_tilde(trimmed);
         s.send_bg(BgCommand::AddLocalRepo { path });
         s.dialog = Dialog::None;
     };
@@ -626,10 +743,10 @@ pub(super) fn publish_repository(
     private: bool,
     account_idx: usize,
 ) -> El {
-    let repo_name = s
-        .selected_repo()
-        .map(|r| r.name.clone())
-        .unwrap_or_default();
+    let selected_repo = s.selected_repo();
+    let repo_name = selected_repo.map(|r| r.name.clone()).unwrap_or_default();
+    let repo_present = selected_repo.is_some_and(|r| !r.missing);
+    let has_existing_remote = selected_repo.is_some_and(|r| r.remote_url.is_some());
     let accounts = &s.store.accounts;
     let clamped_idx = if accounts.is_empty() {
         0
@@ -637,6 +754,7 @@ pub(super) fn publish_repository(
         account_idx.min(accounts.len() - 1)
     };
     let selected_account = accounts.get(clamped_idx);
+    let selected_account_id = selected_account.map(|a| a.id.clone());
     let selected_is_origin = selected_account.is_some_and(|a| a.is_origin());
     let target_forge = selected_account
         .map(|a| a.forge.display_name())
@@ -647,6 +765,15 @@ pub(super) fn publish_repository(
     } else {
         s.modal_field_1.text.trim().to_string()
     };
+    let invalid_name = !name.is_empty() && !is_valid_repo_name(&name);
+    let org_text = s.modal_field_3.text.trim();
+    let invalid_org = !org_text.is_empty() && !is_valid_org_name(org_text);
+    let publish_enabled = can_publish
+        && repo_present
+        && s.progress.is_none()
+        && !name.is_empty()
+        && !invalid_name
+        && !invalid_org;
     let fallback_name = repo_name.clone();
     let private_toggle = move |s: &mut AppState| {
         if let Dialog::PublishRepository {
@@ -743,6 +870,14 @@ pub(super) fn publish_repository(
             |s: &mut AppState| &mut s.modal_field_1,
         ),
     ));
+    if invalid_name {
+        body = body.child(
+            text(INVALID_REPO_NAME_MSG)
+                .font(FONT_SM)
+                .color(t.danger)
+                .wrap(),
+        );
+    }
     if !selected_is_origin {
         body = body.child(form_field(
             t,
@@ -771,25 +906,42 @@ pub(super) fn publish_repository(
     } else {
         "Keep this code private"
     };
-    body = body
-        .child(form_field(
+    body = body.child(form_field(
+        t,
+        org_label,
+        theme::input_box(
             t,
-            org_label,
-            theme::input_box(
-                t,
-                "publish-org",
-                &s.modal_field_3,
-                org_placeholder,
-                |s: &mut AppState| &mut s.modal_field_3,
-            ),
-        ))
-        .child(checkbox_row(
-            t,
-            "publish-private",
-            private_label,
-            private,
-            private_toggle,
-        ));
+            "publish-org",
+            &s.modal_field_3,
+            org_placeholder,
+            |s: &mut AppState| &mut s.modal_field_3,
+        ),
+    ));
+    if invalid_org {
+        body = body.child(
+            text(format!(
+                "{org_label} cannot contain '/', '\\', '..', '?', '#', whitespace, or control characters."
+            ))
+            .font(FONT_SM)
+            .color(t.danger)
+            .wrap(),
+        );
+    }
+    body = body.child(checkbox_row(
+        t,
+        "publish-private",
+        private_label,
+        private,
+        private_toggle,
+    ));
+    if has_existing_remote {
+        body = body.child(
+            text("This repository already has a configured remote URL.")
+                .font(FONT_SM)
+                .color(t.warning)
+                .wrap(),
+        );
+    }
     if !can_publish {
         body = body.child(hint_text(
             t,
@@ -806,13 +958,19 @@ pub(super) fn publish_repository(
                     t,
                     "publish-confirm",
                     "Publish Repository",
-                    can_publish && !name.is_empty(),
+                    publish_enabled,
                     move |s: &mut AppState, _| {
+                        if s.progress.is_some() || s.selected_repo().is_none_or(|r| r.missing) {
+                            return;
+                        }
+                        let Some(account_id) = selected_account_id.as_deref() else {
+                            return;
+                        };
                         let Some(account) = s
                             .store
                             .accounts
-                            .get(clamped_idx)
-                            .or_else(|| s.active_account())
+                            .iter()
+                            .find(|a| a.id == account_id)
                             .cloned()
                         else {
                             return;
@@ -826,7 +984,13 @@ pub(super) fn publish_repository(
                         } else {
                             typed
                         };
+                        if name.is_empty() || !is_valid_repo_name(&name) {
+                            return;
+                        }
                         let org = s.modal_field_3.text.trim();
+                        if !org.is_empty() && !is_valid_org_name(org) {
+                            return;
+                        }
                         let opts = PublishRepoOptions {
                             name,
                             description: s.modal_field_2.text.trim().to_string(),

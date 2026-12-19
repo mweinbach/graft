@@ -16,6 +16,24 @@ use crate::theme::{
     FONT_UI_SEMIBOLD, GitTheme, HOVER_IN, HOVER_OUT, RADIUS, RADIUS_SM,
 };
 
+fn can_mutate_repo(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| !r.missing) && s.progress.is_none()
+}
+
+fn default_remote_name(s: &AppState) -> Option<String> {
+    if !s.remotes.is_empty() {
+        return s
+            .remotes
+            .iter()
+            .find(|r| r.name == "origin")
+            .or_else(|| s.remotes.first())
+            .map(|r| r.name.clone());
+    }
+    s.selected_repo()
+        .is_some_and(|r| r.remote_url.is_some())
+        .then(|| "origin".to_string())
+}
+
 fn upstream_remote_name(s: &AppState, branch: &str) -> Option<String> {
     let upstream = s
         .branches
@@ -27,11 +45,30 @@ fn upstream_remote_name(s: &AppState, branch: &str) -> Option<String> {
                 .then_some(s.status.upstream.as_deref())
                 .flatten()
         })?;
-    upstream
-        .split_once('/')
-        .map(|(remote, _)| remote)
-        .filter(|remote| !remote.is_empty())
-        .map(str::to_string)
+    if let Some(remote) = s
+        .remotes
+        .iter()
+        .filter(|r| {
+            !r.name.is_empty()
+                && upstream
+                    .strip_prefix(r.name.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|r| r.name.len())
+    {
+        return Some(remote.name.clone());
+    }
+    if s.branches
+        .iter()
+        .any(|b| b.kind == BranchKind::Remote && b.name == upstream)
+    {
+        return upstream
+            .split_once('/')
+            .map(|(remote, _)| remote)
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_string);
+    }
+    None
 }
 
 pub(super) fn create_branch(
@@ -77,7 +114,7 @@ pub(super) fn create_branch(
             .then(|| branch.clone())
     });
     let submit_start_point = start_point.clone();
-    let enabled = !preview.is_empty() && validation_error.is_none();
+    let enabled = can_mutate_repo(s) && !preview.is_empty() && validation_error.is_none();
 
     let mut body = dialog_body().child(form_field(
         t,
@@ -89,6 +126,9 @@ pub(super) fn create_branch(
             "branch-name",
             |s: &mut AppState| &mut s.modal_field_1,
             move |s: &mut AppState| {
+                if !can_mutate_repo(s) {
+                    return;
+                }
                 let name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
                 if name.is_empty()
                     || git_exec::validate_ref_name(&name).is_err()
@@ -180,6 +220,9 @@ pub(super) fn create_branch(
                     "Create Branch",
                     enabled,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         let name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
                         if name.is_empty()
                             || git_exec::validate_ref_name(&name).is_err()
@@ -221,7 +264,10 @@ pub(super) fn rename_branch(s: &AppState, t: &GitTheme, old_name: &str) -> El {
     } else {
         None
     };
-    let can_rename = !preview.is_empty() && preview != old_name && validation_error.is_none();
+    let can_rename = can_mutate_repo(s)
+        && !preview.is_empty()
+        && preview != old_name
+        && validation_error.is_none();
     let old = old_name.to_string();
     let submit_old = old.clone();
     let mut body = dialog_body()
@@ -239,6 +285,9 @@ pub(super) fn rename_branch(s: &AppState, t: &GitTheme, old_name: &str) -> El {
                 old_name,
                 |s: &mut AppState| &mut s.modal_field_1,
                 move |s: &mut AppState| {
+                    if !can_mutate_repo(s) {
+                        return;
+                    }
                     let new_name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
                     if new_name.is_empty()
                         || new_name == submit_old
@@ -283,6 +332,9 @@ pub(super) fn rename_branch(s: &AppState, t: &GitTheme, old_name: &str) -> El {
                     "Rename Branch",
                     can_rename,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         let new_name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
                         if new_name.is_empty()
                             || new_name == old
@@ -381,8 +433,11 @@ pub(super) fn delete_branch(
                     t,
                     "delete-branch-confirm",
                     "Delete Branch",
-                    true,
+                    can_mutate_repo(s),
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         if let Some(repo_path) = s.active_repo_path() {
                             s.send_bg(BgCommand::DeleteBranch {
                                 repo_path,
@@ -448,7 +503,11 @@ pub(super) fn merge_or_rebase(
                     mode: target,
                     selected_branch: selected.clone(),
                 };
-                if let (Some(branch), Some(repo_path)) = (selected.clone(), s.active_repo_path()) {
+                if can_mutate_repo(s)
+                    && !s.status.is_unborn
+                    && let (Some(branch), Some(repo_path)) =
+                        (selected.clone(), s.active_repo_path())
+                {
                     match target {
                         MergeDialogMode::Rebase => s.send_bg(BgCommand::PreviewRebase {
                             repo_path,
@@ -535,7 +594,10 @@ pub(super) fn merge_or_rebase(
                     mode,
                     selected_branch: Some(name.clone()),
                 };
-                if let Some(repo_path) = s.active_repo_path() {
+                if can_mutate_repo(s)
+                    && !s.status.is_unborn
+                    && let Some(repo_path) = s.active_repo_path()
+                {
                     match mode {
                         MergeDialogMode::Rebase => s.send_bg(BgCommand::PreviewRebase {
                             repo_path,
@@ -690,8 +752,11 @@ pub(super) fn merge_or_rebase(
                     t,
                     "merge-confirm",
                     label,
-                    selected.is_some(),
+                    can_mutate_repo(s) && !s.status.is_unborn && selected.is_some(),
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) || s.status.is_unborn {
+                            return;
+                        }
                         let Some(branch) = selected.clone() else {
                             return;
                         };
@@ -725,17 +790,24 @@ pub(super) fn switch_branch_dirty(
 ) -> El {
     let current = s.current_branch_name().to_string();
     let target = target_branch.to_string();
+    let is_unborn = s.status.is_unborn;
+    let effective_leave = leave_on_current && !is_unborn;
     let subtitle = format!("You have changes on {current}. What would you like to do with them?");
     let leave_target = target.clone();
     let bring_target = target.clone();
-    let body = dialog_body()
-        .child(dialog_subtitle(t, subtitle.as_str()))
-        .child(radio_row(
+    let mut body = dialog_body().child(dialog_subtitle(t, subtitle.as_str()));
+    if is_unborn {
+        body = body.child(hint_text(
+            t,
+            "Changes cannot be stashed before the first commit, so they will be brought with you.",
+        ));
+    } else {
+        body = body.child(radio_row(
             t,
             "switch-leave",
             format!("Leave my changes on {current}"),
             Some(format!("Your changes will stay on {current}.")),
-            leave_on_current,
+            effective_leave,
             move |s: &mut AppState| {
                 s.dialog = Dialog::SwitchBranchDirty {
                     target_branch: leave_target.clone(),
@@ -743,21 +815,22 @@ pub(super) fn switch_branch_dirty(
                     leave_on_current: true,
                 };
             },
-        ))
-        .child(radio_row(
-            t,
-            "switch-bring",
-            format!("Bring my changes to {target}"),
-            Some(format!("Your changes will be moved to {target}.")),
-            !leave_on_current,
-            move |s: &mut AppState| {
-                s.dialog = Dialog::SwitchBranchDirty {
-                    target_branch: bring_target.clone(),
-                    is_remote,
-                    leave_on_current: false,
-                };
-            },
         ));
+    }
+    let body = body.child(radio_row(
+        t,
+        "switch-bring",
+        format!("Bring my changes to {target}"),
+        Some(format!("Your changes will be moved to {target}.")),
+        !effective_leave,
+        move |s: &mut AppState| {
+            s.dialog = Dialog::SwitchBranchDirty {
+                target_branch: bring_target.clone(),
+                is_remote,
+                leave_on_current: false,
+            };
+        },
+    ));
 
     dialog_card(t, "dialog-switch-branch", "Switch branch", 500.0)
         .child(body)
@@ -768,14 +841,17 @@ pub(super) fn switch_branch_dirty(
                     t,
                     "switch-branch-confirm",
                     "Switch Branch",
-                    true,
+                    can_mutate_repo(s),
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         if let Some(repo_path) = s.active_repo_path() {
                             s.send_bg(BgCommand::SwitchBranch {
                                 repo_path,
                                 name: target.clone(),
                                 is_remote,
-                                stash_first: leave_on_current,
+                                stash_first: leave_on_current && !s.status.is_unborn,
                             });
                         }
                         s.dialog = Dialog::None;
@@ -821,7 +897,8 @@ pub(super) fn squash_commits(
                 ),
         );
     }
-    let summary = s.modal_field_1.text.trim().to_string();
+    let summary = s.modal_field_1.text.trim();
+    let can_squash = can_mutate_repo(s) && !summary.is_empty() && !source_shas.is_empty();
     let target = target_sha.to_string();
     let sources = source_shas.to_vec();
 
@@ -861,8 +938,15 @@ pub(super) fn squash_commits(
                     t,
                     "squash-confirm",
                     "Squash Commits",
-                    !summary.is_empty(),
+                    can_squash,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
+                        let summary = s.modal_field_1.text.trim().to_string();
+                        if summary.is_empty() || sources.is_empty() {
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
@@ -870,7 +954,7 @@ pub(super) fn squash_commits(
                             repo_path,
                             target_sha: target.clone(),
                             source_shas: sources.clone(),
-                            summary: s.modal_field_1.text.trim().to_string(),
+                            summary,
                             description: s.modal_textarea.text.trim().to_string(),
                         });
                         s.dialog = Dialog::None;
@@ -889,7 +973,8 @@ pub(super) fn cherry_pick(
         .map(str::to_string)
         .or_else(|| s.status.current_branch.clone())
         .unwrap_or_default();
-    let can_pick = !shas.is_empty()
+    let can_pick = can_mutate_repo(s)
+        && !shas.is_empty()
         && s.branches
             .iter()
             .any(|b| b.kind == BranchKind::Local && b.name == selected);
@@ -1009,7 +1094,7 @@ pub(super) fn cherry_pick(
                     "Cherry-Pick",
                     can_pick,
                     move |s: &mut AppState, _| {
-                        if !can_pick {
+                        if !can_pick || !can_mutate_repo(s) {
                             return;
                         }
                         let Some(repo_path) = s.active_repo_path() else {
@@ -1035,6 +1120,8 @@ pub(super) fn create_worktree(
     let repo = repo_id
         .and_then(|id| s.store.repositories.iter().find(|r| &r.id == id))
         .or_else(|| s.selected_repo());
+    let target_repo_ready = repo.is_some_and(|r| !r.missing) && s.progress.is_none();
+    let repo_id_owned = repo_id.cloned();
     let repo_name = repo.map(|r| r.name.clone()).unwrap_or_default();
     let repo_path = repo.map(|r| r.path.clone());
     let selected_repo = match repo_id {
@@ -1063,12 +1150,30 @@ pub(super) fn create_worktree(
     };
     let branch_error = if branch_name.is_empty() {
         None
+    } else if let Err(err) = git_exec::validate_ref_name(&branch_name) {
+        Some(err.to_string())
+    } else if create_new_branch
+        && selected_repo
+        && s.branches
+            .iter()
+            .any(|b| b.kind == BranchKind::Local && b.name == branch_name)
+    {
+        Some(format!("A branch named '{branch_name}' already exists."))
     } else {
-        git_exec::validate_ref_name(&branch_name)
+        None
+    };
+    let start_point_text = s.modal_field_2.text.trim();
+    let start_point_error = if !create_new_branch || start_point_text.is_empty() {
+        None
+    } else {
+        git_exec::validate_ref_name(start_point_text)
             .err()
             .map(|err| err.to_string())
     };
-    let can_create = !branch_name.is_empty() && branch_error.is_none();
+    let can_create = target_repo_ready
+        && !branch_name.is_empty()
+        && branch_error.is_none()
+        && start_point_error.is_none();
     let folder = branch_ops::sanitize_branch_name(&branch_name).replace('/', "-");
     let path_placeholder = repo_path
         .as_ref()
@@ -1123,6 +1228,9 @@ pub(super) fn create_worktree(
                 |s: &mut AppState| &mut s.modal_field_2,
             ),
         ));
+        if let Some(err) = &start_point_error {
+            body = body.child(text(err.clone()).font(FONT_SM).color(t.danger).wrap());
+        }
     } else {
         body = body.child(form_field(
             t,
@@ -1160,15 +1268,42 @@ pub(super) fn create_worktree(
                     "Create Worktree",
                     can_create,
                     move |s: &mut AppState, _| {
-                        let Some(repo_path) = repo_path.clone() else {
+                        let Some(target_repo) = repo_id_owned
+                            .as_ref()
+                            .and_then(|id| s.store.repositories.iter().find(|r| &r.id == id))
+                            .or_else(|| s.selected_repo())
+                        else {
                             return;
                         };
+                        if target_repo.missing || s.progress.is_some() {
+                            return;
+                        }
+                        let repo_path = target_repo.path.clone();
                         let branch = if create_new_branch {
                             s.modal_field_1.text.trim().to_string()
                         } else {
                             s.modal_field_2.text.trim().to_string()
                         };
                         if branch.is_empty() || git_exec::validate_ref_name(&branch).is_err() {
+                            return;
+                        }
+                        let is_selected = match &repo_id_owned {
+                            Some(id) => s.store.selected_repo_id.as_ref() == Some(id),
+                            None => true,
+                        };
+                        if create_new_branch
+                            && is_selected
+                            && s.branches
+                                .iter()
+                                .any(|b| b.kind == BranchKind::Local && b.name == branch)
+                        {
+                            return;
+                        }
+                        let typed_start = s.modal_field_2.text.trim().to_string();
+                        if create_new_branch
+                            && !typed_start.is_empty()
+                            && git_exec::validate_ref_name(&typed_start).is_err()
+                        {
                             return;
                         }
                         let parent = repo_path
@@ -1189,10 +1324,9 @@ pub(super) fn create_worktree(
                             }
                         };
                         let start_point = if create_new_branch {
-                            let typed = s.modal_field_2.text.trim().to_string();
-                            if !typed.is_empty() {
-                                Some(typed)
-                            } else if selected_repo {
+                            if !typed_start.is_empty() {
+                                Some(typed_start)
+                            } else if is_selected {
                                 s.status.current_branch.clone()
                             } else {
                                 None
@@ -1214,6 +1348,14 @@ pub(super) fn create_worktree(
 }
 
 pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_name: &str) -> El {
+    let worktree = s.worktrees.iter().find(|wt| wt.path.as_path() == old_path);
+    let blocked_reason = if worktree.is_some_and(|wt| wt.is_main) {
+        Some("The main worktree cannot be renamed.")
+    } else if worktree.is_some_and(|wt| wt.is_locked) {
+        Some("This worktree is locked and cannot be renamed. Unlock it first.")
+    } else {
+        None
+    };
     let name = s.modal_field_1.text.trim().to_string();
     let invalid_name = !name.is_empty()
         && (name == "."
@@ -1221,7 +1363,11 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
             || name.contains('/')
             || name.contains('\\')
             || name.contains(".."));
-    let can_rename = !name.is_empty() && !invalid_name && name != old_name;
+    let can_rename = can_mutate_repo(s)
+        && blocked_reason.is_none()
+        && !name.is_empty()
+        && !invalid_name
+        && name != old_name;
     let path_label = old_path.to_string_lossy().to_string();
     let path = old_path.to_path_buf();
     let submit_path = path.clone();
@@ -1239,6 +1385,13 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
                 old_name,
                 |s: &mut AppState| &mut s.modal_field_1,
                 move |s: &mut AppState| {
+                    if !can_mutate_repo(s)
+                        || s.worktrees
+                            .iter()
+                            .any(|wt| wt.path == submit_path && (wt.is_main || wt.is_locked))
+                    {
+                        return;
+                    }
                     let new_name = s.modal_field_1.text.trim().to_string();
                     if new_name.is_empty()
                         || new_name == submit_old
@@ -1261,6 +1414,9 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
                 },
             ),
         ));
+    if let Some(reason) = blocked_reason {
+        body = body.child(hint_text(t, reason));
+    }
     if invalid_name {
         body = body.child(
             text("Worktree name cannot be '.', start with '-', or contain '/', '\\', or '..'.")
@@ -1281,6 +1437,13 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
                     "Rename Worktree",
                     can_rename,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s)
+                            || s.worktrees
+                                .iter()
+                                .any(|wt| wt.path == path && (wt.is_main || wt.is_locked))
+                        {
+                            return;
+                        }
                         let new_name = s.modal_field_1.text.trim().to_string();
                         if new_name.is_empty()
                             || new_name == old
@@ -1305,7 +1468,24 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
         )
 }
 
-pub(super) fn delete_worktree(t: &GitTheme, path: &Path, name: &str, force: bool) -> El {
+pub(super) fn delete_worktree(
+    s: &AppState,
+    t: &GitTheme,
+    path: &Path,
+    name: &str,
+    force: bool,
+) -> El {
+    let worktree = s.worktrees.iter().find(|wt| wt.path.as_path() == path);
+    let is_main = worktree.is_some_and(|wt| wt.is_main);
+    let is_locked = worktree.is_some_and(|wt| wt.is_locked);
+    let blocked_reason = if is_main {
+        Some("The main worktree cannot be deleted.")
+    } else if is_locked && !force {
+        Some("This worktree is locked; force removal is required.")
+    } else {
+        None
+    };
+    let can_delete = can_mutate_repo(s) && blocked_reason.is_none();
     let subtitle = format!("The worktree {name} will be removed from disk.");
     let force_toggle = move |s: &mut AppState| {
         if let Dialog::DeleteWorktree { path, name, force } = s.dialog.clone() {
@@ -1326,6 +1506,9 @@ pub(super) fn delete_worktree(t: &GitTheme, path: &Path, name: &str, force: bool
             force,
             force_toggle,
         ));
+    if let Some(reason) = blocked_reason {
+        body = body.child(hint_text(t, reason));
+    }
     if force {
         body = body.child(
             text("Any uncommitted or untracked changes in this worktree will be lost.")
@@ -1345,8 +1528,29 @@ pub(super) fn delete_worktree(t: &GitTheme, path: &Path, name: &str, force: bool
                     t,
                     "delete-worktree-confirm",
                     "Delete Worktree",
-                    true,
+                    can_delete,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
+                        if let Some((is_main, is_locked)) = s
+                            .worktrees
+                            .iter()
+                            .find(|wt| wt.path == path)
+                            .map(|wt| (wt.is_main, wt.is_locked))
+                        {
+                            if is_main {
+                                s.push_toast("The main worktree cannot be removed.", true);
+                                return;
+                            }
+                            if is_locked && !force {
+                                s.push_toast(
+                                    "This worktree is locked; enable force delete to remove it.",
+                                    true,
+                                );
+                                return;
+                            }
+                        }
                         if let Some(repo_path) = s.active_repo_path() {
                             s.send_bg(BgCommand::DeleteWorktree {
                                 repo_path,
@@ -1371,19 +1575,8 @@ pub(super) fn create_tag(s: &AppState, t: &GitTheme, target_sha: &str, push_to_r
     } else {
         None
     };
-    let can_create = !name.is_empty() && validation_error.is_none();
-    let push_toggle = move |s: &mut AppState| {
-        if let Dialog::CreateTag {
-            target_sha,
-            push_to_remote,
-        } = s.dialog.clone()
-        {
-            s.dialog = Dialog::CreateTag {
-                target_sha,
-                push_to_remote: !push_to_remote,
-            };
-        }
-    };
+    let can_create = can_mutate_repo(s) && !name.is_empty() && validation_error.is_none();
+    let push_remote = default_remote_name(s);
     let mut body = dialog_body()
         .child(dialog_subtitle(t, "Create a tag on this commit."))
         .child(
@@ -1416,26 +1609,39 @@ pub(super) fn create_tag(s: &AppState, t: &GitTheme, target_sha: &str, push_to_r
     if let Some(err) = &validation_error {
         body = body.child(text(err.clone()).font(FONT_SM).color(t.danger).wrap());
     }
-    let body = body
-        .child(form_field(
+    let mut body = body.child(form_field(
+        t,
+        "Description",
+        theme::textarea_box(
             t,
-            "Description",
-            theme::textarea_box(
-                t,
-                "tag-message",
-                &s.modal_field_2,
-                "Description (optional)",
-                64.0,
-                |s: &mut AppState| &mut s.modal_field_2,
-            ),
-        ))
-        .child(checkbox_row(
+            "tag-message",
+            &s.modal_field_2,
+            "Description (optional)",
+            64.0,
+            |s: &mut AppState| &mut s.modal_field_2,
+        ),
+    ));
+    if let Some(remote) = &push_remote {
+        let push_toggle = move |s: &mut AppState| {
+            if let Dialog::CreateTag {
+                target_sha,
+                push_to_remote,
+            } = s.dialog.clone()
+            {
+                s.dialog = Dialog::CreateTag {
+                    target_sha,
+                    push_to_remote: !push_to_remote,
+                };
+            }
+        };
+        body = body.child(checkbox_row(
             t,
             "tag-push-origin",
-            "Push tag to origin",
+            format!("Push tag to {remote}"),
             push_to_remote,
             push_toggle,
         ));
+    }
     let target = target_sha.to_string();
 
     dialog_card(t, "dialog-create-tag", "Create tag", 500.0)
@@ -1449,6 +1655,9 @@ pub(super) fn create_tag(s: &AppState, t: &GitTheme, target_sha: &str, push_to_r
                     "Create Tag",
                     can_create,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
@@ -1460,7 +1669,7 @@ pub(super) fn create_tag(s: &AppState, t: &GitTheme, target_sha: &str, push_to_r
                             return;
                         }
                         let message = s.modal_field_2.text.trim().to_string();
-                        s.send_bg(BgCommand::CreateTag {
+                        if s.try_send_bg(BgCommand::CreateTag {
                             repo_path: repo_path.clone(),
                             name: tag_name.clone(),
                             target_sha: target.clone(),
@@ -1469,11 +1678,14 @@ pub(super) fn create_tag(s: &AppState, t: &GitTheme, target_sha: &str, push_to_r
                             } else {
                                 Some(message)
                             },
-                        });
-                        if push_to_remote {
+                        })
+                        .is_some()
+                            && push_to_remote
+                            && let Some(remote) = default_remote_name(s)
+                        {
                             s.send_bg(BgCommand::PushTag {
                                 repo_path,
-                                remote: "origin".into(),
+                                remote,
                                 tag: tag_name,
                             });
                         }
@@ -1597,8 +1809,11 @@ pub(super) fn discard_changes(
                     t,
                     "discard-confirm",
                     label,
-                    true,
+                    can_mutate_repo(s),
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) {
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
@@ -1628,8 +1843,15 @@ pub(super) fn discard_changes(
         )
 }
 
-pub(super) fn confirm_discard_stash(t: &GitTheme, index: usize, branch: &str) -> El {
+pub(super) fn confirm_discard_stash(s: &AppState, t: &GitTheme, index: usize, branch: &str) -> El {
     let subtitle = format!("Discard the stashed changes on {branch}?");
+    let expected = s
+        .status
+        .stashes
+        .iter()
+        .find(|st| st.index == index && st.branch_name == branch)
+        .map(|st| (st.branch_name.clone(), st.message.clone(), st.timestamp));
+    let can_discard = !s.stash_in_flight && can_mutate_repo(s) && expected.is_some();
     let body = dialog_body()
         .child(
             row()
@@ -1661,8 +1883,26 @@ pub(super) fn confirm_discard_stash(t: &GitTheme, index: usize, branch: &str) ->
                     t,
                     "discard-stash-confirm",
                     "Discard Stash",
-                    true,
+                    can_discard,
                     move |s: &mut AppState, _| {
+                        if s.stash_in_flight || !can_mutate_repo(s) {
+                            return;
+                        }
+                        let matches = expected.as_ref().is_some_and(
+                            |(expected_branch, expected_message, expected_timestamp)| {
+                                s.status.stashes.iter().any(|st| {
+                                    st.index == index
+                                        && st.branch_name == *expected_branch
+                                        && st.message == *expected_message
+                                        && st.timestamp == *expected_timestamp
+                                })
+                            },
+                        );
+                        if !matches {
+                            s.push_toast("Stash list changed; please re-select the stash.", true);
+                            dismiss_dialog(s);
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
@@ -1698,6 +1938,7 @@ pub(super) fn force_push_confirm(s: &AppState, t: &GitTheme, branch: &str) -> El
             "Uses --force-with-lease to overwrite the remote branch only if no new commits \
              have been pushed since your last fetch.",
         ));
+    let can_push = can_mutate_repo(s) && !s.status.is_unborn;
     let branch = branch.to_string();
 
     dialog_card(t, "dialog-force-push", "Force push", 500.0)
@@ -1709,17 +1950,28 @@ pub(super) fn force_push_confirm(s: &AppState, t: &GitTheme, branch: &str) -> El
                     t,
                     "force-push-confirm",
                     "Force Push",
-                    true,
+                    can_push,
                     move |s: &mut AppState, _| {
+                        if !can_mutate_repo(s) || s.status.is_unborn {
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
-                        s.send_bg(BgCommand::Push {
+                        if s.try_send_bg(BgCommand::Push {
                             repo_path,
                             branch: branch.clone(),
                             set_upstream: false,
                             force_with_lease: true,
-                        });
+                        })
+                        .is_some()
+                        {
+                            s.progress = Some(GitProgress {
+                                title: "Force pushing…".into(),
+                                description: branch.clone(),
+                                fraction: None,
+                            });
+                        }
                         s.dialog = Dialog::None;
                     },
                 )),
@@ -1814,8 +2066,12 @@ pub(super) fn reset_confirm(
         ))
         .child(hint_text(t, mode_note));
     let target_sha = sha.to_string();
+    let can_reset = can_mutate_repo(s);
 
     let on_confirm = move |s: &mut AppState, _: &mut rune::Tx| {
+        if !can_mutate_repo(s) {
+            return;
+        }
         if let Some(repo_path) = s.active_repo_path() {
             s.send_bg(BgCommand::ResetToCommit {
                 repo_path,
@@ -1846,7 +2102,7 @@ pub(super) fn reset_confirm(
                         t,
                         "reset-confirm",
                         "Reset",
-                        true,
+                        can_reset,
                         on_confirm,
                     )),
             )
@@ -1860,7 +2116,7 @@ pub(super) fn reset_confirm(
                         t,
                         "reset-confirm",
                         "Reset",
-                        true,
+                        can_reset,
                         on_confirm,
                     )),
             )

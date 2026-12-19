@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::git_exec;
 use crate::github::rollup_status;
-use crate::github_links::{origin_web_pull_url, origin_web_repo_url};
+use crate::github_links::{encode_path_segment, origin_web_pull_url, origin_web_repo_url};
 use crate::model::{
     AutocompleteItem, CheckRun, CheckStatus, CreatePrOptions, ForgeKind, GitAccount, GitError,
     PublishRepoOptions, PullRequest, RemoteRepoInfo, Result,
@@ -138,10 +138,19 @@ pub fn origin_host_from_endpoint(endpoint: &str) -> String {
 }
 
 fn split_endpoint(endpoint: &str) -> Option<(&str, &str)> {
-    let rest = endpoint
-        .strip_prefix("https://")
-        .or_else(|| endpoint.strip_prefix("http://"))
-        .unwrap_or(endpoint);
+    let rest = if endpoint
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        &endpoint[8..]
+    } else if endpoint
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &endpoint[7..]
+    } else {
+        endpoint
+    };
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -330,7 +339,9 @@ pub fn get_repo_mirror_status(
     owner: &str,
     repo: &str,
 ) -> Result<Option<String>> {
-    let path = format!("/repos/{owner}/{repo}");
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let path = format!("/repos/{owner_seg}/{repo_seg}");
     let output = run_origin(
         Some(account),
         None,
@@ -392,7 +403,8 @@ pub fn publish_repository(
         visibility: if opts.private { "private" } else { "internal" },
     };
     let payload_bytes = serde_json::to_vec(&payload)?;
-    let api_path = format!("/repos/{owner}");
+    let owner_seg = encode_path_segment(&owner)?;
+    let api_path = format!("/repos/{owner_seg}");
     let output = run_origin(
         Some(account),
         Some(repo_path),
@@ -445,8 +457,11 @@ pub fn list_pull_requests(
     owner: &str,
     repo: &str,
 ) -> Result<Vec<PullRequest>> {
-    let path =
-        format!("/repos/{owner}/{repo}/pulls?state=open&pageSize=50&sortBy=updated&direction=desc");
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let path = format!(
+        "/repos/{owner_seg}/{repo_seg}/pulls?state=open&pageSize=50&sortBy=updated&direction=desc"
+    );
     let output = run_origin(
         Some(account),
         None,
@@ -487,7 +502,9 @@ pub fn create_pull_request(
         }),
     };
     let payload_bytes = serde_json::to_vec(&payload)?;
-    let path = format!("/repos/{owner}/{repo}/pulls");
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let path = format!("/repos/{owner_seg}/{repo_seg}/pulls");
     let output = run_origin(
         Some(account),
         None,
@@ -509,7 +526,10 @@ pub fn list_check_runs(
     repo: &str,
     commit_sha: &str,
 ) -> Result<Vec<CheckRun>> {
-    let path = format!("/repos/{owner}/{repo}/commits/{commit_sha}/check-runs?pageSize=50");
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let sha_seg = encode_path_segment(commit_sha)?;
+    let path = format!("/repos/{owner_seg}/{repo_seg}/commits/{sha_seg}/check-runs?pageSize=50");
     let output = run_origin(
         Some(account),
         None,
@@ -530,7 +550,10 @@ pub fn rerequest_check_run(
     repo: &str,
     check_run_id: &str,
 ) -> Result<()> {
-    let path = format!("/repos/{owner}/{repo}/check-runs/{check_run_id}/rerequest");
+    let owner_seg = encode_path_segment(owner)?;
+    let repo_seg = encode_path_segment(repo)?;
+    let check_run_seg = encode_path_segment(check_run_id)?;
+    let path = format!("/repos/{owner_seg}/{repo_seg}/check-runs/{check_run_seg}/rerequest");
     let output = run_origin(
         Some(account),
         None,
@@ -980,25 +1003,21 @@ fn run_origin(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    cmd.env_remove("CURSOR_API_KEY");
+    cmd.env_remove("CURSOR_AUTH_TOKEN");
+    cmd.env_remove("CURSOR_ORIGIN_ENDPOINT");
     if let Some(acct) = account {
         let token = acct.token.trim();
         if !token.is_empty() {
             if token.starts_with("oit_") {
                 cmd.env("CURSOR_AUTH_TOKEN", token);
-                cmd.env_remove("CURSOR_API_KEY");
             } else {
                 cmd.env("CURSOR_API_KEY", token);
-                cmd.env_remove("CURSOR_AUTH_TOKEN");
             }
-        } else {
-            cmd.env_remove("CURSOR_API_KEY");
-            cmd.env_remove("CURSOR_AUTH_TOKEN");
         }
         let host = origin_host_from_endpoint(&acct.endpoint);
         if !host.eq_ignore_ascii_case(DEFAULT_ORIGIN_HOST) && git_exec::is_origin_host(&host) {
             cmd.env("CURSOR_ORIGIN_ENDPOINT", acct.endpoint.trim());
-        } else {
-            cmd.env_remove("CURSOR_ORIGIN_ENDPOINT");
         }
     }
     if stdin_bytes.is_some() {

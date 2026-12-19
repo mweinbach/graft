@@ -164,7 +164,25 @@ pub fn detect_operation_state(
 
 /// Count `<<<<<<<` conflict markers in a conflicted file on disk.
 pub fn count_conflict_markers(repo_path: &Path, rel_path: &str) -> usize {
-    let Ok(file) = fs::File::open(repo_path.join(rel_path)) else {
+    let Ok(clean_rel) = crate::commit_ops::validate_relative_path(rel_path) else {
+        return 0;
+    };
+    let full_path = repo_path.join(clean_rel);
+    let Ok(meta) = fs::symlink_metadata(&full_path) else {
+        return 0;
+    };
+    if !meta.file_type().is_file() {
+        return 0;
+    }
+    let (Ok(canon_repo), Ok(canon_full)) =
+        (fs::canonicalize(repo_path), fs::canonicalize(full_path))
+    else {
+        return 0;
+    };
+    if !canon_full.starts_with(canon_repo) {
+        return 0;
+    }
+    let Ok(file) = fs::File::open(canon_full) else {
         return 0;
     };
     let mut bytes = Vec::new();

@@ -2,9 +2,12 @@
 //! checkout commit, cherry-pick, interactive squash/reorder, tags, discard, and stashing.
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::diff;
@@ -15,6 +18,9 @@ use crate::model::{
 };
 
 const PENDING_MESSAGE_FILE: &str = "graft-pending-msg";
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 16;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Stage selected files/lines (handling partial line selections!) and create or amend a commit.
 pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommitInfo> {
@@ -24,6 +30,12 @@ pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommit
             count: conflicts.len(),
             files: conflicts,
         });
+    }
+
+    if req.summary.trim().is_empty() && !req.co_authors.is_empty() {
+        return Err(GitError::InvalidInput(
+            "commit summary cannot be empty".into(),
+        ));
     }
 
     let index_path = resolve_index_path(repo_path)?;
@@ -136,7 +148,17 @@ pub fn undo_last_commit(repo_path: &Path) -> Result<()> {
 /// Revert a specific commit SHA (`git revert`).
 pub fn revert_commit(repo_path: &Path, sha: &str) -> Result<()> {
     git_exec::validate_ref_name(sha)?;
-    let args = ["revert", "--no-edit", sha];
+    let parents = git_exec::run_git(
+        repo_path,
+        &["rev-list", "--parents", "-n", "1", sha],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    let is_merge = parents.stdout_str().split_whitespace().count() > 2;
+    let mut args = vec!["revert", "--no-edit"];
+    if is_merge {
+        args.extend_from_slice(&["-m", "1"]);
+    }
+    args.push(sha);
     let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
     ensure_success(repo_path, &args, output)
 }
@@ -224,6 +246,11 @@ pub fn squash_commits(
             "no commits selected to squash".into(),
         ));
     }
+    if summary.trim().is_empty() {
+        return Err(GitError::InvalidInput(
+            "commit summary cannot be empty".into(),
+        ));
+    }
 
     git_exec::validate_ref_name(target_sha)?;
     for sha in source_shas {
@@ -239,6 +266,7 @@ pub fn squash_commits(
     // The oldest involved commit is picked and every later one folds into it.
     let involved = sort_oldest_first(repo_path, &involved)?;
     let base = rebase_base(repo_path, &involved)?;
+    ensure_no_merges_in_range(repo_path, base.as_deref())?;
 
     let mut temp = TempFiles::new();
     let message = format_message(summary, description, &[]);
@@ -343,6 +371,7 @@ pub fn reorder_commits(
         involved.push(before.clone());
     }
     let base = rebase_base(repo_path, &involved)?;
+    ensure_no_merges_in_range(repo_path, base.as_deref())?;
 
     let mut temp = TempFiles::new();
     let sequence_script = r#"#!/bin/sh
@@ -428,6 +457,7 @@ pub fn reword_commit(repo_path: &Path, sha: &str, summary: &str, description: &s
     }
 
     let base = rebase_base(repo_path, std::slice::from_ref(&resolved))?;
+    ensure_no_merges_in_range(repo_path, base.as_deref())?;
     let mut temp = TempFiles::new();
     let pending_path = pending_message_path(repo_path)?;
     let editor = write_pending_message_editor(&mut temp, &pending_path)?;
@@ -475,6 +505,7 @@ pub fn drop_commit(repo_path: &Path, sha: &str) -> Result<()> {
     let Some(base) = rebase_base(repo_path, std::slice::from_ref(&resolved))? else {
         return Err(GitError::InvalidInput("cannot drop the root commit".into()));
     };
+    ensure_no_merges_in_range(repo_path, Some(&base))?;
 
     let mut temp = TempFiles::new();
     let sequence_script = r#"#!/bin/sh
@@ -888,14 +919,20 @@ fn read_index_bytes(index_path: &Path) -> Result<Option<Vec<u8>>> {
 fn restore_index_bytes(index_path: &Path, saved_index: Option<&[u8]>) -> std::io::Result<()> {
     match saved_index {
         Some(bytes) => {
-            let tmp_name = format!("index.graft-restore.{}.tmp", std::process::id());
-            let tmp_path = match index_path.parent() {
-                Some(parent) => parent.join(tmp_name),
-                None => PathBuf::from(tmp_name),
-            };
-            if let Err(err) = std::fs::write(&tmp_path, bytes)
-                .and_then(|()| std::fs::rename(&tmp_path, index_path))
-            {
+            let (tmp_path, mut file) = create_new_file_with_retry(
+                || {
+                    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_name = format!("index.graft-restore.{}.{seq}.tmp", std::process::id());
+                    match index_path.parent() {
+                        Some(parent) => parent.join(tmp_name),
+                        None => PathBuf::from(tmp_name),
+                    }
+                },
+                0o600,
+            )?;
+            let write_result = file.write_all(bytes);
+            drop(file);
+            if let Err(err) = write_result.and_then(|()| std::fs::rename(&tmp_path, index_path)) {
                 drop(std::fs::remove_file(&tmp_path));
                 return Err(err);
             }
@@ -965,7 +1002,15 @@ fn stage_file_lines(repo_path: &Path, file: &FileChange) -> Result<()> {
     if let Some(old_path) = old_path {
         prepare_moved_index_entry(repo_path, old_path, &file.path, remove_old)?;
     }
-    let file_diff = diff::read_working_tree_diff(repo_path, file, false, 3, true)?;
+    // `create_commit` resets the index before staging, turning previously staged
+    // `New` files into untracked working-tree files.
+    let file_diff = if file.status == FileStatusKind::New {
+        let mut untracked = file.clone();
+        untracked.status = FileStatusKind::Untracked;
+        diff::read_working_tree_diff(repo_path, &untracked, false, 3, true)?
+    } else {
+        diff::read_working_tree_diff(repo_path, file, false, 3, true)?
+    };
     let Some(patch) = diff::build_partial_patch(&file_diff, &file.selection, false) else {
         if let Some(old_path) = old_path {
             if remove_old {
@@ -1036,17 +1081,26 @@ fn format_message(summary: &str, description: &str, co_authors: &[CoAuthor]) -> 
         message.push_str("\n\n");
         message.push_str(description);
     }
-    if !co_authors.is_empty() {
-        let trailers: Vec<String> = co_authors
-            .iter()
-            .map(|co_author| {
-                format!(
-                    "Co-authored-by: {} <{}>",
-                    co_author.name.trim(),
-                    co_author.email.trim()
-                )
-            })
-            .collect();
+    let trailers: Vec<String> = co_authors
+        .iter()
+        .filter_map(|co_author| {
+            let name = co_author.name.trim();
+            let email = co_author.email.trim();
+            if name.is_empty()
+                || email.is_empty()
+                || name
+                    .chars()
+                    .any(|c| c.is_ascii_control() || matches!(c, '<' | '>'))
+                || email
+                    .chars()
+                    .any(|c| c.is_ascii_control() || matches!(c, '<' | '>'))
+            {
+                return None;
+            }
+            Some(format!("Co-authored-by: {name} <{email}>"))
+        })
+        .collect();
+    if !trailers.is_empty() {
         message.push_str("\n\n");
         message.push_str(&trailers.join("\n"));
     }
@@ -1125,6 +1179,24 @@ fn rebase_base(repo_path: &Path, commits: &[String]) -> Result<Option<String>> {
     } else {
         Ok(None)
     }
+}
+
+fn ensure_no_merges_in_range(repo_path: &Path, base: Option<&str>) -> Result<()> {
+    let range = match base {
+        Some(base) => format!("{base}..HEAD"),
+        None => "HEAD".to_string(),
+    };
+    let output = git_exec::run_git(
+        repo_path,
+        &["rev-list", "--merges", "-n", "1", &range, "--"],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    if !output.stdout_str().trim().is_empty() {
+        return Err(GitError::InvalidInput(
+            "cannot rewrite history across a merge commit".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Guard holding a temporary `GIT_EDITOR` script that applies a pending squash/reword message.
@@ -1297,11 +1369,19 @@ fn is_unmerged(our_status: char, their_status: char) -> bool {
 }
 
 fn unstage_path(repo_path: &Path, path: &str) -> Result<()> {
-    git_exec::run_git(
-        repo_path,
-        &["reset", "-q", "HEAD", "--", path],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
+    if head_exists(repo_path)? {
+        git_exec::run_git(
+            repo_path,
+            &["reset", "-q", "HEAD", "--", path],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+    } else {
+        git_exec::run_git(
+            repo_path,
+            &["rm", "--cached", "--ignore-unmatch", "-f", "--", path],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+    }
     Ok(())
 }
 
@@ -1442,7 +1522,7 @@ fn move_to_trash(path: &Path, trash_dir: &Path, info_dir: Option<&Path>) -> Resu
         .file_name()
         .ok_or_else(|| GitError::InvalidInput(format!("invalid path: {}", path.display())))?;
     let mut target = trash_dir.join(file_name);
-    if target.exists() {
+    if target.symlink_metadata().is_ok() {
         let stem = path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -1452,21 +1532,10 @@ fn move_to_trash(path: &Path, trash_dir: &Path, info_dir: Option<&Path>) -> Resu
             .map(|extension| format!(".{}", extension.to_string_lossy()))
             .unwrap_or_default();
         let mut suffix = 2;
-        while target.exists() {
+        while target.symlink_metadata().is_ok() {
             target = trash_dir.join(format!("{stem} {suffix}{extension}"));
             suffix += 1;
         }
-    }
-    if let Some(info_dir) = info_dir
-        && let Some(target_name) = target.file_name()
-    {
-        let info_path = info_dir.join(format!("{}.trashinfo", target_name.to_string_lossy()));
-        let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let encoded_path = percent_encode_path(&abs_path.to_string_lossy());
-        let deletion_date = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S");
-        let info_content =
-            format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
-        std::fs::write(&info_path, info_content)?;
     }
     if std::fs::rename(path, &target).is_err() {
         let meta = std::fs::symlink_metadata(path)?;
@@ -1480,6 +1549,25 @@ fn move_to_trash(path: &Path, trash_dir: &Path, info_dir: Option<&Path>) -> Resu
         } else {
             std::fs::copy(path, &target)?;
             std::fs::remove_file(path)?;
+        }
+    }
+    if let Some(info_dir) = info_dir
+        && let Some(target_name) = target.file_name()
+    {
+        let info_path = info_dir.join(format!("{}.trashinfo", target_name.to_string_lossy()));
+        let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let encoded_path = percent_encode_path(&abs_path.to_string_lossy());
+        let deletion_date = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S");
+        let info_content =
+            format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
+        if let Err(err) = std::fs::write(&info_path, info_content) {
+            drop(std::fs::remove_file(&info_path));
+            tracing::warn!(
+                path = %info_path.display(),
+                %err,
+                "failed to write trashinfo after moving file to trash"
+            );
+            return Err(err.into());
         }
     }
     Ok(())
@@ -1614,14 +1702,46 @@ impl TempFiles {
     }
 
     fn write(&mut self, name: &str, contents: &str, executable: bool) -> Result<PathBuf> {
-        let path = unique_temp_path(name);
-        std::fs::write(&path, contents)?;
+        let mode = if executable { 0o700 } else { 0o600 };
+        let (path, mut file) = create_new_file_with_retry(|| unique_temp_path(name), mode)?;
         self.paths.push(path.clone());
+        file.write_all(contents.as_bytes())?;
+        drop(file);
         if executable {
             make_executable(&path)?;
         }
         Ok(path)
     }
+}
+
+fn create_new_file_with_retry(
+    mut make_path: impl FnMut() -> PathBuf,
+    mode: u32,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut last_err = None;
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let path = make_path();
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file",
+        )
+    }))
 }
 
 /// Let Git run an editor script directly. Git for Windows runs it through its bundled `sh`,
@@ -1655,7 +1775,8 @@ fn unique_temp_path(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    std::env::temp_dir().join(format!("graft-{}-{nanos}-{name}", std::process::id()))
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("graft-{}-{nanos}-{seq}-{name}", std::process::id()))
 }
 
 /// Path as Git's POSIX shell sees it: Git for Windows runs `GIT_SEQUENCE_EDITOR` and

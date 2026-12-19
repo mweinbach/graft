@@ -179,7 +179,17 @@ fn web_base(enterprise_host: Option<&str>) -> String {
                     None => break,
                 }
             }
-            stripped.trim_end_matches('/')
+            let trimmed = stripped.trim_end_matches('/');
+            const API_V3: &str = "/api/v3";
+            if let Some(prefix_len) = trimmed.len().checked_sub(API_V3.len())
+                && trimmed
+                    .get(prefix_len..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(API_V3))
+            {
+                trimmed[..prefix_len].trim_end_matches('/')
+            } else {
+                trimmed
+            }
         })
         .filter(|host| !host.is_empty());
     match host {
@@ -188,16 +198,45 @@ fn web_base(enterprise_host: Option<&str>) -> String {
     }
 }
 
-fn encode_path_segments(s: &str) -> String {
+fn push_percent_encoded_segment(out: &mut String, segment: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             out.push(byte as char);
         } else {
             out.push('%');
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn encode_path_segment(segment: &str) -> crate::model::Result<String> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.chars().any(char::is_control)
+    {
+        return Err(crate::model::GitError::InvalidInput(format!(
+            "invalid path segment: {segment:?}"
+        )));
+    }
+    let mut out = String::with_capacity(segment.len());
+    push_percent_encoded_segment(&mut out, segment);
+    Ok(out)
+}
+
+fn encode_path_segments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (idx, segment) in s.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        match segment {
+            "." => out.push_str("%2E"),
+            ".." => out.push_str(".%2E"),
+            _ => push_percent_encoded_segment(&mut out, segment),
         }
     }
     out

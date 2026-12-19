@@ -1086,6 +1086,12 @@ pub struct AppState {
     pub pending_undo_seq: Cell<u64>,
     pub pending_stash_seq: Cell<u64>,
     pub pending_commit_msg_seq: Cell<u64>,
+    pub pending_commit_seq: Cell<u64>,
+    pub pending_stash_files_seq: Cell<u64>,
+    pub pending_reflog_seq: Cell<u64>,
+    pub pending_file_history_seq: Cell<u64>,
+    pub pending_remotes_seq: Cell<u64>,
+    pub pending_refresh_seq: Cell<u64>,
     pub status_revision: u64,
     pub history_revision: u64,
 
@@ -1099,6 +1105,7 @@ pub struct AppState {
     pub file_history_commits: Vec<Commit>,
     pub conflict_preview_path: Option<String>,
     pub conflict_preview_text: String,
+    pub conflict_preview_loading: bool,
     pub command_logs: Vec<GitCommandLog>,
     pub commit_error: Option<String>,
     pub active_stash_index: usize,
@@ -1238,6 +1245,12 @@ impl AppState {
             pending_undo_seq: Cell::new(0),
             pending_stash_seq: Cell::new(0),
             pending_commit_msg_seq: Cell::new(0),
+            pending_commit_seq: Cell::new(0),
+            pending_stash_files_seq: Cell::new(0),
+            pending_reflog_seq: Cell::new(0),
+            pending_file_history_seq: Cell::new(0),
+            pending_remotes_seq: Cell::new(0),
+            pending_refresh_seq: Cell::new(0),
             status_revision: 1,
             history_revision: 1,
             remotes: Vec::new(),
@@ -1249,6 +1262,7 @@ impl AppState {
             file_history_commits: Vec::new(),
             conflict_preview_path: None,
             conflict_preview_text: String::new(),
+            conflict_preview_loading: false,
             command_logs: Vec::new(),
             commit_error: None,
             active_stash_index: 0,
@@ -1309,6 +1323,13 @@ impl AppState {
             return Some(wt.clone());
         }
         self.selected_repo().map(|r| r.path.clone())
+    }
+
+    fn present_repo_path(&self) -> Option<PathBuf> {
+        self.selected_repo()
+            .is_some_and(|r| !r.missing)
+            .then(|| self.active_repo_path())
+            .flatten()
     }
 
     pub fn current_branch_name(&self) -> &str {
@@ -1380,6 +1401,12 @@ impl AppState {
             | BgCommand::RestoreStash { .. }
             | BgCommand::DropStash { .. } => Some(&self.pending_stash_seq),
             BgCommand::GenerateCommitMessage { .. } => Some(&self.pending_commit_msg_seq),
+            BgCommand::CreateCommit { .. } => Some(&self.pending_commit_seq),
+            BgCommand::LoadStashFiles { .. } => Some(&self.pending_stash_files_seq),
+            BgCommand::LoadReflog { .. } => Some(&self.pending_reflog_seq),
+            BgCommand::LoadFileHistory { .. } => Some(&self.pending_file_history_seq),
+            BgCommand::ListRemotes { .. } => Some(&self.pending_remotes_seq),
+            BgCommand::RefreshRepo { .. } => Some(&self.pending_refresh_seq),
             _ => None,
         };
         let req = BgRequest {
@@ -1419,6 +1446,19 @@ impl AppState {
         let shell = self.selected_shell().cloned();
         if let Err(err) = persist::open_in_editor_with_shell(&editor, shell.as_ref(), target) {
             self.push_toast(format!("Couldn't open {}: {err}", editor.name), true);
+        }
+    }
+
+    fn open_path_in_shell(&mut self, target: &std::path::Path) {
+        let Some(shell) = self.selected_shell().cloned() else {
+            self.push_toast(
+                "No shell configured. Choose one in Preferences → Integrations.",
+                true,
+            );
+            return;
+        };
+        if let Err(err) = persist::open_in_shell(&shell, target) {
+            self.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
         }
     }
 
@@ -1474,6 +1514,8 @@ impl AppState {
         if self.active_tab != tab {
             self.tab_direction = if tab == SidebarTab::History { 1 } else { -1 };
             self.active_tab = tab;
+            self.diff_options_open = false;
+            self.diff_search_match_index = 0;
         }
     }
 
@@ -1508,9 +1550,13 @@ impl AppState {
             self.pending_discard_selection = None;
             self.conflict_preview_path = None;
             self.conflict_preview_text.clear();
+            self.conflict_preview_loading = false;
             if matches!(prev, Dialog::Preferences { .. }) {
-                self.modal_textarea.clear();
+                self.modal_field_1.clear();
+                self.modal_field_2.clear();
                 self.modal_field_3.clear();
+                self.modal_textarea.clear();
+                self.remote_url_input.clear();
             }
             return true;
         }
@@ -1531,9 +1577,28 @@ impl AppState {
 
     pub fn open_preferences(&mut self, tab: SettingsTab) {
         self.foldout = Foldout::None;
-        if tab == SettingsTab::Accounts {
-            self.modal_field_3.clear();
-            self.modal_textarea.clear();
+        self.diff_options_open = false;
+        self.modal_textarea.clear();
+        self.modal_field_3.clear();
+        if tab == SettingsTab::Git {
+            self.modal_field_1
+                .replace_text(self.store.prefs.git_user_name.clone());
+            self.modal_field_2
+                .replace_text(self.store.prefs.git_user_email.clone());
+            self.modal_field_3
+                .replace_text(self.store.prefs.default_branch_name.clone());
+            self.remote_url_input.replace_text(
+                self.store
+                    .prefs
+                    .clone_base_dir
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        } else if tab == SettingsTab::Ai {
+            self.model_filter.clear();
+            if self.opencode_models.is_empty() && !self.loading_opencode_models {
+                self.request_opencode_models();
+            }
         }
         self.dialog = Dialog::Preferences { tab };
     }
@@ -1551,11 +1616,19 @@ impl AppState {
         self.active_worktree_path = Some(path);
         self.reset_repo_scoped_state();
         self.request_refresh();
+        self.request_github_metadata();
     }
 
     pub fn reset_repo_scoped_state(&mut self) {
         self.repo_generation = self.repo_generation.wrapping_add(1);
         self.foldout = Foldout::None;
+        if matches!(self.dialog, Dialog::Preferences { .. }) {
+            self.modal_field_1.clear();
+            self.modal_field_2.clear();
+            self.modal_field_3.clear();
+            self.modal_textarea.clear();
+            self.remote_url_input.clear();
+        }
         self.dialog = Dialog::None;
         self.context_menu = None;
         self.drag = DragState::None;
@@ -1581,6 +1654,11 @@ impl AppState {
         self.commit_summary.clear();
         self.commit_description.clear();
         self.co_authors.clear();
+        self.co_authors_input.clear();
+        self.show_co_authors = false;
+        self.changes_filter.clear();
+        self.show_changes_filter = false;
+        self.history_filter.clear();
         self.undo_commit = None;
         self.commit_in_flight = false;
         self.undo_in_flight = false;
@@ -1607,6 +1685,12 @@ impl AppState {
         self.pending_undo_seq.set(0);
         self.pending_stash_seq.set(0);
         self.pending_commit_msg_seq.set(0);
+        self.pending_commit_seq.set(0);
+        self.pending_stash_files_seq.set(0);
+        self.pending_reflog_seq.set(0);
+        self.pending_file_history_seq.set(0);
+        self.pending_remotes_seq.set(0);
+        self.pending_refresh_seq.set(0);
         self.remotes.clear();
         self.commit_graph.clear();
         self.has_more_commits = false;
@@ -1616,6 +1700,7 @@ impl AppState {
         self.file_history_commits.clear();
         self.conflict_preview_path = None;
         self.conflict_preview_text.clear();
+        self.conflict_preview_loading = false;
         self.commit_error = None;
         self.generating_commit_message = false;
         self.commit_msg_snapshot = None;
@@ -1718,12 +1803,12 @@ impl AppState {
         self.active_change_path = Some(path.clone());
         self.selected_change_paths.clear();
         self.selected_change_paths.insert(path.clone());
-        self.diff_context_lines = 3;
         self.diff_search_match_index = 0;
         if self.fixture_mode {
             return;
         }
         if switched {
+            self.diff_context_lines = 3;
             self.active_stash_file = None;
             self.active_diff = None;
             self.diff_revision = self.diff_revision.wrapping_add(1);
@@ -1733,14 +1818,13 @@ impl AppState {
             self.status.files.iter().find(|f| f.path == path).cloned(),
         ) {
             let context_lines = self.context_lines_for(&path);
-            let seq = self.send_bg_tracked(BgCommand::LoadWorkingDiff {
+            self.send_bg(BgCommand::LoadWorkingDiff {
                 repo_path,
                 file,
                 hide_whitespace: self.store.prefs.hide_whitespace_changes,
                 context_lines,
                 force_large: self.force_large_paths.contains(&path),
             });
-            self.pending_working_diff_seq.set(seq);
         }
     }
 
@@ -1781,6 +1865,7 @@ impl AppState {
             self.commit_details = None;
             self.active_commit_file = None;
             self.commit_file_diff = None;
+            self.commit_summary_expanded = false;
         }
         if let Some(repo_path) = self.active_repo_path() {
             let selected: Vec<Commit> = self
@@ -1809,7 +1894,10 @@ impl AppState {
     pub fn can_commit(&self) -> bool {
         let has_files = self.selected_file_count() > 0 || self.amend_mode;
         let has_summary = !self.commit_summary.text.trim().is_empty();
-        has_files && has_summary
+        has_files
+            && has_summary
+            && !self.commit_in_flight
+            && self.selected_repo().is_some_and(|r| !r.missing)
     }
 
     pub fn trigger_commit(&mut self) {
@@ -1853,7 +1941,7 @@ impl AppState {
 
     pub fn execute_context_action(&mut self, action: ContextMenuAction) {
         self.context_menu = None;
-        let repo_path = self.active_repo_path();
+        let repo_path = self.present_repo_path();
         match action {
             ContextMenuAction::DiscardFile(path) => {
                 self.dialog = Dialog::DiscardChanges {
@@ -1868,12 +1956,20 @@ impl AppState {
                 };
             }
             ContextMenuAction::StashAllChanges => {
+                if self.stash_in_flight || self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     let b = self.current_branch_name().to_string();
-                    self.send_bg(BgCommand::StashAll {
-                        repo_path: p,
-                        branch_name: b,
-                    });
+                    if self
+                        .try_send_bg(BgCommand::StashAll {
+                            repo_path: p,
+                            branch_name: b,
+                        })
+                        .is_some()
+                    {
+                        self.stash_in_flight = true;
+                    }
                 }
             }
             ContextMenuAction::IgnoreFile(path) => {
@@ -1926,6 +2022,9 @@ impl AppState {
                 self.status_revision = self.status_revision.wrapping_add(1);
             }
             ContextMenuAction::AmendCommit => {
+                if self.commit_in_flight || self.progress.is_some() {
+                    return;
+                }
                 let head_msg = self.status.head_sha.as_deref().and_then(|head| {
                     self.commits
                         .iter()
@@ -1939,6 +2038,8 @@ impl AppState {
                         })
                 });
                 if let Some((summary, body)) = head_msg {
+                    self.viewing_stash = false;
+                    self.active_stash_file = None;
                     self.set_tab(SidebarTab::Changes);
                     self.amend_mode = true;
                     self.commit_error = None;
@@ -1959,6 +2060,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::RevertCommit(sha) => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::RevertCommit { repo_path: p, sha });
                 }
@@ -1974,6 +2078,13 @@ impl AppState {
                 }
             }
             ContextMenuAction::CheckoutCommit(sha) => {
+                if self.progress.is_some() {
+                    return;
+                }
+                if !self.status.files.is_empty() {
+                    self.push_toast("Commit or stash your changes before checking out.", true);
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::CheckoutCommit { repo_path: p, sha });
                 }
@@ -1985,29 +2096,31 @@ impl AppState {
                 };
             }
             ContextMenuAction::SquashSelectedCommits => {
-                if self.selected_commit_shas.len() >= 2 {
-                    let mut ordered = self.selected_commit_shas.clone();
-                    ordered.sort_by_key(|sha| {
-                        self.commits
-                            .iter()
-                            .position(|c| &c.sha == sha)
-                            .unwrap_or(usize::MAX)
-                    });
-                    let target = ordered.last().cloned().unwrap_or_default();
-                    let sources = ordered[..ordered.len() - 1].to_vec();
-                    let combined = self
-                        .commits
-                        .iter()
-                        .find(|c| c.sha == target)
-                        .map(|c| c.summary.clone())
-                        .unwrap_or_default();
-                    self.modal_field_1.replace_text(combined);
-                    self.modal_textarea.clear();
-                    self.dialog = Dialog::SquashCommits {
-                        target_sha: target,
-                        source_shas: sources,
-                    };
+                let mut ordered = self.selected_commit_shas.clone();
+                ordered.retain(|sha| self.commits.iter().any(|c| &c.sha == sha));
+                if ordered.len() < 2 {
+                    return;
                 }
+                ordered.sort_by_key(|sha| {
+                    self.commits
+                        .iter()
+                        .position(|c| &c.sha == sha)
+                        .unwrap_or(usize::MAX)
+                });
+                let target = ordered.last().cloned().unwrap_or_default();
+                let sources = ordered[..ordered.len() - 1].to_vec();
+                let combined = self
+                    .commits
+                    .iter()
+                    .find(|c| c.sha == target)
+                    .map(|c| c.summary.clone())
+                    .unwrap_or_default();
+                self.modal_field_1.replace_text(combined);
+                self.modal_textarea.clear();
+                self.dialog = Dialog::SquashCommits {
+                    target_sha: target,
+                    source_shas: sources,
+                };
             }
             ContextMenuAction::CreateBranchFromCommit(sha) => {
                 self.modal_field_1.clear();
@@ -2041,14 +2154,19 @@ impl AppState {
                         is_remote,
                         leave_on_current: true,
                     };
-                } else if let Some(p) = repo_path {
-                    self.foldout = Foldout::None;
-                    self.send_bg(BgCommand::SwitchBranch {
-                        repo_path: p,
-                        name,
-                        is_remote,
-                        stash_first: false,
-                    });
+                } else {
+                    if self.progress.is_some() {
+                        return;
+                    }
+                    if let Some(p) = repo_path {
+                        self.foldout = Foldout::None;
+                        self.send_bg(BgCommand::SwitchBranch {
+                            repo_path: p,
+                            name,
+                            is_remote,
+                            stash_first: false,
+                        });
+                    }
                 }
             }
             ContextMenuAction::RenameBranch(old_name) => {
@@ -2104,23 +2222,29 @@ impl AppState {
                     .store
                     .repositories
                     .iter()
-                    .find(|r| r.id == id)
+                    .find(|r| r.id == id && !r.missing)
                     .map(|r| r.path.clone())
                 {
                     self.open_path_in_editor(&path);
                 }
             }
             ContextMenuAction::OpenRepoInShell(id) => {
-                if let (Some(r), Some(sh)) = (
-                    self.store.repositories.iter().find(|r| r.id == id),
-                    self.selected_shell().cloned(),
-                ) && let Err(err) = persist::open_in_shell(&sh, &r.path)
+                if let Some(path) = self
+                    .store
+                    .repositories
+                    .iter()
+                    .find(|r| r.id == id && !r.missing)
+                    .map(|r| r.path.clone())
                 {
-                    self.push_toast(format!("Open terminal failed: {err}"), true);
+                    self.open_path_in_shell(&path);
                 }
             }
             ContextMenuAction::RevealRepo(id) => {
-                if let Some(r) = self.store.repositories.iter().find(|r| r.id == id)
+                if let Some(r) = self
+                    .store
+                    .repositories
+                    .iter()
+                    .find(|r| r.id == id && !r.missing)
                     && let Err(err) = persist::reveal_in_file_manager(&r.path)
                 {
                     self.push_toast(format!("Reveal failed: {err}"), true);
@@ -2138,6 +2262,9 @@ impl AppState {
                 self.dialog = Dialog::RepoAlias { repo_id: id };
             }
             ContextMenuAction::OpenRepositorySettings(id) => {
+                if !self.store.repositories.iter().any(|r| r.id == id) {
+                    return;
+                }
                 if self.store.selected_repo_id.as_ref() != Some(&id) {
                     self.select_repository(id);
                 }
@@ -2159,7 +2286,7 @@ impl AppState {
                 self.remote_name_input.clear();
                 self.remote_url_input.clear();
                 self.foldout = Foldout::None;
-                if let Some(p) = self.active_repo_path() {
+                if let Some(p) = self.present_repo_path() {
                     self.send_bg(BgCommand::ListRemotes { repo_path: p });
                 }
                 self.dialog = Dialog::RepositorySettings {
@@ -2238,6 +2365,13 @@ impl AppState {
                 head_sha,
                 head_repo_clone_url,
             } => {
+                if self.progress.is_some() {
+                    return;
+                }
+                if !self.status.files.is_empty() {
+                    self.push_toast("Commit or stash your changes before checking out.", true);
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.foldout = Foldout::None;
                     self.send_bg(BgCommand::CheckoutPullRequest {
@@ -2253,11 +2387,7 @@ impl AppState {
                 self.open_path_in_editor(&path);
             }
             ContextMenuAction::OpenWorktreeInShell(path) => {
-                if let Some(sh) = self.selected_shell().cloned()
-                    && let Err(err) = persist::open_in_shell(&sh, &path)
-                {
-                    self.push_toast(format!("Open terminal failed: {err}"), true);
-                }
+                self.open_path_in_shell(&path);
             }
             ContextMenuAction::RevealWorktree(path) => {
                 if let Err(err) = persist::reveal_in_file_manager(&path) {
@@ -2339,6 +2469,13 @@ impl AppState {
                 }
             }
             ContextMenuAction::ForcePushOrigin => {
+                if self.progress.is_some() {
+                    return;
+                }
+                if self.status.is_unborn {
+                    self.push_toast("Cannot force push an unborn branch.", true);
+                    return;
+                }
                 let Some(b) = (!self.status.is_detached)
                     .then(|| self.status.current_branch.clone())
                     .flatten()
@@ -2454,6 +2591,9 @@ impl AppState {
                 source_sha,
                 target_sha,
             } => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::FixupCommit {
                         repo_path: p,
@@ -2463,6 +2603,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::PruneWorktrees => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::PruneWorktrees { repo_path: p });
                 }
@@ -2511,6 +2654,7 @@ impl AppState {
             }
             ContextMenuAction::OpenCommandLog => {
                 self.foldout = Foldout::None;
+                self.diff_options_open = false;
                 self.send_bg(BgCommand::LoadCommandLogs);
                 self.dialog = Dialog::CommandLog;
             }
@@ -2518,6 +2662,9 @@ impl AppState {
                 self.copy_text(text, toast);
             }
             ContextMenuAction::ResolveConflictWith { path, mode } => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::ResolveConflictWith {
                         repo_path: p,
@@ -2527,6 +2674,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::OriginSyncMirror => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::OriginSyncMirror {
                         account: self.account_for_selected_repo().cloned(),
@@ -2535,6 +2685,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::OriginPushLocal => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::OriginPushLocal {
                         account: self.account_for_selected_repo().cloned(),
@@ -2543,6 +2696,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::OriginRepoDoctor => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::OriginRepoDoctor {
                         account: self.account_for_selected_repo().cloned(),
@@ -2551,6 +2707,9 @@ impl AppState {
                 }
             }
             ContextMenuAction::OriginStackAction(subcmd) => {
+                if self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
                     self.send_bg(BgCommand::OriginStackAction {
                         account: self.account_for_selected_repo().cloned(),

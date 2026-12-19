@@ -60,6 +60,7 @@ fn init() -> AppState {
 /// `git` do natively.
 fn setup(s: &mut AppState, waker: Waker) {
     s.fixture_mode = false;
+    s.bootstrapped = true;
     if let Some(demo) = DEMO.with(|slot| slot.borrow_mut().take()) {
         crate::web_git::adopt(demo);
     }
@@ -72,7 +73,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // Read so the view runs again when the window resizes; the size itself is the canvas's, in CSS
     // pixels, the window's points before any zoom.
-    let _ = cx.layout_size("window");
+    let _ = cx.window_size();
     if let Some((w, h)) = canvas_size() {
         let zoom = if EMBEDDED.get() {
             (w / SIZE.0).min(h / SIZE.1)

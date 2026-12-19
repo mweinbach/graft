@@ -9,10 +9,10 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use git_core::history::format_timestamp;
-use git_core::{Commit, CommitDetails, CommitGraphRow, FileChange, ResetMode};
+use git_core::{Commit, CommitDetails, CommitGraphRow, FileChange, FileStatusKind, ResetMode};
 use rune::{
     Color, Cursor, Cx, Drag, El, GrowthSpec, Icon, Phase, PointerPress, ScrollSpec, Tx, col, el,
-    icon, row, text,
+    icon, row, text, text_input,
 };
 
 use crate::diff_view;
@@ -41,9 +41,34 @@ fn history_rows_version(s: &AppState) -> u64 {
     s.history_search_active.hash(&mut hasher);
     s.store.prefs.show_commit_graph.hash(&mut hasher);
     s.store.prefs.history_all_branches.hash(&mut hasher);
+    s.store.prefs.prefer_absolute_dates.hash(&mut hasher);
     s.selected_commit_shas.hash(&mut hasher);
     s.compare_mode.hash(&mut hasher);
     std::mem::discriminant(&s.compare_tab).hash(&mut hasher);
+    s.compare_data.is_some().hash(&mut hasher);
+    if let Some(cmp) = s.compare_data.as_ref() {
+        cmp.base_branch.hash(&mut hasher);
+        cmp.behind.len().hash(&mut hasher);
+        cmp.behind.first().map(|c| c.sha.as_str()).hash(&mut hasher);
+        cmp.behind.last().map(|c| c.sha.as_str()).hash(&mut hasher);
+        cmp.ahead.len().hash(&mut hasher);
+        cmp.ahead.first().map(|c| c.sha.as_str()).hash(&mut hasher);
+        cmp.ahead.last().map(|c| c.sha.as_str()).hash(&mut hasher);
+    }
+    std::mem::discriminant(&s.drag).hash(&mut hasher);
+    if let DragState::HistoryCommits {
+        shas,
+        hover_squash_index,
+        hover_reorder_before,
+        hover_branch_target,
+        ..
+    } = &s.drag
+    {
+        shas.hash(&mut hasher);
+        hover_squash_index.hash(&mut hasher);
+        hover_reorder_before.hash(&mut hasher);
+        hover_branch_target.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -89,9 +114,13 @@ pub fn sidebar(s: &AppState, t: &GitTheme, branch_rect: Option<[f32; 4]>) -> El 
             (None, _) => &[],
         };
         Rc::new(list.to_vec())
-    } else if s.history_search_active.is_some() {
+    } else if s
+        .history_search_active
+        .as_deref()
+        .is_some_and(|active| active.trim() == s.history_filter.text.trim())
+    {
         // A search reaches past the loaded branch log (authors, regexes, full SHAs), so its
-        // results are shown as Git returned them instead of being filtered again here.
+        // results are shown as Git returned them while the input still matches that query.
         Rc::new(s.commits.clone())
     } else {
         let query = s.history_filter.text.trim().to_lowercase();
@@ -113,6 +142,8 @@ pub fn sidebar(s: &AppState, t: &GitTheme, branch_rect: Option<[f32; 4]>) -> El 
     let scroll_body = if count == 0 {
         let msg = if s.history_loading {
             "Loading commits…"
+        } else if s.compare_mode && s.compare_data.is_none() && !s.fixture_mode {
+            "Loading comparison…"
         } else if s.history_search_active.is_some() || !s.history_filter.text.trim().is_empty() {
             "No commits match filter"
         } else {
@@ -132,10 +163,8 @@ pub fn sidebar(s: &AppState, t: &GitTheme, branch_rect: Option<[f32; 4]>) -> El 
                 .collect(),
         );
         let build_rows = rows;
-        let reorderable = !s.compare_mode
-            && s.history_search_active.is_none()
-            && s.history_filter.text.trim().is_empty()
-            && !s.store.prefs.history_all_branches;
+        let reorderable =
+            is_linear_branch_view(s) && s.history_filter.text.trim().is_empty() && can_mutate(s);
         let version = history_rows_version(s);
         let theme = *t;
         col()
@@ -311,31 +340,59 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
                 .truncate(),
             )
     } else {
-        let clear = s.history_search_active.is_some().then(|| {
-            row()
-                .key("history-filter-clear")
-                .label("Clear search")
-                .size(18.0, 18.0)
-                .center()
-                .radius(9.0)
-                .cursor(Cursor::Pointer)
-                .hover_fill(t.hover_overlay)
-                .hover_motion(HOVER_IN, HOVER_OUT)
-                .on_press(|s: &mut AppState| {
-                    s.history_filter.clear();
+        let clear =
+            (s.history_search_active.is_some() || !s.history_filter.text.is_empty()).then(|| {
+                let clear_label = if s.history_search_active.is_some() {
+                    "Clear search"
+                } else {
+                    "Clear filter"
+                };
+                row()
+                    .key("history-filter-clear")
+                    .label(clear_label)
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(9.0)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(t.hover_overlay)
+                    .hover_motion(HOVER_IN, HOVER_OUT)
+                    .on_press(|s: &mut AppState| {
+                        s.history_filter.clear();
+                        if s.history_search_active.take().is_some() {
+                            s.pending_search_seq.set(0);
+                            s.request_refresh();
+                            if s.pending_refresh_seq.get() == 0 {
+                                s.history_loading = false;
+                            }
+                        }
+                    })
+                    .child(icon(&icons::X, 11.0).color(t.text_muted))
+            });
+        // Built directly instead of `theme::input_with_trailing` so `on_input_change` attaches
+        // to the `text_input` itself and clears `history_search_active` when the field empties.
+        let field = text_input(&s.history_filter, FONT_UI)
+            .key("history-filter")
+            .label("Filter")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .single_line()
+            .no_focus_ring()
+            .color(t.text)
+            .placeholder("Filter", t.text_muted)
+            .caret(t.text, t.accent.alpha(0.35))
+            .on_edit(|s: &mut AppState| &mut s.history_filter)
+            .on_input_change(|s: &mut AppState, _tx: &mut Tx| {
+                if s.history_search_active.is_some() && s.history_filter.text.trim().is_empty() {
                     s.history_search_active = None;
+                    s.pending_search_seq.set(0);
                     s.request_refresh();
-                })
-                .child(icon(&icons::X, 11.0).color(t.text_muted))
-        });
-        theme::input_with_trailing(
-            t,
-            "history-filter",
-            &s.history_filter,
-            "Filter",
-            |s: &mut AppState| &mut s.history_filter,
-            clear,
-            Some(|s: &mut AppState| {
+                    if s.pending_refresh_seq.get() == 0 {
+                        s.history_loading = false;
+                    }
+                }
+            })
+            .on_submit(|s: &mut AppState, _tx: &mut Tx| {
                 if s.compare_mode {
                     return;
                 }
@@ -348,15 +405,49 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
                     Some(query.clone())
                 };
                 if query.is_empty() {
+                    s.pending_search_seq.set(0);
                     s.request_refresh();
+                    if s.pending_refresh_seq.get() == 0 {
+                        s.history_loading = false;
+                    }
                 } else if let Some(repo_path) = s.active_repo_path() {
                     s.history_loading = !s.fixture_mode;
                     s.send_bg(BgCommand::SearchCommits { repo_path, query });
                 }
-            }),
-        )
-        .grow(1.0)
-        .min_w(0.0)
+            });
+        let value = row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h_full()
+            .center_y()
+            .clip_rounded(0.0)
+            .child(field);
+        let mut line = row()
+            .w_full()
+            .min_w(0.0)
+            .h(CONTROL_HEIGHT)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .child(value);
+        if let Some(trailing) = clear {
+            line = line.pr(4.0).child(trailing);
+        }
+        let frame = col()
+            .w_full()
+            .min_w(0.0)
+            .radius(RADIUS)
+            .fill(t.raised_bg)
+            .focus_within_ring(1.0, -1.0, t.focus)
+            .child(line);
+        let framed = if t.dark {
+            let k = theme::kit(true);
+            k.elevate(frame, k.elevation.input())
+        } else {
+            frame.border(1.0, t.border.mix(t.border_contrast, 0.35))
+        };
+        framed.grow(1.0).min_w(0.0)
     };
     row()
         .key("history-filter-bar")
@@ -374,10 +465,16 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
             all_branches,
             |s: &mut AppState| {
                 s.store.prefs.history_all_branches = !s.store.prefs.history_all_branches;
+                s.history_search_active = None;
+                s.pending_search_seq.set(0);
+                s.history_filter.clear();
                 s.save_prefs();
                 s.history_loading = !s.fixture_mode;
                 s.history_revision = s.history_revision.wrapping_add(1);
                 s.request_refresh();
+                if s.pending_refresh_seq.get() == 0 {
+                    s.history_loading = false;
+                }
             },
         ))
         .child(filter_icon_toggle(
@@ -399,11 +496,18 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
             &icons::GIT_BRANCH,
             compare_active,
             |s: &mut AppState| {
-                s.compare_mode = !s.compare_mode;
-                if !s.compare_mode {
+                if s.compare_mode {
+                    s.compare_mode = false;
                     s.compare_data = None;
+                    s.pending_compare_seq
+                        .set(s.pending_compare_seq.get().wrapping_add(1).max(1));
+                    s.history_revision = s.history_revision.wrapping_add(1);
                     return;
                 }
+                if s.selected_repo().is_none_or(|r| r.missing) {
+                    return;
+                }
+                s.compare_mode = true;
                 let current = s.current_branch_name().to_string();
                 let default = s
                     .selected_repo()
@@ -448,6 +552,7 @@ fn compare_bar(s: &AppState, t: &GitTheme) -> El {
         .compare_data
         .as_ref()
         .map(|data| data.base_branch.as_str());
+    let repo_present = s.selected_repo().is_some_and(|r| !r.missing);
 
     let mut chips = Vec::new();
     for branch in &s.branches {
@@ -456,21 +561,33 @@ fn compare_bar(s: &AppState, t: &GitTheme) -> El {
         }
         let selected = base == Some(branch.name.as_str());
         let name = branch.name.clone();
-        chips.push(
-            row()
-                .key(format!("history-compare-{}", branch.name))
-                .h(22.0)
-                .px(7.0)
-                .max_w(180.0)
-                .center()
-                .gap(4.0)
-                .radius(11.0)
-                .fill(if selected {
-                    t.accent.alpha(0.14)
-                } else {
-                    t.raised_bg
-                })
-                .border(1.0, if selected { t.accent } else { t.border })
+        let mut chip = row()
+            .key(format!("history-compare-{}", branch.name))
+            .h(22.0)
+            .px(7.0)
+            .max_w(180.0)
+            .center()
+            .gap(4.0)
+            .radius(11.0)
+            .fill(if selected {
+                t.accent.alpha(0.14)
+            } else {
+                t.raised_bg
+            })
+            .border(1.0, if selected { t.accent } else { t.border })
+            .child(icon(&icons::GIT_BRANCH, 12.0).color(if selected {
+                t.link
+            } else {
+                t.text_muted
+            }))
+            .child(
+                text(&branch.short_name)
+                    .font(FONT_SM_MEDIUM)
+                    .color(t.text)
+                    .truncate(),
+            );
+        if repo_present {
+            chip = chip
                 .cursor(Cursor::Pointer)
                 .hover_motion(HOVER_IN, HOVER_OUT)
                 .hover_fill(if selected {
@@ -479,6 +596,9 @@ fn compare_bar(s: &AppState, t: &GitTheme) -> El {
                     t.box_hover_bg
                 })
                 .on_press(move |s: &mut AppState, _tx: &mut Tx| {
+                    if s.selected_repo().is_none_or(|r| r.missing) {
+                        return;
+                    }
                     s.compare_data = None;
                     if let Some(repo_path) = s.active_repo_path() {
                         s.send_bg(BgCommand::CompareBranch {
@@ -486,19 +606,9 @@ fn compare_bar(s: &AppState, t: &GitTheme) -> El {
                             base_branch: name.clone(),
                         });
                     }
-                })
-                .child(icon(&icons::GIT_BRANCH, 12.0).color(if selected {
-                    t.link
-                } else {
-                    t.text_muted
-                }))
-                .child(
-                    text(&branch.short_name)
-                        .font(FONT_SM_MEDIUM)
-                        .color(t.text)
-                        .truncate(),
-                ),
-        );
+                });
+        }
+        chips.push(chip);
     }
 
     let (behind, ahead) = match s.compare_data.as_ref() {
@@ -586,6 +696,7 @@ fn compare_tab(t: &GitTheme, key: &str, label: String, target: CompareTab, selec
 
 fn load_older_button(s: &AppState, t: &GitTheme) -> El {
     let loading = s.loading_more_commits;
+    let enabled = !s.history_loading && !loading && s.selected_repo().is_some_and(|r| !r.missing);
     let mut btn = row()
         .key("history-load-older")
         .w_full()
@@ -593,13 +704,16 @@ fn load_older_button(s: &AppState, t: &GitTheme) -> El {
         .center()
         .fill(t.box_alt_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
-    if !loading {
+    if enabled {
         btn = btn
             .cursor(Cursor::Pointer)
             .hover_fill(t.box_hover_bg)
             .hover_motion(HOVER_IN, HOVER_OUT)
             .on_press(|s: &mut AppState, _tx: &mut Tx| {
-                if s.loading_more_commits {
+                if s.history_loading
+                    || s.loading_more_commits
+                    || s.selected_repo().is_none_or(|r| r.missing)
+                {
                     return;
                 }
                 if let Some(repo_path) = s.active_repo_path() {
@@ -620,7 +734,7 @@ fn load_older_button(s: &AppState, t: &GitTheme) -> El {
             "Load older commits"
         })
         .font(FONT_UI_MEDIUM)
-        .color(if loading { t.text_muted } else { t.link }),
+        .color(if enabled { t.link } else { t.text_muted }),
     )
 }
 
@@ -629,6 +743,7 @@ fn load_older_button(s: &AppState, t: &GitTheme) -> El {
 fn merge_into_bar(s: &AppState, t: &GitTheme, base: &str) -> El {
     let current = s.current_branch_name().to_string();
     let source_branch = base.to_string();
+    let enabled = can_mutate(s) && !s.status.is_detached;
     row()
         .key("history-compare-merge")
         .w_full()
@@ -639,8 +754,11 @@ fn merge_into_bar(s: &AppState, t: &GitTheme, base: &str) -> El {
                 t,
                 "history-compare-merge-button",
                 format!("Merge {base} into {current}"),
-                true,
+                enabled,
                 move |s: &mut AppState, _tx: &mut Tx| {
+                    if !can_mutate(s) || s.status.is_detached {
+                        return;
+                    }
                     s.merge_preview = None;
                     s.dialog = Dialog::MergeOrRebase {
                         mode: MergeDialogMode::Merge,
@@ -669,8 +787,8 @@ fn commit_matches(commit: &Commit, query: &str) -> bool {
         || commit.sha.starts_with(query)
 }
 
-/// Loads selected commits from the list on screen when any lives outside the branch log that
-/// `select_commit` searches (Compare's Ahead and Behind commits).
+/// Loads selected commits across the visible rows, branch log, and Compare slices when any lives
+/// outside the branch log that `select_commit` searches.
 fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>) {
     if s.fixture_mode || s.selected_commit_shas.is_empty() {
         return;
@@ -682,11 +800,31 @@ fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>) {
     if !any_missing {
         return;
     }
-    let commits: Vec<Commit> = rows
-        .iter()
-        .filter(|commit| s.selected_commit_shas.iter().any(|sha| sha == &commit.sha))
-        .cloned()
-        .collect();
+    let mut commits: Vec<Commit> = Vec::with_capacity(s.selected_commit_shas.len());
+    {
+        let (behind, ahead): (&[Commit], &[Commit]) = match s.compare_data.as_ref() {
+            Some(data) => (&data.behind, &data.ahead),
+            None => (&[], &[]),
+        };
+        for commit in rows
+            .iter()
+            .chain(s.commits.iter())
+            .chain(behind.iter())
+            .chain(ahead.iter())
+        {
+            if s.selected_commit_shas.iter().any(|sha| sha == &commit.sha)
+                && !commits.iter().any(|existing| existing.sha == commit.sha)
+            {
+                commits.push(commit.clone());
+                if commits.len() == s.selected_commit_shas.len() {
+                    break;
+                }
+            }
+        }
+    }
+    if commits.len() != s.selected_commit_shas.len() {
+        s.selected_commit_shas = commits.iter().map(|commit| commit.sha.clone()).collect();
+    }
     if !commits.is_empty()
         && let Some(repo_path) = s.active_repo_path()
     {
@@ -694,8 +832,15 @@ fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>) {
     }
 }
 
+fn can_mutate(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| !r.missing) && s.progress.is_none()
+}
+
 fn is_linear_branch_view(s: &AppState) -> bool {
-    !s.compare_mode && !s.store.prefs.history_all_branches && s.history_search_active.is_none()
+    !s.compare_mode
+        && !s.store.prefs.history_all_branches
+        && s.history_search_active.is_none()
+        && !s.status.is_detached
 }
 
 /// Squash rewrites one unbroken run of the log, so a cmd-clicked selection that skips commits
@@ -730,6 +875,27 @@ fn reorder_is_noop(rows: &[Commit], shas: &[String], gap: usize) -> bool {
             (moved_positions.first(), moved_positions.last()),
             (Some(&first), Some(&last)) if gap >= first && gap <= last + 1
         )
+}
+
+fn is_merge_sha(rows: &[Commit], sha: &str) -> bool {
+    rows.iter()
+        .any(|commit| commit.sha == sha && commit.parent_shas.len() > 1)
+}
+
+fn reorder_hits_merge(rows: &[Commit], shas: &[String], gap: usize) -> bool {
+    let end = gap.min(rows.len());
+    rows[..end]
+        .iter()
+        .any(|commit| commit.parent_shas.len() > 1)
+        || shas.iter().any(|sha| {
+            rows.iter()
+                .position(|commit| &commit.sha == sha)
+                .is_some_and(|pos| {
+                    rows[..=pos]
+                        .iter()
+                        .any(|commit| commit.parent_shas.len() > 1)
+                })
+        })
 }
 
 fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
@@ -1078,7 +1244,11 @@ fn commit_row(
     let press_rows = rows.clone();
     row_el = row_el.on_press(move |s: &mut AppState, tx: &mut Tx| {
         let mods = tx.mods();
+        let prev = s.selected_commit_shas.clone();
         s.select_commit(press_sha.clone(), mods.cmd || mods.ctrl, mods.shift);
+        if s.selected_commit_shas != prev {
+            s.commit_summary_expanded = false;
+        }
         load_visible_commit(s, &press_rows);
     });
 
@@ -1094,6 +1264,9 @@ fn commit_row(
             };
             match drag.phase {
                 Phase::Down => {
+                    if !can_mutate(s) || s.status.is_detached {
+                        return;
+                    }
                     let mut shas: Vec<String> = if s
                         .selected_commit_shas
                         .iter()
@@ -1109,6 +1282,9 @@ fn commit_row(
                     };
                     if shas.is_empty() {
                         shas.push(drag_sha.clone());
+                    }
+                    if shas.iter().any(|sha| is_merge_sha(&drag_rows, sha)) {
+                        return;
                     }
                     let [pointer_x, pointer_y] = drag.window_point();
                     s.drag = DragState::HistoryCommits {
@@ -1131,24 +1307,32 @@ fn commit_row(
                     }) else {
                         return;
                     };
+                    if !can_mutate(s)
+                        || s.status.is_detached
+                        || shas.iter().any(|sha| is_merge_sha(&drag_rows, sha))
+                    {
+                        s.drag = DragState::None;
+                        return;
+                    }
                     let content_y = i as f32 * row_h + drag.y;
                     let position = content_y / row_h;
                     let over = position.floor();
                     let fraction = position - over;
-                    let over_index = over as isize;
+                    let over_idx = usize::try_from(over as isize).ok();
+                    let over_commit = over_idx.and_then(|idx| drag_rows.get(idx));
+                    let in_squash_zone = fraction > 0.25 && fraction < 0.75;
+                    let over_merge = over_commit.is_some_and(|c| c.parent_shas.len() > 1);
                     let count = drag_rows.len();
                     let mut hover_squash_index = None;
                     let mut hover_reorder_before = None;
-                    if over_index >= 0
-                        && (over_index as usize) < count
-                        && let Some(target_commit) = drag_rows.get(over_index as usize)
-                        && fraction > 0.25
-                        && fraction < 0.75
+                    if let Some(target_commit) = over_commit
+                        && in_squash_zone
+                        && !over_merge
                         && !shas.iter().any(|sha| sha == &target_commit.sha)
                     {
-                        hover_squash_index = Some(over_index as usize);
+                        hover_squash_index = over_idx;
                     }
-                    if hover_squash_index.is_none() {
+                    if hover_squash_index.is_none() && !(in_squash_zone && over_merge) {
                         let gap = (position.round() as isize).clamp(0, count as isize) as usize;
                         let merges_into_block = (gap > 0
                             && drag_rows
@@ -1158,7 +1342,10 @@ fn commit_row(
                                 && drag_rows
                                     .get(gap)
                                     .is_some_and(|c| shas.iter().any(|sha| sha == &c.sha)));
-                        if !merges_into_block && !reorder_is_noop(&drag_rows, &shas, gap) {
+                        if !merges_into_block
+                            && !reorder_is_noop(&drag_rows, &shas, gap)
+                            && !reorder_hits_merge(&drag_rows, &shas, gap)
+                        {
                             hover_reorder_before = Some(gap);
                         }
                     }
@@ -1183,7 +1370,11 @@ fn commit_row(
                     else {
                         return;
                     };
-                    if drag.cancelled() {
+                    if drag.cancelled()
+                        || !can_mutate(s)
+                        || s.status.is_detached
+                        || shas.iter().any(|sha| is_merge_sha(&drag_rows, sha))
+                    {
                         return;
                     }
                     if hover_branch_target {
@@ -1195,6 +1386,7 @@ fn commit_row(
                     }
                     if let Some(index) = hover_squash_index {
                         if let Some(target) = drag_rows.get(index)
+                            && target.parent_shas.len() <= 1
                             && !shas.iter().any(|sha| sha == &target.sha)
                         {
                             s.modal_field_1.replace_text(target.summary.clone());
@@ -1207,7 +1399,9 @@ fn commit_row(
                         return;
                     }
                     if let Some(gap) = hover_reorder_before {
-                        if reorder_is_noop(&drag_rows, &shas, gap) {
+                        if reorder_is_noop(&drag_rows, &shas, gap)
+                            || reorder_hits_merge(&drag_rows, &shas, gap)
+                        {
                             return;
                         }
                         if let Some(repo_path) = s.active_repo_path() {
@@ -1243,9 +1437,14 @@ fn commit_row(
             .iter()
             .any(|existing| existing == &menu_sha)
         {
+            let prev = s.selected_commit_shas.clone();
             s.select_commit(menu_sha.clone(), false, false);
+            if s.selected_commit_shas != prev {
+                s.commit_summary_expanded = false;
+            }
         }
         load_visible_commit(s, &menu_rows);
+        let mutable = can_mutate(s);
         let linear_branch_view = is_linear_branch_view(s);
         let head_commit = s.commits.first();
         let head_matches = s
@@ -1260,13 +1459,17 @@ fn commit_row(
         let target_commit = commit_pos
             .and_then(|pos| s.commits.get(pos))
             .or_else(|| menu_rows.iter().find(|c| c.sha == menu_sha));
-        let can_undo =
-            linear_branch_view && head && head_commit.is_some_and(|commit| commit.is_unpushed);
+        let can_amend = mutable && head;
+        let can_undo = mutable
+            && linear_branch_view
+            && head
+            && head_commit.is_some_and(|commit| commit.is_unpushed);
         let has_parent = target_commit.is_some_and(|c| !c.parent_shas.is_empty());
         let is_merge = target_commit.is_some_and(|c| c.parent_shas.len() > 1);
-        let can_reword = linear_branch_view && (!is_merge || head);
-        let can_drop = linear_branch_view && has_parent && (!is_merge || head);
-        let can_revert = !is_merge;
+        let can_reword = mutable && linear_branch_view && (!is_merge || head);
+        let can_drop = mutable && linear_branch_view && has_parent && (!is_merge || head);
+        let can_reset = mutable && linear_branch_view;
+        let can_revert = mutable;
         let fixup_target_sha = if linear_branch_view {
             commit_pos.and_then(|pos| {
                 let c = s.commits.get(pos)?;
@@ -1282,7 +1485,7 @@ fn commit_row(
         } else {
             None
         };
-        let multi = s.selected_commit_shas.len() > 1 && selection_contiguous(s);
+        let multi = mutable && s.selected_commit_shas.len() > 1 && selection_contiguous(s);
         let forge_name = s
             .selected_repo()
             .map(|repo| repo.forge_name())
@@ -1294,7 +1497,7 @@ fn commit_row(
         let selected = s.selected_commit_shas.clone();
         let sha = menu_sha.clone();
         let mut items = vec![
-            menu_item("Amend commit", head, ContextMenuAction::AmendCommit),
+            menu_item("Amend commit", can_amend, ContextMenuAction::AmendCommit),
             menu_item(
                 "Reword Commit…",
                 can_reword,
@@ -1305,7 +1508,7 @@ fn commit_row(
         if let Some(target_sha) = fixup_target_sha {
             items.push(menu_item(
                 "Fixup into Previous Commit",
-                true,
+                mutable,
                 ContextMenuAction::FixupCommit {
                     source_sha: sha.clone(),
                     target_sha,
@@ -1321,17 +1524,17 @@ fn commit_row(
             ContextMenuItem::Separator,
             menu_item(
                 "Reset to commit (mixed)",
-                true,
+                can_reset,
                 ContextMenuAction::ResetCommit(sha.clone(), ResetMode::Mixed),
             ),
             menu_item(
                 "Reset to commit (soft)",
-                true,
+                can_reset,
                 ContextMenuAction::ResetCommit(sha.clone(), ResetMode::Soft),
             ),
             menu_item(
                 "Checkout commit",
-                true,
+                mutable,
                 ContextMenuAction::CheckoutCommit(sha.clone()),
             ),
             ContextMenuItem::Separator,
@@ -1342,7 +1545,7 @@ fn commit_row(
             ),
             menu_item(
                 "Cherry-pick commit",
-                true,
+                mutable,
                 ContextMenuAction::CherryPickCommits(selected),
             ),
             menu_item(
@@ -1353,12 +1556,12 @@ fn commit_row(
             ContextMenuItem::Separator,
             menu_item(
                 "Create branch from commit",
-                true,
+                mutable,
                 ContextMenuAction::CreateBranchFromCommit(sha.clone()),
             ),
             menu_item(
                 "Create tag on commit",
-                true,
+                mutable,
                 ContextMenuAction::CreateTagOnCommit(sha.clone()),
             ),
             ContextMenuItem::Separator,
@@ -1551,6 +1754,8 @@ fn commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> El {
 fn multi_commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> El {
     let count = details.commits.len();
     let contiguous = selection_contiguous(s);
+    let mutable = can_mutate(s);
+    let can_squash = contiguous && mutable && !s.status.is_detached;
     let all_shas: Vec<String> = details
         .commits
         .iter()
@@ -1589,8 +1794,11 @@ fn multi_commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> E
                     t,
                     "history-squash-selected",
                     "Squash",
-                    contiguous,
+                    can_squash,
                     move |s: &mut AppState, _tx: &mut Tx| {
+                        if !can_mutate(s) || s.status.is_detached || !selection_contiguous(s) {
+                            return;
+                        }
                         s.modal_field_1.replace_text(target_summary.clone());
                         s.modal_textarea.clear();
                         s.dialog = Dialog::SquashCommits {
@@ -1603,8 +1811,11 @@ fn multi_commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> E
                     t,
                     "history-cherry-pick-selected",
                     "Cherry-pick",
-                    true,
+                    mutable,
                     move |s: &mut AppState, _tx: &mut Tx| {
+                        if !can_mutate(s) {
+                            return;
+                        }
                         s.dialog = Dialog::CherryPick {
                             shas: cherry_pick_shas.clone(),
                             target_branch: None,
@@ -1917,6 +2128,7 @@ fn commit_file_row(
 ) -> El {
     let path = file.path.clone();
     let menu_path = file.path.clone();
+    let file_deleted = file.status == FileStatusKind::Deleted;
     let change = file.clone();
     let commit_shas = shas.clone();
 
@@ -2012,18 +2224,20 @@ fn commit_file_row(
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
             let file_manager = theme::os_file_manager_name();
             let p = menu_path.clone();
+            let missing = s.selected_repo().is_none_or(|r| r.missing);
+            let can_open = !missing && !file_deleted;
             s.context_menu = Some(ContextMenuState {
                 x: press.x,
                 y: press.y,
                 items: vec![
                     menu_item(
                         "Open in External Editor",
-                        true,
+                        can_open,
                         ContextMenuAction::OpenFileInEditor(p.clone()),
                     ),
                     menu_item(
                         &format!("Show in {file_manager}"),
-                        true,
+                        can_open,
                         ContextMenuAction::RevealFile(p.clone()),
                     ),
                     ContextMenuItem::Separator,
@@ -2040,7 +2254,7 @@ fn commit_file_row(
                     ContextMenuItem::Separator,
                     menu_item(
                         "View File History…",
-                        true,
+                        !missing,
                         ContextMenuAction::ViewFileHistory(p),
                     ),
                 ],

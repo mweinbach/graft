@@ -6,7 +6,7 @@
 //! own `git_core::diff::parse_unified_diff`. In the browser, the worker's twin (`web_git.rs`)
 //! answers every command from this model and changes it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -291,16 +291,62 @@ impl DemoRepo {
         }
     }
 
-    /// The commits reachable from `head`, newest first, as History lists them.
+    /// Orders commits in `nodes` topologically so parents always appear after their children,
+    /// picking the ready commit with the highest `(time, sha)` at each step.
+    fn topo_order(&self, nodes: &HashSet<String>) -> Vec<&DemoCommit> {
+        let mut child_count: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+        for sha in nodes {
+            if let Some(commit) = self.commits.get(sha) {
+                child_count.insert(commit.sha.as_str(), 0);
+            }
+        }
+        for sha in nodes {
+            let Some(commit) = self.commits.get(sha) else {
+                continue;
+            };
+            for parent in &commit.parents {
+                if let Some(count) = child_count.get_mut(parent.as_str()) {
+                    *count += 1;
+                }
+            }
+        }
+        let mut ready: BinaryHeap<(i64, &str)> = child_count
+            .iter()
+            .filter(|&(_, &count)| count == 0)
+            .map(|(&sha, _)| (self.commits[sha].time, sha))
+            .collect();
+        let mut ordered = Vec::with_capacity(child_count.len());
+        while let Some((_, sha)) = ready.pop() {
+            let commit = &self.commits[sha];
+            ordered.push(commit);
+            for parent in &commit.parents {
+                if let Some(count) = child_count.get_mut(parent.as_str()) {
+                    *count -= 1;
+                    if *count == 0 {
+                        let parent = &self.commits[parent.as_str()];
+                        ready.push((parent.time, parent.sha.as_str()));
+                    }
+                }
+            }
+        }
+        if ordered.len() < child_count.len() {
+            let mut remaining: Vec<&DemoCommit> = child_count
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .map(|(sha, _)| &self.commits[sha])
+                .collect();
+            remaining.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.sha.cmp(&a.sha)));
+            ordered.extend(remaining);
+        }
+        ordered
+    }
+
+    /// The commits reachable from `head`, topologically ordered (children before parents), as
+    /// History lists them.
     pub fn log(&self, head: Option<&str>, unpushed: &HashSet<String>) -> Vec<Commit> {
         let Some(head) = head else { return Vec::new() };
-        let mut commits: Vec<&DemoCommit> = self
-            .ancestors(head)
-            .iter()
-            .filter_map(|sha| self.commits.get(sha))
-            .collect();
-        commits.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.sha.cmp(&b.sha)));
-        commits
+        let reachable = self.ancestors(head);
+        self.topo_order(&reachable)
             .into_iter()
             .map(|commit| self.commit(commit, unpushed))
             .collect()
@@ -574,11 +620,36 @@ impl DemoRepo {
 
     /// The trees a History selection compares: the oldest commit's parent and the newest commit.
     pub fn range_trees(&self, shas: &[String]) -> (Tree, Tree) {
-        let mut picked: Vec<&DemoCommit> = shas
+        let selected: HashSet<&str> = shas
             .iter()
-            .filter_map(|sha| self.commits.get(sha))
+            .map(String::as_str)
+            .filter(|sha| self.commits.contains_key(*sha))
             .collect();
-        picked.sort_by_key(|commit| commit.time);
+        let Some(&only) = selected.iter().next() else {
+            return (Tree::new(), Tree::new());
+        };
+        if selected.len() == 1 {
+            let commit = &self.commits[only];
+            return (
+                self.tree_at(commit.parents.first().map(String::as_str)),
+                commit.tree.clone(),
+            );
+        }
+        let mut reachable = HashSet::new();
+        let mut stack: Vec<String> = selected.iter().map(|&sha| sha.to_string()).collect();
+        while let Some(sha) = stack.pop() {
+            if let Some(commit) = self.commits.get(&sha)
+                && reachable.insert(sha)
+            {
+                stack.extend(commit.parents.iter().cloned());
+            }
+        }
+        let mut picked: Vec<&DemoCommit> = self
+            .topo_order(&reachable)
+            .into_iter()
+            .filter(|commit| selected.contains(commit.sha.as_str()))
+            .collect();
+        picked.reverse();
         let (Some(oldest), Some(newest)) = (picked.first(), picked.last()) else {
             return (Tree::new(), Tree::new());
         };

@@ -11,7 +11,7 @@ use crate::git_exec::{self, DEFAULT_TIMEOUT};
 use crate::github_links;
 use crate::history;
 use crate::model::{
-    AppPrefs, CheckRun, CheckStatus, Commit, CommitRequest, ConflictResolution,
+    AppPrefs, BranchKind, CheckRun, CheckStatus, Commit, CommitRequest, ConflictResolution,
     DEFAULT_OPENCODE_MODEL, DiffLineKind, FileChange, FileDiffKind, FileStatusKind, ForgeKind,
     GitAccount, GitError, LineSelection, PullRequest, RepoHost, RepoOperationState, Repository,
     StashEntry,
@@ -2051,4 +2051,562 @@ fn history_short_sha_search_respects_branch_scope_and_origin_url_trims() {
         remote_ops::get_origin_url(repo.path()).as_deref(),
         Some("https://github.com/org/second.git")
     );
+}
+
+#[test]
+fn count_conflict_markers_rejects_escapes_symlinks_and_counts_regular() {
+    let mut repo = TempRepo::new("count-markers");
+    let outside_dir = repo.sibling_path("count-markers-outside");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("outside.txt");
+    let conflicted = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> side\nmid\n<<<<<<< HEAD\nc\n=======\nd\n>>>>>>> side\n";
+    fs::write(&outside_file, conflicted).expect("write outside file");
+
+    let outside_dir_name = outside_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf8 outside dir name")
+        .to_string();
+    let rel_escape = format!("../{outside_dir_name}/outside.txt");
+    let abs_outside = outside_file.to_str().expect("utf8 outside file path");
+
+    assert_eq!(status::count_conflict_markers(repo.path(), ".."), 0);
+    assert_eq!(status::count_conflict_markers(repo.path(), &rel_escape), 0);
+    assert_eq!(status::count_conflict_markers(repo.path(), abs_outside), 0);
+
+    #[cfg(unix)]
+    {
+        let link = repo.path().join("link.txt");
+        std::os::unix::fs::symlink(&outside_file, &link).expect("create symlink");
+        assert_eq!(status::count_conflict_markers(repo.path(), "link.txt"), 0);
+    }
+
+    repo.write("regular.txt", conflicted);
+    assert_eq!(
+        status::count_conflict_markers(repo.path(), "regular.txt"),
+        2
+    );
+}
+
+#[test]
+fn redact_args_redacts_git_config_sensitive_value() {
+    assert_eq!(
+        git_exec::arg_list(&[
+            "config",
+            "--global",
+            "--",
+            "github.token",
+            "ghp_secretvalue123",
+        ]),
+        ["config", "--global", "--", "<redacted>", "<redacted>"]
+    );
+    assert_eq!(
+        git_exec::arg_list(&[
+            "config",
+            "--local",
+            "http.extraHeader",
+            "Authorization: Bearer secret",
+        ]),
+        ["config", "--local", "<redacted>", "<redacted>"]
+    );
+    assert_eq!(
+        git_exec::arg_list(&["config", "--get", "--", "user.name"]),
+        ["config", "--get", "--", "user.name"]
+    );
+}
+
+#[test]
+fn redact_text_scrubs_query_basic_forge_tokens_and_borrows_prose() {
+    assert_eq!(
+        git_exec::redact_text("https://example.com/api?token=sec1&access_token=sec2&keep=1"),
+        "https://example.com/api?token=<redacted>&access_token=<redacted>&keep=1"
+    );
+    assert_eq!(
+        git_exec::redact_text("auth: Basic dXNlcjpwYXNz retry"),
+        "auth: Basic <redacted> retry"
+    );
+    assert_eq!(
+        git_exec::redact_text("tokens ghp_1234567890abcd and oit_abcdefghijkl"),
+        "tokens <redacted> and <redacted>"
+    );
+    for prose in [
+        "basic git usage",
+        "basic authentication failed",
+        "Basic validation",
+    ] {
+        let redacted = git_exec::redact_text(prose);
+        assert!(
+            matches!(redacted, Cow::Borrowed(s) if s == prose),
+            "expected borrowed prose for {prose:?}, got {redacted:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_github_remote_uppercase_ipv6_and_file_scheme() {
+    assert_eq!(
+        git_exec::parse_github_remote("HTTPS://github.com/o/r.git"),
+        RepoHost::GitHub {
+            owner: "o".to_string(),
+            name: "r".to_string(),
+            enterprise_host: None,
+        }
+    );
+    assert_eq!(
+        git_exec::parse_github_remote("https://[::1]:8443/o/r.git"),
+        RepoHost::GitHub {
+            owner: "o".to_string(),
+            name: "r".to_string(),
+            enterprise_host: Some("[::1]".to_string()),
+        }
+    );
+    assert_eq!(
+        git_exec::parse_github_remote("file:///tmp/a@b:o/r"),
+        RepoHost::Other
+    );
+    assert_eq!(
+        git_exec::parse_github_remote("https://[::1]bad/o/r.git"),
+        RepoHost::Other
+    );
+}
+
+#[test]
+fn parse_git_progress_line_rejects_out_of_range_percentage() {
+    for line in [
+        "Receiving objects: 250% (25/10)",
+        "Receiving objects: 101% (101/100)",
+    ] {
+        let parsed = git_exec::parse_git_progress_line(line);
+        assert!(
+            matches!(parsed, Some((_, None))),
+            "expected indeterminate line for {line:?}, got {parsed:?}"
+        );
+    }
+    assert_eq!(
+        git_exec::parse_git_progress_line("Receiving objects: -5% (1/10)"),
+        None
+    );
+}
+
+#[test]
+fn build_partial_patch_invert_deleted_and_rejects_multi_section() {
+    let del_raw = "\
+diff --git a/gone.sh b/gone.sh
+deleted file mode 100755
+--- a/gone.sh
++++ /dev/null
+@@ -1,2 +0,0 @@
+-#!/bin/sh
+-echo bye
+";
+    let del_diff = diff::parse_unified_diff(del_raw, "gone.sh", None, FileStatusKind::Deleted);
+    let restored = diff::build_partial_patch(&del_diff, &LineSelection::All, true)
+        .expect("inverted deleted patch");
+    assert!(
+        restored.contains("new file mode 100755\n"),
+        "got:\n{restored}"
+    );
+    assert!(restored.contains("--- /dev/null\n"), "got:\n{restored}");
+    assert!(restored.contains("+++ b/gone.sh\n"), "got:\n{restored}");
+    assert!(
+        restored.contains("+#!/bin/sh\n+echo bye\n"),
+        "got:\n{restored}"
+    );
+
+    let multi_raw = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1 +1 @@
+-a
++b
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1 @@
+-c
++d
+";
+    let multi_diff = diff::parse_unified_diff(multi_raw, "one.txt", None, FileStatusKind::Modified);
+    assert_eq!(
+        diff::build_partial_patch(&multi_diff, &LineSelection::All, false),
+        None
+    );
+}
+
+#[test]
+fn build_partial_patch_escapes_control_chars_in_path() {
+    let path = "dir/bell\x07bs\x08ctrl\x01.txt";
+    let raw = "\
+diff --git a/f.txt b/f.txt
+--- a/f.txt
++++ b/f.txt
+@@ -1 +1 @@
+-old
++new
+";
+    let parsed = diff::parse_unified_diff(raw, path, None, FileStatusKind::Modified);
+    let patch =
+        diff::build_partial_patch(&parsed, &LineSelection::All, false).expect("escaped patch");
+    let expected_a = "\"a/dir/bell\\abs\\bctrl\\001.txt\"";
+    let expected_b = "\"b/dir/bell\\abs\\bctrl\\001.txt\"";
+    assert!(
+        patch.contains(&format!("diff --git {expected_a} {expected_b}\n")),
+        "got:\n{patch}"
+    );
+    assert!(
+        patch.contains(&format!("--- {expected_a}\n")),
+        "got:\n{patch}"
+    );
+    assert!(
+        patch.contains(&format!("+++ {expected_b}\n")),
+        "got:\n{patch}"
+    );
+}
+
+#[test]
+fn create_commit_partial_staged_new_file() {
+    let repo = TempRepo::new("partial-staged-new");
+    repo.write("base.txt", "base\n");
+    repo.git(&["add", "base.txt"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    repo.write("new.txt", "line1\nline2\nline3\n");
+    repo.git(&["add", "new.txt"]);
+
+    let st = status::read_status(repo.path()).expect("read status");
+    let mut file = st
+        .files
+        .into_iter()
+        .find(|f| f.path == "new.txt")
+        .expect("new.txt in status");
+    assert_eq!(file.status, FileStatusKind::New);
+
+    let file_diff = diff::read_working_tree_diff(repo.path(), &file, false, 3, true)
+        .expect("read working tree diff");
+    let first = *file_diff
+        .diffable_line_indices()
+        .first()
+        .expect("at least one diffable line");
+    file.selection = LineSelection::Partial(BTreeSet::from([first]));
+
+    commit_ops::create_commit(
+        repo.path(),
+        &CommitRequest {
+            summary: "commit first line".to_string(),
+            description: String::new(),
+            co_authors: Vec::new(),
+            amend: false,
+            files: vec![file],
+        },
+    )
+    .expect("partial commit of staged new file");
+
+    assert_eq!(repo.git(&["show", "HEAD:new.txt"]), "line1");
+    assert_eq!(repo.read("new.txt"), "line1\nline2\nline3\n");
+}
+
+#[test]
+fn discard_files_removes_staged_new_on_unborn_repo() {
+    let repo = TempRepo::new("discard-unborn-new");
+    repo.write("first.txt", "hello\n");
+    repo.git(&["add", "first.txt"]);
+
+    let st = status::read_status(repo.path()).expect("read unborn status");
+    assert!(st.is_unborn);
+    let file = st
+        .files
+        .into_iter()
+        .find(|f| f.path == "first.txt")
+        .expect("first.txt in status");
+    assert_eq!(file.status, FileStatusKind::New);
+
+    commit_ops::discard_files(repo.path(), &[file], true).expect("discard staged new file");
+
+    assert!(!repo.path().join("first.txt").exists());
+    assert!(repo.git(&["ls-files"]).is_empty());
+    let after = status::read_status(repo.path()).expect("read status after discard");
+    assert!(
+        after.files.is_empty(),
+        "expected empty status, got {:?}",
+        after.files
+    );
+}
+
+#[test]
+fn squash_and_reword_reject_merge_range_and_blank_summary() {
+    let repo = TempRepo::new("squash-reword-merge");
+    repo.write("base.txt", "base\n");
+    repo.git(&["add", "base.txt"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    branch_ops::create_branch(repo.path(), "side", None).expect("create side");
+    repo.write("side.txt", "side\n");
+    repo.git(&["add", "side.txt"]);
+    repo.git(&["commit", "-m", "side"]);
+
+    repo.git(&["checkout", "main"]);
+    repo.write("main.txt", "main\n");
+    repo.git(&["add", "main.txt"]);
+    repo.git(&["commit", "-m", "main"]);
+    let main_sha = repo.git(&["rev-parse", "HEAD"]);
+
+    repo.git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+    repo.write("after.txt", "after\n");
+    repo.git(&["add", "after.txt"]);
+    repo.git(&["commit", "-m", "after"]);
+    let after_sha = repo.git(&["rev-parse", "HEAD"]);
+
+    let blank_err = commit_ops::squash_commits(
+        repo.path(),
+        &main_sha,
+        std::slice::from_ref(&after_sha),
+        "   ",
+        "",
+    )
+    .expect_err("blank summary must be rejected");
+    assert!(
+        matches!(blank_err, GitError::InvalidInput(_)),
+        "expected InvalidInput, got {blank_err:?}"
+    );
+
+    let merge_squash_err = commit_ops::squash_commits(
+        repo.path(),
+        &main_sha,
+        std::slice::from_ref(&after_sha),
+        "combined",
+        "",
+    )
+    .expect_err("squash across merge must be rejected");
+    assert!(
+        matches!(merge_squash_err, GitError::InvalidInput(_)),
+        "expected InvalidInput, got {merge_squash_err:?}"
+    );
+
+    let reword_err = commit_ops::reword_commit(repo.path(), &main_sha, "reworded", "")
+        .expect_err("reword across merge must be rejected");
+    assert!(
+        matches!(reword_err, GitError::InvalidInput(_)),
+        "expected InvalidInput, got {reword_err:?}"
+    );
+
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), after_sha);
+}
+
+#[test]
+fn revert_commit_reverts_merge_with_mainline_1() {
+    let repo = TempRepo::new("revert-merge");
+    repo.write("main.txt", "main\n");
+    repo.git(&["add", "main.txt"]);
+    repo.git(&["commit", "-m", "main"]);
+
+    branch_ops::create_branch(repo.path(), "side", None).expect("create side");
+    repo.write("side.txt", "side\n");
+    repo.git(&["add", "side.txt"]);
+    repo.git(&["commit", "-m", "side"]);
+
+    repo.git(&["checkout", "main"]);
+    repo.git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+    let merge_sha = repo.git(&["rev-parse", "HEAD"]);
+
+    commit_ops::revert_commit(repo.path(), &merge_sha).expect("revert merge commit");
+
+    assert!(!repo.path().join("side.txt").exists());
+    assert!(repo.path().join("main.txt").exists());
+    let subject = repo.git(&["log", "-1", "--format=%s"]);
+    assert!(
+        subject.starts_with("Revert "),
+        "unexpected revert subject: {subject:?}"
+    );
+}
+
+#[test]
+fn delete_branch_remote_rejects_local_dot_and_current_branch() {
+    let repo = TempRepo::new("delete-branch-remote");
+    repo.write("file.txt", "init\n");
+    repo.git(&["add", "file.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    branch_ops::create_branch(repo.path(), "topic", None).expect("create topic");
+    repo.git(&["checkout", "main"]);
+    repo.git(&["config", "branch.topic.remote", "."]);
+    repo.git(&["config", "branch.topic.merge", "refs/heads/main"]);
+    repo.git(&["config", "branch.main.remote", "origin"]);
+    repo.git(&["config", "branch.main.merge", "refs/heads/main"]);
+
+    let dot_err = branch_ops::delete_branch(repo.path(), "topic", false, true)
+        .expect_err("local dot remote must be rejected");
+    assert!(
+        matches!(&dot_err, GitError::InvalidInput(msg) if msg.contains("does not track a remote branch")),
+        "unexpected error for topic: {dot_err:?}"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "--verify", "refs/heads/topic"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+
+    let head_err = branch_ops::delete_branch(repo.path(), "main", false, true)
+        .expect_err("checked-out branch must be rejected");
+    assert!(
+        matches!(&head_err, GitError::InvalidInput(msg) if msg.contains("currently checked-out branch")),
+        "unexpected error for main: {head_err:?}"
+    );
+}
+
+#[test]
+fn resolve_conflict_both_ignores_non_markers_and_side_handles_au_ua() {
+    // Part A: `ConflictResolution::Both` preserves 8-char `<<<<<<<<` and `>>>>>>>foo`.
+    let repo = TempRepo::new("resolve-conflict-non-markers");
+    let content = "\
+before
+<<<<<<< HEAD
+ours line
+<<<<<<<<
+=======
+>>>>>>>foo
+theirs line
+>>>>>>> side
+after
+";
+    repo.write("conflict.txt", content);
+    branch_ops::resolve_conflict_with(repo.path(), "conflict.txt", ConflictResolution::Both)
+        .expect("resolve both");
+    assert_eq!(
+        repo.read("conflict.txt"),
+        "before\nours line\n<<<<<<<<\n>>>>>>>foo\ntheirs line\nafter\n"
+    );
+
+    // Part B: rename/rename (1to2) produces `AU` (`ours.txt`) and `UA` (`theirs.txt`).
+    let setup_au_ua = |name: &str| {
+        let r = TempRepo::new(name);
+        r.write("orig.txt", "line1\nline2\nline3\n");
+        r.git(&["add", "orig.txt"]);
+        r.git(&["commit", "-m", "base"]);
+
+        branch_ops::create_branch(r.path(), "side", None).expect("create side");
+        r.git(&["mv", "orig.txt", "theirs.txt"]);
+        r.git(&["commit", "-m", "rename to theirs"]);
+
+        r.git(&["checkout", "main"]);
+        r.git(&["mv", "orig.txt", "ours.txt"]);
+        r.git(&["commit", "-m", "rename to ours"]);
+
+        let merge_err =
+            branch_ops::merge_branch(r.path(), "side", false).expect_err("expected conflict");
+        assert!(
+            matches!(merge_err, GitError::Conflict { .. }),
+            "expected Conflict, got {merge_err:?}"
+        );
+        let porcelain = r.git(&["status", "--porcelain=v1"]);
+        assert!(porcelain.contains("AU ours.txt"), "got:\n{porcelain}");
+        assert!(porcelain.contains("UA theirs.txt"), "got:\n{porcelain}");
+        r
+    };
+
+    let remove_repo = setup_au_ua("resolve-au-ua-remove");
+    branch_ops::resolve_conflict_side(remove_repo.path(), "ours.txt", true)
+        .expect("remove AU with theirs");
+    assert!(!remove_repo.path().join("ours.txt").exists());
+    branch_ops::resolve_conflict_side(remove_repo.path(), "theirs.txt", false)
+        .expect("remove UA with ours");
+    assert!(!remove_repo.path().join("theirs.txt").exists());
+    let unmerged = remove_repo.git(&["ls-files", "-u", "--", "ours.txt", "theirs.txt"]);
+    assert!(unmerged.is_empty(), "expected resolved, got:\n{unmerged}");
+
+    let keep_repo = setup_au_ua("resolve-au-ua-keep");
+    branch_ops::resolve_conflict_side(keep_repo.path(), "ours.txt", false)
+        .expect("keep AU with ours");
+    assert_eq!(keep_repo.read("ours.txt"), "line1\nline2\nline3\n");
+    branch_ops::resolve_conflict_side(keep_repo.path(), "theirs.txt", true)
+        .expect("keep UA with theirs");
+    assert_eq!(keep_repo.read("theirs.txt"), "line1\nline2\nline3\n");
+    let unmerged = keep_repo.git(&["ls-files", "-u", "--", "ours.txt", "theirs.txt"]);
+    assert!(unmerged.is_empty(), "expected resolved, got:\n{unmerged}");
+}
+
+#[test]
+fn github_links_api_v3_encode_segment_and_lockfile_case() {
+    assert_eq!(
+        github_links::web_repo_url("acme", "widget", Some("https://ghe.example.com/api/v3/")),
+        "https://ghe.example.com/acme/widget"
+    );
+    assert_eq!(
+        github_links::web_repo_url("acme", "widget", Some("https://ghe.example.com/API/V3")),
+        "https://ghe.example.com/acme/widget"
+    );
+
+    for bad in ["", ".", ".."] {
+        let err = github_links::encode_path_segment(bad)
+            .expect_err("invalid path segment must be rejected");
+        assert!(
+            matches!(err, GitError::InvalidInput(_)),
+            "expected InvalidInput for {bad:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        github_links::encode_path_segment("a/b?c#d").expect("encode segment"),
+        "a%2Fb%3Fc%23d"
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert!(crate::opencode::is_lockfile("CARGO.LOCK"));
+        assert!(crate::opencode::is_lockfile("sub/cargo.lock"));
+        assert!(crate::opencode::is_lockfile("win\\CARGO.LOCK"));
+    }
+}
+
+#[test]
+fn list_branches_parses_1f_delimiter_symref_and_tab_author() {
+    let repo = TempRepo::new("list-branches-1f");
+    repo.write("init.txt", "init\n");
+    repo.git(&["add", "init.txt"]);
+    git_exec::run_git_with_stdin_env(
+        repo.path(),
+        &["commit", "-m", "initial"],
+        None,
+        &[("GIT_AUTHOR_NAME", "Jane\tDoe")],
+        DEFAULT_TIMEOUT,
+    )
+    .expect("commit with tab author");
+
+    repo.git(&["branch", "foo/HEAD"]);
+    let head_sha = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &head_sha]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+
+    let branches = branch_ops::list_branches(repo.path(), "main").expect("list branches");
+
+    let main = branches
+        .iter()
+        .find(|b| b.name == "main" && b.kind == BranchKind::Local)
+        .expect("local main branch present");
+    assert!(main.is_head);
+    assert!(main.is_default);
+    assert_eq!(main.tip_author, "Jane\tDoe");
+
+    let foo_head = branches
+        .iter()
+        .find(|b| b.name == "foo/HEAD" && b.kind == BranchKind::Local)
+        .expect("local foo/HEAD branch preserved");
+    assert!(!foo_head.is_head);
+    assert!(!foo_head.is_default);
+
+    assert!(
+        branches
+            .iter()
+            .any(|b| b.name == "origin/main" && b.kind == BranchKind::Remote),
+        "remote origin/main missing from {branches:?}"
+    );
+    assert!(
+        !branches.iter().any(|b| {
+            b.kind == BranchKind::Remote && (b.name == "origin/HEAD" || b.name == "origin")
+        }),
+        "remote symref origin/HEAD must be excluded: {branches:?}"
+    );
+    assert_eq!(branches.len(), 3, "unexpected branches: {branches:?}");
 }

@@ -106,18 +106,20 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             shortcut: if mac { &["⌘", "P"] } else { &["Ctrl", "P"] },
             button: "Push origin".into(),
             primary: true,
-            enabled: true,
+            enabled: has_local_repo
+                && s.progress.is_none()
+                && !s.status.is_detached
+                && !s.status.is_unborn,
             action: Box::new(|s: &mut AppState| {
-                if let Some(repo_path) = s.active_repo_path() {
-                    let branch = s.current_branch_name().to_string();
-                    let set_upstream = s.status.upstream.is_none();
-                    s.send_bg(BgCommand::Push {
-                        repo_path,
-                        branch,
-                        set_upstream,
-                        force_with_lease: false,
-                    });
+                if s.progress.is_some()
+                    || s.selected_repo().is_none_or(|r| r.missing)
+                    || s.status.is_detached
+                    || s.status.is_unborn
+                    || s.status.current_branch.is_none()
+                {
+                    return;
                 }
+                crate::toolbar::push_or_publish(s);
             }),
         });
     }
@@ -348,9 +350,7 @@ fn suggestion_row(t: &GitTheme, item: Suggestion, divider: bool) -> El {
                         .border_sides([0.0, 0.0, 1.0, 0.0], t.link)
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut AppState| {
-                            s.dialog = crate::state::Dialog::Preferences {
-                                tab: crate::state::SettingsTab::Integrations,
-                            };
+                            s.open_preferences(crate::state::SettingsTab::Integrations);
                         }),
                 );
             text_col = text_col.child(desc_row);
@@ -455,6 +455,18 @@ fn changed_files_header(s: &AppState, t: &GitTheme) -> El {
                 .fill(t.border)
                 .opacity(0.75)
                 .child(icon(&icons::CHECK, 10.0).color(Color::WHITE))
+        } else if visible == 0 {
+            el().key("changes-select-all")
+                .size(20.0, 20.0)
+                .center()
+                .opacity(0.5)
+                .disabled(true)
+                .child(
+                    el().size(14.0, 14.0)
+                        .radius(RADIUS_SM)
+                        .fill(t.raised_bg)
+                        .border(1.0, t.border_contrast),
+                )
         } else {
             theme::checkbox(
                 t,
@@ -1127,7 +1139,7 @@ fn bar_toggle(
 
 /// Commit from the composer once it is ready (Enter in the Summary, Cmd/Ctrl+Enter anywhere).
 fn submit_commit(s: &mut AppState) {
-    if s.can_commit() {
+    if s.can_commit() && !s.commit_in_flight && s.selected_repo().is_some_and(|r| !r.missing) {
         s.trigger_commit();
     }
 }
@@ -1144,8 +1156,14 @@ fn head_commit_for_amend(s: &AppState) -> Option<(String, String)> {
 }
 
 fn disable_amend(s: &mut AppState) {
+    if s.commit_in_flight || s.undo_in_flight || s.selected_repo().is_none_or(|r| r.missing) {
+        return;
+    }
     s.amend_mode = false;
     s.commit_error = None;
+    s.generating_commit_message = false;
+    s.commit_msg_snapshot = None;
+    s.pending_commit_msg_seq.set(0);
     if let Some((summary, body)) = head_commit_for_amend(s)
         && s.commit_summary.text == summary
         && s.commit_description.text == body
@@ -1158,6 +1176,9 @@ fn disable_amend(s: &mut AppState) {
 /// Flip Amend, first filling an empty composer from `HEAD`, and clearing the composer when
 /// toggled back off only if it still matches the prefilled `HEAD` commit message.
 pub(crate) fn toggle_amend(s: &mut AppState) {
+    if s.commit_in_flight || s.undo_in_flight || s.selected_repo().is_none_or(|r| r.missing) {
+        return;
+    }
     if s.amend_mode {
         disable_amend(s);
         return;
@@ -1167,6 +1188,9 @@ pub(crate) fn toggle_amend(s: &mut AppState) {
     }
     s.amend_mode = true;
     s.commit_error = None;
+    s.generating_commit_message = false;
+    s.commit_msg_snapshot = None;
+    s.pending_commit_msg_seq.set(0);
     if s.commit_summary.text.trim().is_empty()
         && s.commit_description.text.trim().is_empty()
         && let Some((summary, body)) = head_commit_for_amend(s)
@@ -1241,7 +1265,15 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
         composer = composer.child(theme::floating(t, suggestions));
     }
 
+    let has_local = s.selected_repo().is_some_and(|r| !r.missing);
+    let can_change_amend = !s.commit_in_flight && !s.undo_in_flight && has_local;
     if s.amend_mode {
+        let mut cancel = text("Cancel").font(FONT_SM_SEMIBOLD).color(t.link);
+        if can_change_amend {
+            cancel = cancel.cursor(Cursor::Pointer).on_press(disable_amend);
+        } else {
+            cancel = cancel.opacity(0.45);
+        }
         composer = composer.child(
             row()
                 .key("amend-notice")
@@ -1262,13 +1294,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(
-                    text("Cancel")
-                        .font(FONT_SM_SEMIBOLD)
-                        .color(t.link)
-                        .cursor(Cursor::Pointer)
-                        .on_press(disable_amend),
-                ),
+                .child(cancel),
         );
     }
 
@@ -1359,7 +1385,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             .fill(t.box_alt_bg)
             .child(icon(&icons::SYNC, 12.0).color(t.text_muted))
             .child(text("Generating…").font(FONT_XS).color(t.text_muted))
-    } else if s.selected_file_count() > 0 {
+    } else if s.selected_file_count() > 0 && !s.commit_in_flight && has_local {
         row()
             .key("generate-commit-message")
             .role("button")
@@ -1372,7 +1398,11 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             .press_fill(t.hover_overlay.mix(t.text, 0.08))
             .hover_motion(HOVER_IN, HOVER_OUT)
             .hover_group()
-            .on_press(|s: &mut AppState| s.trigger_generate_commit_message())
+            .on_press(|s: &mut AppState| {
+                if !s.commit_in_flight && s.selected_repo().is_some_and(|r| !r.missing) {
+                    s.trigger_generate_commit_message();
+                }
+            })
             .child(
                 icon(&icons::SPARKLE, 13.0)
                     .color(t.text_secondary)
@@ -1389,7 +1419,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             .opacity(0.4)
             .child(icon(&icons::SPARKLE, 13.0).color(t.text_secondary))
     };
-    let can_amend = !s.status.is_unborn && s.status.head_sha.is_some();
+    let can_amend = !s.status.is_unborn && s.status.head_sha.is_some() && can_change_amend;
     let action_bar = row()
         .w_full()
         .gap(2.0)
@@ -1428,7 +1458,13 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
         // Cmd/Ctrl+Enter in the description commits instead of breaking the line.
         .on_key_preview(|s: &mut AppState, key: &KeyEvent, _tx: &mut Tx| {
             s.autocomplete_in_description = true;
-            if key.key == Key::Enter && (key.mods.cmd || key.mods.ctrl) {
+            let primary = key.mods.cmd || (!cfg!(target_os = "macos") && key.mods.ctrl);
+            let foreign = if cfg!(target_os = "macos") {
+                key.mods.ctrl || key.mods.alt
+            } else {
+                key.mods.cmd || key.mods.alt
+            };
+            if key.key == Key::Enter && primary && !foreign && !key.mods.shift {
                 submit_commit(s);
                 return true;
             }
@@ -1594,7 +1630,9 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
 
     let total = s.status.files.len();
     let selected = s.selected_file_count();
-    let label = if s.amend_mode {
+    let label = if s.commit_in_flight {
+        "Committing…".to_string()
+    } else if s.amend_mode {
         "Amend last commit".to_string()
     } else if selected > 0 && selected < total {
         format!(
@@ -1610,9 +1648,9 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             t,
             "commit-button",
             label,
-            s.can_commit(),
+            s.can_commit() && !s.commit_in_flight && has_local,
             |s: &mut AppState, _tx: &mut Tx| {
-                s.trigger_commit();
+                submit_commit(s);
             },
         )
         .w_full()
@@ -1703,7 +1741,10 @@ fn undo_commit_banner(s: &AppState, info: &UndoCommitInfo, t: &GitTheme) -> El {
             t,
             "undo-commit",
             "Undo",
-            !s.undo_in_flight && s.progress.is_none(),
+            !s.undo_in_flight
+                && !s.commit_in_flight
+                && s.progress.is_none()
+                && s.selected_repo().is_some_and(|r| !r.missing),
             |s: &mut AppState, _tx: &mut Tx| {
                 s.execute_context_action(ContextMenuAction::UndoCommit);
             },
@@ -1712,17 +1753,19 @@ fn undo_commit_banner(s: &AppState, info: &UndoCommitInfo, t: &GitTheme) -> El {
 
 fn header_menu(s: &AppState) -> Vec<ContextMenuItem> {
     let any = !s.status.files.is_empty();
+    let has_local = s.selected_repo().is_some_and(|r| !r.missing);
+    let idle = s.progress.is_none();
     vec![
         menu_item(
             "Stash All Changes",
             false,
-            any,
+            has_local && idle && !s.stash_in_flight && any,
             ContextMenuAction::StashAllChanges,
         ),
         menu_item(
             "Discard All Changes…",
             true,
-            any,
+            has_local && idle && any,
             ContextMenuAction::DiscardAllChanges,
         ),
         ContextMenuItem::Separator,
@@ -1753,7 +1796,10 @@ fn multi_file_menu(s: &AppState) -> Vec<ContextMenuItem> {
         .cloned()
         .collect();
     let count = paths.len();
-    let enabled = !paths.is_empty();
+    let any = !s.status.files.is_empty();
+    let has_local = s.selected_repo().is_some_and(|r| !r.missing);
+    let idle = s.progress.is_none();
+    let enabled = has_local && idle && !paths.is_empty();
     vec![
         menu_item(
             &format!(
@@ -1768,20 +1814,20 @@ fn multi_file_menu(s: &AppState) -> Vec<ContextMenuItem> {
         menu_item(
             "Stash All Changes",
             false,
-            true,
+            has_local && idle && !s.stash_in_flight && any,
             ContextMenuAction::StashAllChanges,
         ),
         ContextMenuItem::Separator,
         menu_item(
             "Include All Files",
             false,
-            true,
+            any,
             ContextMenuAction::IncludeAllFiles,
         ),
         menu_item(
             "Exclude All Files",
             false,
-            true,
+            any,
             ContextMenuAction::ExcludeAllFiles,
         ),
     ]
@@ -1794,17 +1840,20 @@ fn file_menu(s: &AppState, path: &str) -> Vec<ContextMenuItem> {
         .iter()
         .find(|f| f.path == path)
         .map(|f| f.status);
+    let has_local = s.selected_repo().is_some_and(|r| !r.missing);
+    let idle = s.progress.is_none();
+    let exists_on_disk = has_local && status.is_some_and(|st| st != FileStatusKind::Deleted);
     let mut items = vec![
         menu_item(
             "Open in External Editor",
             false,
-            true,
+            exists_on_disk,
             ContextMenuAction::OpenFileInEditor(path.to_string()),
         ),
         menu_item(
             &format!("Show in {}", theme::os_file_manager_name()),
             false,
-            true,
+            exists_on_disk,
             ContextMenuAction::RevealFile(path.to_string()),
         ),
         ContextMenuItem::Separator,
@@ -1824,7 +1873,7 @@ fn file_menu(s: &AppState, path: &str) -> Vec<ContextMenuItem> {
         menu_item(
             "View File History…",
             false,
-            true,
+            has_local,
             ContextMenuAction::ViewFileHistory(path.to_string()),
         ),
     ];
@@ -1833,14 +1882,14 @@ fn file_menu(s: &AppState, path: &str) -> Vec<ContextMenuItem> {
         items.push(menu_item(
             "Ignore File",
             false,
-            true,
+            has_local && idle,
             ContextMenuAction::IgnoreFile(path.to_string()),
         ));
         if let Some(extension) = file_extension(path) {
             items.push(menu_item(
                 "Ignore Extension",
                 false,
-                true,
+                has_local && idle,
                 ContextMenuAction::IgnoreExtension(extension),
             ));
         }
@@ -1849,7 +1898,7 @@ fn file_menu(s: &AppState, path: &str) -> Vec<ContextMenuItem> {
     items.push(menu_item(
         "Discard Changes…",
         true,
-        true,
+        has_local && idle,
         ContextMenuAction::DiscardFile(path.to_string()),
     ));
     items
@@ -1994,6 +2043,9 @@ fn add_co_author(s: &mut AppState) {
 }
 
 fn open_stash(s: &mut AppState) {
+    if s.stash_in_flight || s.selected_repo().is_none_or(|r| r.missing) {
+        return;
+    }
     let Some(stash) = crate::diff_view::viewed_stash(s).cloned() else {
         return;
     };
@@ -2006,6 +2058,8 @@ fn open_stash(s: &mut AppState) {
     {
         s.active_stash_index = pos;
     }
+    s.active_diff = None;
+    s.diff_revision = s.diff_revision.wrapping_add(1);
     if !stash.files_loaded {
         s.active_stash_file = None;
         if !s.fixture_mode
@@ -2041,10 +2095,16 @@ fn toggle_stash(s: &mut AppState) {
         open_stash(s);
         return;
     }
-    s.viewing_stash = false;
     s.active_stash_file = None;
+    s.active_diff = None;
+    if !s.fixture_mode {
+        s.diff_revision = s.diff_revision.wrapping_add(1);
+    }
     if let Some(path) = s.active_change_path.clone() {
+        // Leave `viewing_stash` set so `select_change_file` sees `switched == true` and reloads.
         s.select_change_file(path);
+    } else {
+        s.viewing_stash = false;
     }
 }
 

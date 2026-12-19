@@ -21,6 +21,99 @@ use crate::theme::{
 };
 
 const GITHUB_API: &str = "https://api.github.com";
+const INVALID_REMOTE_URL_MSG: &str =
+    "Remote URL cannot start with '-' or contain whitespace or control characters.";
+
+fn can_edit_repo(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| !r.missing) && s.progress.is_none()
+}
+
+fn is_valid_remote_url(url: &str) -> bool {
+    !url.starts_with('-') && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn has_line_break(value: &str) -> bool {
+    value.contains(['\r', '\n'])
+}
+
+fn extract_endpoint_host(endpoint: &str) -> Option<&str> {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some(inner) = host_port.strip_prefix('[') {
+        let end = inner.find(']')?;
+        let after = &inner[end + 1..];
+        if end == 0 || (!after.is_empty() && !after.starts_with(':')) {
+            return None;
+        }
+        Some(&host_port[..=end + 1])
+    } else {
+        let host = host_port.split(':').next()?;
+        (!host.is_empty()).then_some(host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// Normalize a Preferences → Accounts server endpoint, returning `(endpoint, is_enterprise)`.
+fn normalize_auth_endpoint(typed: &str) -> std::result::Result<(String, bool), &'static str> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok((GITHUB_API.to_string(), false));
+    }
+    let raw = if typed.contains("://") {
+        typed.trim_end_matches('/').to_string()
+    } else {
+        format!("https://{}", typed.trim_end_matches('/'))
+    };
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err("Server URL must use https://");
+    };
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("Server URL must use https://");
+    }
+    let endpoint = format!("{}://{rest}", scheme.to_ascii_lowercase());
+    let Some(host) = extract_endpoint_host(&endpoint) else {
+        return Err("Server URL must use https://");
+    };
+    let scheme_ok = scheme.eq_ignore_ascii_case("https")
+        || (scheme.eq_ignore_ascii_case("http") && is_loopback_host(host));
+    if !scheme_ok {
+        return Err("Server URL must use https://");
+    }
+    let is_enterprise =
+        !endpoint.eq_ignore_ascii_case(GITHUB_API) && !git_core::git_exec::is_origin_host(host);
+    Ok((endpoint, is_enterprise))
+}
+
+fn save_git_preferences(s: &mut AppState) {
+    let name = s.modal_field_1.text.trim();
+    let email = s.modal_field_2.text.trim();
+    let branch = s.modal_field_3.text.trim();
+    let clone_dir = s.remote_url_input.text.trim();
+    if has_line_break(name)
+        || has_line_break(email)
+        || branch.is_empty()
+        || git_exec::validate_ref_name(branch).is_err()
+        || clone_dir.is_empty()
+    {
+        return;
+    }
+    let name = name.to_string();
+    let email = email.to_string();
+    let branch = branch.to_string();
+    let clone_dir = PathBuf::from(clone_dir);
+    s.store.prefs.git_user_name = name;
+    s.store.prefs.git_user_email = email;
+    s.store.prefs.default_branch_name = branch;
+    s.store.prefs.clone_base_dir = clone_dir;
+    s.save_prefs();
+    s.push_toast("Saved Git settings", false);
+}
 
 pub(super) fn repository_settings(
     s: &AppState,
@@ -35,6 +128,9 @@ pub(super) fn repository_settings(
     let remote_url = repo.and_then(|r| r.remote_url.clone()).unwrap_or_default();
     let is_fork = repo.map(|r| r.is_fork).unwrap_or(false);
     let save_repo_id = repo.map(|r| r.id.clone());
+    let repo_ready = can_edit_repo(s);
+    let draft_remote_url = s.modal_field_1.text.trim();
+    let invalid_remote_url = !draft_remote_url.is_empty() && !is_valid_remote_url(draft_remote_url);
 
     let nav = |target: RepoSettingsTab, label: &str| -> El {
         let key = match target {
@@ -80,7 +176,16 @@ pub(super) fn repository_settings(
                     &s.modal_field_1,
                     remote_url.as_str(),
                     |s: &mut AppState| &mut s.modal_field_1,
-                ))
+                ));
+            if invalid_remote_url {
+                remote_col = remote_col.child(
+                    text(INVALID_REMOTE_URL_MSG)
+                        .font(FONT_SM)
+                        .color(t.danger)
+                        .wrap(),
+                );
+            }
+            remote_col = remote_col
                 .child(hint_text(
                     t,
                     "The URL used to fetch and push changes for this repository.",
@@ -91,7 +196,7 @@ pub(super) fn repository_settings(
             if s.remotes.is_empty() {
                 remote_col = remote_col.child(hint_text(t, "No remotes configured."));
             } else {
-                let can_remove = s.remotes.len() > 1;
+                let can_remove = s.remotes.len() > 1 && repo_ready;
                 for remote in &s.remotes {
                     let remove_name = remote.name.clone();
                     remote_col = remote_col.child(
@@ -128,6 +233,9 @@ pub(super) fn repository_settings(
                                 "Remove",
                                 can_remove,
                                 move |s: &mut AppState, _| {
+                                    if !can_edit_repo(s) || s.remotes.len() <= 1 {
+                                        return;
+                                    }
                                     if let Some(repo_path) = s.active_repo_path() {
                                         s.send_bg(BgCommand::RemoveRemote {
                                             repo_path,
@@ -142,11 +250,18 @@ pub(super) fn repository_settings(
 
             let new_remote_name = s.remote_name_input.text.trim();
             let new_remote_url = s.remote_url_input.text.trim();
-            let can_add_remote = !new_remote_name.is_empty()
+            let duplicate_remote_name =
+                !new_remote_name.is_empty() && s.remotes.iter().any(|r| r.name == new_remote_name);
+            let invalid_new_remote_url =
+                !new_remote_url.is_empty() && !is_valid_remote_url(new_remote_url);
+            let can_add_remote = repo_ready
+                && !new_remote_name.is_empty()
                 && !new_remote_url.is_empty()
-                && git_exec::validate_ref_name(new_remote_name).is_ok();
+                && git_exec::validate_ref_name(new_remote_name).is_ok()
+                && !duplicate_remote_name
+                && !invalid_new_remote_url;
 
-            remote_col
+            remote_col = remote_col
                 .child(h_divider_keyed(t, "repo-add-remote-divider"))
                 .child(section_title(t, "Add remote"))
                 .child(
@@ -180,26 +295,49 @@ pub(super) fn repository_settings(
                             "Add",
                             can_add_remote,
                             |s: &mut AppState, _| {
+                                if !can_edit_repo(s) {
+                                    return;
+                                }
                                 let name = s.remote_name_input.text.trim().to_string();
                                 let url = s.remote_url_input.text.trim().to_string();
                                 if name.is_empty()
                                     || url.is_empty()
                                     || git_exec::validate_ref_name(&name).is_err()
+                                    || !is_valid_remote_url(&url)
+                                    || s.remotes.iter().any(|r| r.name == name)
                                 {
                                     return;
                                 }
-                                if let Some(repo_path) = s.active_repo_path() {
-                                    s.send_bg(BgCommand::AddRemote {
+                                if let Some(repo_path) = s.active_repo_path()
+                                    && s.try_send_bg(BgCommand::AddRemote {
                                         repo_path,
                                         name,
                                         url,
-                                    });
+                                    })
+                                    .is_some()
+                                {
+                                    s.remote_name_input.clear();
+                                    s.remote_url_input.clear();
                                 }
-                                s.remote_name_input.clear();
-                                s.remote_url_input.clear();
                             },
                         )),
-                )
+                );
+            if duplicate_remote_name {
+                remote_col = remote_col.child(
+                    text("A remote with that name already exists.")
+                        .font(FONT_SM)
+                        .color(t.danger)
+                        .wrap(),
+                );
+            } else if invalid_new_remote_url {
+                remote_col = remote_col.child(
+                    text(INVALID_REMOTE_URL_MSG)
+                        .font(FONT_SM)
+                        .color(t.danger)
+                        .wrap(),
+                );
+            }
+            remote_col
         }
         RepoSettingsTab::IgnoredFiles => col()
             .w_full()
@@ -290,10 +428,20 @@ pub(super) fn repository_settings(
     };
 
     let settings_ready = s.repo_settings_loaded || s.fixture_mode;
+    let can_save = settings_ready && repo_ready && !invalid_remote_url;
     let mut footer = dialog_footer(t);
     if !settings_ready {
         footer = footer.child(
             hint_text(t, "Loading repository settings…")
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    } else if invalid_remote_url && tab != RepoSettingsTab::Remote {
+        footer = footer.child(
+            text("Fix the invalid remote URL on the Remote tab before saving.")
+                .font(FONT_SM)
+                .color(t.danger)
+                .wrap()
                 .grow(1.0)
                 .min_w(0.0),
         );
@@ -302,32 +450,38 @@ pub(super) fn repository_settings(
         t,
         "repo-settings-save",
         "Save",
-        settings_ready,
+        can_save,
         move |s: &mut AppState, _| {
-            if !(s.repo_settings_loaded || s.fixture_mode) {
+            if !(s.repo_settings_loaded || s.fixture_mode) || !can_edit_repo(s) {
                 return;
             }
             let Some(repo_path) = s.active_repo_path() else {
                 return;
             };
             let remote_url = s.modal_field_1.text.trim().to_string();
+            if !remote_url.is_empty() && !is_valid_remote_url(&remote_url) {
+                return;
+            }
             let user_name = s.modal_field_2.text.trim().to_string();
             let user_email = s.modal_field_3.text.trim().to_string();
             let gitignore = s.modal_textarea.text.clone();
-            if let Some(id) = &save_repo_id
-                && let Some(repo) = s.store.repositories.iter_mut().find(|r| &r.id == id)
-            {
-                repo.fork_behavior = draft_fork_behavior;
-            }
-            s.save_prefs();
-            s.send_bg(BgCommand::SaveRepoSettings {
+            if s.try_send_bg(BgCommand::SaveRepoSettings {
                 repo_path,
                 remote_url,
                 gitignore,
                 user_name,
                 user_email,
-            });
-            s.dialog = Dialog::None;
+            })
+            .is_some()
+            {
+                if let Some(id) = &save_repo_id
+                    && let Some(repo) = s.store.repositories.iter_mut().find(|r| &r.id == id)
+                {
+                    repo.fork_behavior = draft_fork_behavior;
+                }
+                s.save_prefs();
+                s.dialog = Dialog::None;
+            }
         },
     ));
 
@@ -423,8 +577,9 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
             for account in &s.store.accounts {
                 column = column.child(account_card(t, account));
             }
-            let token_ready = !s.modal_textarea.text.trim().is_empty();
-            column
+            let endpoint_error = normalize_auth_endpoint(&s.modal_field_3.text).err();
+            let token_ready = !s.modal_textarea.text.trim().is_empty() && endpoint_error.is_none();
+            column = column
                 .child(h_divider_keyed(t, "prefs-accounts-divider"))
                 .child(section_title(t, "Add an account"))
                 .child(
@@ -493,7 +648,11 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                         GITHUB_API,
                         |s: &mut AppState| &mut s.modal_field_3,
                     ),
-                ))
+                ));
+            if let Some(err) = endpoint_error {
+                column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
+            }
+            column
                 .child(form_field(
                     t,
                     "Personal access token",
@@ -530,13 +689,11 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                                 if token.is_empty() {
                                     return;
                                 }
-                                let typed = s.modal_field_3.text.trim();
-                                let endpoint = if typed.is_empty() {
-                                    GITHUB_API.to_string()
-                                } else {
-                                    typed.trim_end_matches('/').to_string()
+                                let Ok((endpoint, is_enterprise)) =
+                                    normalize_auth_endpoint(&s.modal_field_3.text)
+                                else {
+                                    return;
                                 };
-                                let is_enterprise = !endpoint.eq_ignore_ascii_case(GITHUB_API);
                                 s.send_bg(BgCommand::AuthenticateAccount {
                                     endpoint,
                                     token,
@@ -619,8 +776,13 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
             column
         }
         SettingsTab::Git => {
+            let git_name = s.modal_field_1.text.trim();
+            let git_email = s.modal_field_2.text.trim();
             let branch = s.modal_field_3.text.trim();
             let clone_dir = s.remote_url_input.text.trim();
+            let name_error = has_line_break(git_name).then_some("Name cannot contain line breaks.");
+            let email_error =
+                has_line_break(git_email).then_some("Email cannot contain line breaks.");
             let branch_error = if branch.is_empty() {
                 Some("Default branch cannot be empty.".to_string())
             } else {
@@ -631,7 +793,10 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
             let clone_dir_error = clone_dir
                 .is_empty()
                 .then_some("Clone directory cannot be empty.");
-            let git_valid = branch_error.is_none() && clone_dir_error.is_none();
+            let git_valid = name_error.is_none()
+                && email_error.is_none()
+                && branch_error.is_none()
+                && clone_dir_error.is_none();
 
             let mut column = col()
                 .w_full()
@@ -640,48 +805,58 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                 .child(form_field(
                     t,
                     "Name",
-                    theme::input_box(
+                    theme::submit_input(
                         t,
                         "prefs-git-name",
                         &s.modal_field_1,
                         "(unset)",
                         |s: &mut AppState| &mut s.modal_field_1,
-                    ),
-                ))
-                .child(form_field(
-                    t,
-                    "Email",
-                    theme::input_box(
-                        t,
-                        "prefs-git-email",
-                        &s.modal_field_2,
-                        "(unset)",
-                        |s: &mut AppState| &mut s.modal_field_2,
-                    ),
-                ))
-                .child(form_field(
-                    t,
-                    "Default branch",
-                    theme::input_box(
-                        t,
-                        "prefs-default-branch",
-                        &s.modal_field_3,
-                        "main",
-                        |s: &mut AppState| &mut s.modal_field_3,
+                        save_git_preferences,
                     ),
                 ));
+            if let Some(err) = name_error {
+                column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
+            }
+            column = column.child(form_field(
+                t,
+                "Email",
+                theme::submit_input(
+                    t,
+                    "prefs-git-email",
+                    &s.modal_field_2,
+                    "(unset)",
+                    |s: &mut AppState| &mut s.modal_field_2,
+                    save_git_preferences,
+                ),
+            ));
+            if let Some(err) = email_error {
+                column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
+            }
+            column = column.child(form_field(
+                t,
+                "Default branch",
+                theme::submit_input(
+                    t,
+                    "prefs-default-branch",
+                    &s.modal_field_3,
+                    "main",
+                    |s: &mut AppState| &mut s.modal_field_3,
+                    save_git_preferences,
+                ),
+            ));
             if let Some(err) = branch_error {
                 column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
             }
             column = column.child(form_field(
                 t,
                 "Clone directory",
-                theme::input_box(
+                theme::submit_input(
                     t,
                     "prefs-clone-dir",
                     &s.remote_url_input,
                     "/path/to/repos",
                     |s: &mut AppState| &mut s.remote_url_input,
+                    save_git_preferences,
                 ),
             ));
             if let Some(err) = clone_dir_error {
@@ -692,24 +867,7 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                 "prefs-save-git",
                 "Save Git Settings",
                 git_valid,
-                |s: &mut AppState, _| {
-                    let branch = s.modal_field_3.text.trim();
-                    let clone_dir = s.remote_url_input.text.trim();
-                    if branch.is_empty()
-                        || git_exec::validate_ref_name(branch).is_err()
-                        || clone_dir.is_empty()
-                    {
-                        return;
-                    }
-                    let branch = branch.to_string();
-                    let clone_dir = PathBuf::from(clone_dir);
-                    s.store.prefs.git_user_name = s.modal_field_1.text.trim().to_string();
-                    s.store.prefs.git_user_email = s.modal_field_2.text.trim().to_string();
-                    s.store.prefs.default_branch_name = branch;
-                    s.store.prefs.clone_base_dir = clone_dir;
-                    s.save_prefs();
-                    s.push_toast("Saved Git settings", false);
-                },
+                |s: &mut AppState, _| save_git_preferences(s),
             )))
         }
         SettingsTab::Ai => ai_settings(s, t),
@@ -868,7 +1026,10 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
         .font(FONT_UI_MEDIUM)
         .color(t.link)
         .cursor(Cursor::Pointer)
-        .on_press(|s: &mut AppState| s.dialog = Dialog::About);
+        .on_press(|s: &mut AppState| {
+            dismiss_dialog(s);
+            s.dialog = Dialog::About;
+        });
     let footer =
         dialog_footer(t)
             .child(about)
@@ -1072,8 +1233,13 @@ fn ai_settings(s: &AppState, t: &GitTheme) -> El {
             .center_y()
             .child(text("Reasoning:").font(FONT_SM).color(t.text_muted));
         let has_default_variant = m.variants.iter().any(|v| v == "default");
-        if sel_variant.is_none() && !has_default_variant {
-            variants_row = variants_row.child(variant_chip(t, "default", true, base_key.clone()));
+        if !has_default_variant {
+            variants_row = variants_row.child(variant_chip(
+                t,
+                "default",
+                sel_variant.is_none(),
+                base_key.clone(),
+            ));
         }
         for variant in &m.variants {
             let active = sel_variant.as_deref() == Some(variant.as_str())
@@ -1323,6 +1489,7 @@ fn account_card(t: &GitTheme, account: &GitAccount) -> El {
             true,
             move |s: &mut AppState, _| {
                 s.store.accounts.retain(|a| a.id != id);
+                s.remote_repos.retain(|r| r.account_id != id);
                 s.save_prefs();
             },
         ))

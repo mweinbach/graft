@@ -7,7 +7,7 @@ use rune::{
 };
 
 use crate::icons;
-use crate::state::{AppState, BgCommand, ContextMenuAction, Dialog, SidebarTab};
+use crate::state::{AppState, BgCommand, ContextMenuAction, Dialog, Foldout, SidebarTab};
 use crate::theme::{
     self, FONT_SM, FONT_SM_NUM, FONT_UI, FONT_UI_MEDIUM, FONT_XS, GitTheme, HOVER_IN, HOVER_OUT,
     RADIUS, RADIUS_SM, SPRING_POPOVER,
@@ -18,6 +18,8 @@ const PALETTE_WIDTH: f32 = 560.0;
 const PALETTE_TOP: f32 = 84.0;
 const PALETTE_RADIUS: f32 = 10.0;
 const ROW_HEIGHT: f32 = 36.0;
+const LIST_PAD: f32 = 6.0;
+const ROW_GAP: f32 = 1.0;
 const LIST_MAX_HEIGHT: f32 = 380.0;
 const MAX_RESULTS: usize = 50;
 
@@ -175,7 +177,8 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     let forge_name = repo.map(|r| r.forge_name()).unwrap_or("GitHub");
     let has_changes = !s.status.files.is_empty();
     let idle = s.progress.is_none();
-    let has_branch = s.status.current_branch.is_some() && !s.status.is_detached;
+    let has_branch =
+        s.status.current_branch.is_some() && !s.status.is_detached && !s.status.is_unborn;
 
     let mut entries = Vec::with_capacity(64);
     let mut push = |icon: &'static Icon,
@@ -231,7 +234,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::Push,
         );
     }
-    if !missing && s.can_commit() {
+    if has_present_repo && s.can_commit() {
         push(
             &icons::GIT_COMMIT,
             "Action",
@@ -343,8 +346,12 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
         Some(mod_key("⌘\\", "Ctrl+\\")),
         PaletteAction::ToggleSplitDiff,
     );
+    let tree_view = match s.active_tab {
+        SidebarTab::Changes => s.store.prefs.changes_tree_view,
+        SidebarTab::History => s.store.prefs.history_tree_view,
+    };
     push(
-        if s.store.prefs.changes_tree_view {
+        if tree_view {
             &icons::LIST_UNORDERED
         } else {
             &icons::LIST_TREE
@@ -534,7 +541,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::ViewOnGitHub,
         );
     }
-    if is_origin && !missing {
+    if is_origin && !missing && idle {
         if is_inbound_mirror {
             push(
                 &icons::ORIGIN,
@@ -646,7 +653,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Branches (excluding current head)
-    if !missing {
+    if has_present_repo {
         for b in &s.branches {
             if b.is_head {
                 continue;
@@ -670,7 +677,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Worktrees (only when more than one exists, excluding the active worktree)
-    if !missing && s.worktrees.len() > 1 {
+    if has_present_repo && s.worktrees.len() > 1 {
         let active_path = s.active_repo_path();
         for wt in &s.worktrees {
             if active_path.as_deref() == Some(wt.path.as_path()) {
@@ -692,7 +699,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Pull Requests
-    if !missing {
+    if has_present_repo {
         for pr in &s.pull_requests {
             entries.push(PaletteEntry {
                 icon: &icons::GIT_PULL_REQUEST,
@@ -711,7 +718,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Stashes
-    if !missing {
+    if has_present_repo {
         for stash in &s.status.stashes {
             entries.push(PaletteEntry {
                 icon: &icons::ARCHIVE,
@@ -749,6 +756,9 @@ fn filtered_entries(s: &AppState) -> Vec<PaletteEntry> {
 fn execute_action(s: &mut AppState, action: PaletteAction) {
     // Close palette before executing so actions that open dialogs replace it cleanly.
     s.dialog = Dialog::None;
+    s.context_menu = None;
+    s.diff_options_open = false;
+    s.foldout = Foldout::None;
     match action {
         PaletteAction::Fetch => s.execute_context_action(ContextMenuAction::FetchOrigin),
         PaletteAction::Pull => s.execute_context_action(ContextMenuAction::PullOrigin),
@@ -829,8 +839,20 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
                             });
                             s.pending_stash_diff_seq.set(seq);
                         }
-                    } else if let Some(path) = s.active_change_path.clone() {
-                        s.select_change_file(path);
+                    } else if !s.fixture_mode
+                        && let (Some(repo_path), Some(path)) =
+                            (s.active_repo_path(), s.active_change_path.clone())
+                        && let Some(file) = s.status.files.iter().find(|f| f.path == path).cloned()
+                    {
+                        let context_lines = s.context_lines_for(&path);
+                        let seq = s.send_bg_tracked(BgCommand::LoadWorkingDiff {
+                            repo_path,
+                            file,
+                            hide_whitespace: s.store.prefs.hide_whitespace_changes,
+                            context_lines,
+                            force_large: s.force_large_paths.contains(&path),
+                        });
+                        s.pending_working_diff_seq.set(seq);
                     }
                 }
                 SidebarTab::History => {
@@ -952,49 +974,62 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
             });
         }
         PaletteAction::ViewStash(index) => {
-            s.set_tab(SidebarTab::Changes);
-            s.viewing_stash = true;
-            s.active_stash_index = index;
-            s.active_stash_file = None;
-            s.active_diff = None;
-            if let Some(stash) = s
+            let Some((pos, stash)) = s
                 .status
                 .stashes
                 .iter()
-                .find(|st| st.index == index)
-                .cloned()
-            {
-                if !stash.files_loaded {
-                    if let Some(repo_path) = s.active_repo_path() {
-                        s.send_bg(BgCommand::LoadStashFiles {
-                            repo_path,
-                            stash_ref: stash.ref_name,
-                        });
-                    }
-                } else if let Some(first) = stash.files.first().cloned() {
-                    s.active_stash_file = Some(first.path.clone());
-                    if let Some(repo_path) = s.active_repo_path() {
-                        let seq = s.send_bg_tracked(BgCommand::LoadStashFileDiff {
-                            repo_path,
-                            stash_ref: stash.ref_name,
-                            file: first,
-                            hide_whitespace: s.store.prefs.hide_whitespace_changes,
-                        });
-                        s.pending_stash_diff_seq.set(seq);
-                    }
+                .enumerate()
+                .find(|(_, st)| st.index == index)
+                .map(|(i, st)| (i, st.clone()))
+            else {
+                return;
+            };
+            s.set_tab(SidebarTab::Changes);
+            s.viewing_stash = true;
+            s.active_stash_index = pos;
+            s.active_stash_file = None;
+            s.active_diff = None;
+            s.diff_revision = s.diff_revision.wrapping_add(1);
+            if !stash.files_loaded {
+                if !s.fixture_mode
+                    && let Some(repo_path) = s.active_repo_path()
+                {
+                    s.send_bg(BgCommand::LoadStashFiles {
+                        repo_path,
+                        stash_ref: stash.ref_name,
+                    });
+                }
+            } else if let Some(first) = stash.files.first().cloned() {
+                s.active_stash_file = Some(first.path.clone());
+                if !s.fixture_mode
+                    && let Some(repo_path) = s.active_repo_path()
+                {
+                    let seq = s.send_bg_tracked(BgCommand::LoadStashFileDiff {
+                        repo_path,
+                        stash_ref: stash.ref_name,
+                        file: first,
+                        hide_whitespace: s.store.prefs.hide_whitespace_changes,
+                    });
+                    s.pending_stash_diff_seq.set(seq);
                 }
             }
         }
     }
+    if s.dialog != Dialog::None {
+        s.diff_search_open = false;
+    }
 }
 
 fn scroll_selection_into_view(tx: &mut Tx, selected: usize) {
-    let row_top = selected as f32 * ROW_HEIGHT;
+    let row_top = LIST_PAD + selected as f32 * (ROW_HEIGHT + ROW_GAP);
     let target = (row_top - LIST_MAX_HEIGHT * 0.5 + ROW_HEIGHT * 0.5).max(0.0);
     tx.scroll_to_y("palette-results", target);
 }
 
 fn handle_palette_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.context_menu.as_ref().is_some_and(|m| !m.items.is_empty()) {
+        return false;
+    }
     let current = match &s.dialog {
         Dialog::CommandPalette { selected_index } => *selected_index,
         _ => return false,
@@ -1215,8 +1250,8 @@ pub fn view(s: &AppState, t: &GitTheme, selected_index: usize) -> El {
             .max_h(LIST_MAX_HEIGHT)
             .min_h(0.0)
             .shrink()
-            .padding(6.0)
-            .gap(1.0)
+            .padding(LIST_PAD)
+            .gap(ROW_GAP)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
@@ -1243,7 +1278,7 @@ pub fn view(s: &AppState, t: &GitTheme, selected_index: usize) -> El {
         .transition_motion(SPRING_POPOVER, SPRING_POPOVER)
         .child(search_bar)
         .child(results);
-    if s.context_menu.is_none() {
+    if s.context_menu.as_ref().is_none_or(|m| m.items.is_empty()) {
         card = card.modal(true, |s: &mut AppState| s.dialog = Dialog::None);
     }
 

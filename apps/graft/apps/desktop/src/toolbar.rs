@@ -90,7 +90,7 @@ impl SyncAction {
         if repo.remote_url.is_none() {
             return Self::PublishRepository;
         }
-        if s.status.is_detached || s.status.current_branch.is_none() {
+        if s.status.is_detached || s.status.is_unborn || s.status.current_branch.is_none() {
             return Self::Fetch;
         }
         if s.status.upstream.is_none() {
@@ -194,7 +194,8 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
             .child(chevron(t, active))
     });
 
-    let branch_active = s.foldout == Foldout::Branches;
+    let has_repo = repo.is_some();
+    let branch_active = has_repo && s.foldout == Foldout::Branches;
     let branch_drag_target = matches!(
         &s.drag,
         DragState::HistoryCommits {
@@ -202,21 +203,25 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
             ..
         }
     );
-    let mut branch_button = toolbar_button(t, "toolbar-branch", BRANCH_BUTTON_W, branch_active)
-        .min_w(BRANCH_BUTTON_MIN_W)
-        .shrink()
-        .on_press(|s: &mut AppState| s.toggle_foldout(Foldout::Branches))
-        .child(segment_icon(t, &icons::GIT_BRANCH, branch_active))
-        .child(toolbar_text(
-            t,
-            "Current Branch",
-            if repo.is_some() {
-                s.current_branch_name()
-            } else {
-                ""
-            },
-            branch_active,
-        ));
+    let mut branch_button = if has_repo {
+        toolbar_button(t, "toolbar-branch", BRANCH_BUTTON_W, branch_active)
+            .on_press(|s: &mut AppState| s.toggle_foldout(Foldout::Branches))
+    } else {
+        toolbar_segment(t, "toolbar-branch", BRANCH_BUTTON_W, false).opacity(0.45)
+    }
+    .min_w(BRANCH_BUTTON_MIN_W)
+    .shrink()
+    .child(segment_icon(t, &icons::GIT_BRANCH, branch_active))
+    .child(toolbar_text(
+        t,
+        "Current Branch",
+        if has_repo {
+            s.current_branch_name()
+        } else {
+            ""
+        },
+        branch_active,
+    ));
     if let Some(pr) = s.active_pr() {
         branch_button = branch_button.child(pr_pill(t, pr.number, pr.ci_status, branch_active));
     }
@@ -487,8 +492,8 @@ fn right_actions(s: &AppState, t: &GitTheme, compact: bool) -> El {
 
 /// A toolbar segment: full height, 10px padding, a 1px divider on its right edge. The open
 /// segment takes the foldout's own fill so it reads as one surface with the panel below it.
-fn toolbar_button(t: &GitTheme, key: &str, width: f32, active: bool) -> El {
-    let mut button = row()
+fn toolbar_segment(t: &GitTheme, key: &str, width: f32, active: bool) -> El {
+    row()
         .key(key)
         .h_full()
         .w(width)
@@ -502,6 +507,10 @@ fn toolbar_button(t: &GitTheme, key: &str, width: f32, active: bool) -> El {
         } else {
             t.toolbar_bg
         })
+}
+
+fn toolbar_button(t: &GitTheme, key: &str, width: f32, active: bool) -> El {
+    let mut button = toolbar_segment(t, key, width, active)
         .hover_motion(HOVER_IN, HOVER_OUT)
         .cursor(Cursor::Pointer);
     if !active {
@@ -686,6 +695,7 @@ pub(crate) fn can_create_pr(s: &AppState) -> bool {
         !r.missing
             && r.github_owner_repo().is_some()
             && !s.status.is_detached
+            && !s.status.is_unborn
             && s.status
                 .current_branch
                 .as_deref()
@@ -716,6 +726,9 @@ pub(crate) fn open_in_terminal(s: &mut AppState) {
 /// Repository › Push (⌘P): publishes a repository without a remote, sets the upstream of a
 /// branch without one, and pushes otherwise.
 pub fn push_or_publish(s: &mut AppState) {
+    if s.progress.is_some() {
+        return;
+    }
     let Some(repo) = s.selected_repo() else {
         return;
     };
@@ -726,7 +739,7 @@ pub fn push_or_publish(s: &mut AppState) {
         open_publish_repository(s);
         return;
     }
-    if s.status.is_detached {
+    if s.status.is_detached || s.status.is_unborn {
         return;
     }
     let Some(branch) = s.status.current_branch.clone() else {
@@ -734,32 +747,35 @@ pub fn push_or_publish(s: &mut AppState) {
     };
     if let Some(repo_path) = s.active_repo_path() {
         let set_upstream = s.status.upstream.is_none();
-        s.progress = Some(git_core::GitProgress {
-            title: if set_upstream {
-                "Publishing branch…".into()
-            } else {
-                "Pushing origin…".into()
-            },
-            description: branch.clone(),
-            fraction: None,
-        });
-        s.send_bg(BgCommand::Push {
+        if s.try_send_bg(BgCommand::Push {
             repo_path,
-            branch,
+            branch: branch.clone(),
             set_upstream,
             force_with_lease: false,
-        });
+        })
+        .is_some()
+        {
+            s.progress = Some(git_core::GitProgress {
+                title: if set_upstream {
+                    "Publishing branch…".into()
+                } else {
+                    "Pushing origin…".into()
+                },
+                description: branch,
+                fraction: None,
+            });
+        }
     }
 }
 
 fn perform(s: &mut AppState, action: SyncAction) {
-    if s.selected_repo().is_none_or(|r| r.missing) {
+    if s.progress.is_some() || s.selected_repo().is_none_or(|r| r.missing) {
         return;
     }
     match action {
         SyncAction::PublishRepository => open_publish_repository(s),
         SyncAction::PublishBranch | SyncAction::Push => {
-            if s.status.is_detached {
+            if s.status.is_detached || s.status.is_unborn {
                 return;
             }
             let Some(branch) = s.status.current_branch.clone() else {
@@ -767,21 +783,24 @@ fn perform(s: &mut AppState, action: SyncAction) {
             };
             if let Some(repo_path) = s.active_repo_path() {
                 let publish = matches!(action, SyncAction::PublishBranch);
-                s.progress = Some(git_core::GitProgress {
-                    title: if publish {
-                        "Publishing branch…".into()
-                    } else {
-                        "Pushing origin…".into()
-                    },
-                    description: branch.clone(),
-                    fraction: None,
-                });
-                s.send_bg(BgCommand::Push {
+                if s.try_send_bg(BgCommand::Push {
                     repo_path,
-                    branch,
+                    branch: branch.clone(),
                     set_upstream: publish,
                     force_with_lease: false,
-                });
+                })
+                .is_some()
+                {
+                    s.progress = Some(git_core::GitProgress {
+                        title: if publish {
+                            "Publishing branch…".into()
+                        } else {
+                            "Pushing origin…".into()
+                        },
+                        description: branch,
+                        fraction: None,
+                    });
+                }
             }
         }
         SyncAction::Pull => s.execute_context_action(ContextMenuAction::PullOrigin),
@@ -798,6 +817,7 @@ fn repository_menu(s: &AppState, x: f32, y: f32) -> Option<ContextMenuState> {
     let is_origin = repo.is_origin();
     let is_inbound_mirror = repo.is_origin_inbound_mirror();
     let missing = repo.missing;
+    let idle = s.progress.is_none();
     let editor = s.selected_editor().map(|e| e.name.clone());
     let shell = s.selected_shell().map(|e| e.name.clone());
 
@@ -868,38 +888,38 @@ fn repository_menu(s: &AppState, x: f32, y: f32) -> Option<ContextMenuState> {
         if is_inbound_mirror {
             items.push(menu_item(
                 "Origin: Sync Mirror",
-                !missing,
+                !missing && idle,
                 false,
                 ContextMenuAction::OriginSyncMirror,
             ));
             items.push(menu_item(
                 "Origin: Push Local (origin/*)",
-                !missing,
+                !missing && idle,
                 false,
                 ContextMenuAction::OriginPushLocal,
             ));
         }
         items.push(menu_item(
             "Origin: Run Repo Doctor",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginRepoDoctor,
         ));
         items.push(menu_item(
             "Origin Stack: Restack",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("restack"),
         ));
         items.push(menu_item(
             "Origin Stack: Push",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("push"),
         ));
         items.push(menu_item(
             "Origin Stack: Sync",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("sync"),
         ));
@@ -929,7 +949,8 @@ fn sync_menu(s: &AppState, x: f32, y: f32) -> ContextMenuState {
     let can_force_push = can_sync_remote
         && s.status.upstream.is_some()
         && s.status.current_branch.is_some()
-        && !s.status.is_detached;
+        && !s.status.is_detached
+        && !s.status.is_unborn;
     let can_create_pr = self::can_create_pr(s);
 
     let mut items = vec![
@@ -980,38 +1001,38 @@ fn sync_menu(s: &AppState, x: f32, y: f32) -> ContextMenuState {
         if is_inbound_mirror {
             items.push(menu_item(
                 "Origin: Sync Mirror",
-                !missing,
+                !missing && idle,
                 false,
                 ContextMenuAction::OriginSyncMirror,
             ));
             items.push(menu_item(
                 "Origin: Push Local (origin/*)",
-                !missing,
+                !missing && idle,
                 false,
                 ContextMenuAction::OriginPushLocal,
             ));
         }
         items.push(menu_item(
             "Origin: Run Repo Doctor",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginRepoDoctor,
         ));
         items.push(menu_item(
             "Origin Stack: Restack",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("restack"),
         ));
         items.push(menu_item(
             "Origin Stack: Push",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("push"),
         ));
         items.push(menu_item(
             "Origin Stack: Sync",
-            !missing,
+            !missing && idle,
             false,
             ContextMenuAction::OriginStackAction("sync"),
         ));

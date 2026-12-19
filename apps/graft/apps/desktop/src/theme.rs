@@ -416,7 +416,7 @@ impl GitTheme {
         let warning = if dark {
             c.warning.fg
         } else {
-            Color::srgb(0x9a6700)
+            Color::srgb(0x7d5300)
         };
         let success = if dark {
             c.success.fg
@@ -460,7 +460,7 @@ impl GitTheme {
             link: if dark {
                 c.text_accent
             } else {
-                Color::srgb(0x0969da)
+                Color::srgb(0x0550ae)
             },
 
             toolbar_bg,
@@ -483,7 +483,7 @@ impl GitTheme {
 
             accent,
             accent_hover: if dark {
-                accent.mix(c.white, 0.1)
+                accent.mix(c.black, 0.15)
             } else {
                 Color::srgb(0x0860ca)
             },
@@ -725,9 +725,14 @@ pub fn danger_button<S: 'static>(
                 .truncate(),
         );
     if enabled {
+        let hover_fill = if t.dark {
+            t.danger_bg.mix(t.bg, 0.25)
+        } else {
+            t.danger_bg.mix(t.danger, 0.05)
+        };
         b = b
             .cursor(Cursor::Pointer)
-            .hover_fill(t.danger_bg.mix(t.danger, 0.12))
+            .hover_fill(hover_fill)
             .press_scale(0.98)
             .on_press(on_press);
     } else {
@@ -748,6 +753,7 @@ pub fn icon_button<S: 'static>(
     let key: String = key.into();
     row()
         .key(key)
+        .role("button")
         .size(size, size)
         .center()
         .radius(RADIUS_SM)
@@ -1091,7 +1097,10 @@ pub fn avatar_badge_themed(name: &str, size: f32, _dark: bool) -> El {
         .filter_map(|w| w.chars().next())
         .take(2)
         .collect::<String>()
-        .to_uppercase();
+        .to_uppercase()
+        .chars()
+        .take(2)
+        .collect();
     let initials = if initials.is_empty() {
         "?".to_string()
     } else {

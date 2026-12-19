@@ -2,7 +2,7 @@
 //! and line/hunk-level partial patch generator for partial staging and discarding.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::path::Path;
 
@@ -19,6 +19,9 @@ use crate::model::{
 
 /// Maximum text diff size before switching to `FileDiffKind::LargeText` unless forced.
 pub const MAX_AUTO_DIFF_BYTES: u64 = 1_048_576;
+
+/// Maximum image file/blob size loaded for image diffs.
+const MAX_IMAGE_DIFF_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Context used by diffs whose public signature has no context argument (stashes).
 const DEFAULT_CONTEXT_LINES: u32 = 3;
@@ -102,8 +105,18 @@ pub fn read_commit_file_diff(
         return Ok(read_commit_image_diff(repo_path, commit_shas, file));
     }
 
-    let raw_patch =
-        read_commit_patch(repo_path, commit_shas, file, hide_whitespace, context_lines)?;
+    let max_bytes = (!force_large).then_some(MAX_AUTO_DIFF_BYTES as usize);
+    let (raw_patch, truncated) = read_commit_patch(
+        repo_path,
+        commit_shas,
+        file,
+        hide_whitespace,
+        context_lines,
+        max_bytes,
+    )?;
+    if truncated {
+        return Ok(large_text_diff(file, MAX_AUTO_DIFF_BYTES.saturating_add(1)));
+    }
     Ok(build_text_diff(file, raw_patch, force_large, None))
 }
 
@@ -137,14 +150,21 @@ pub fn read_stash_file_diff(
     }
     args.push(file.path.clone());
 
-    let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
-    if output.stdout.is_empty()
+    let (raw_patch, truncated) = run_git_patch(
+        repo_path,
+        &args_refs(&args),
+        Some(MAX_AUTO_DIFF_BYTES as usize),
+    )?;
+    if truncated {
+        return Ok(large_text_diff(file, MAX_AUTO_DIFF_BYTES.saturating_add(1)));
+    }
+    if raw_patch.is_empty()
         && let Ok(untracked) = read_stash_untracked_diff(repo_path, stash_ref, file)
         && !matches!(untracked.kind, FileDiffKind::Empty)
     {
         return Ok(untracked);
     }
-    Ok(build_text_diff(file, output.stdout, false, None))
+    Ok(build_text_diff(file, raw_patch, false, None))
 }
 
 /// Parse raw unified diff output into structured hunks with word-level intra-line highlights.
@@ -382,6 +402,16 @@ pub fn build_partial_patch(
     let FileDiffKind::Text { hunks, .. } = &diff.kind else {
         return None;
     };
+    if diff
+        .raw_patch
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .take(2)
+        .count()
+        > 1
+    {
+        return None;
+    }
 
     let old_name = diff.old_path.as_deref().unwrap_or(&diff.path);
     let new_name = &diff.path;
@@ -399,16 +429,20 @@ pub fn build_partial_patch(
 
     let a_path = format_patch_path("a", from_name);
     let b_path = format_patch_path("b", new_name);
-    let is_new_file =
-        !invert && matches!(diff.status, FileStatusKind::New | FileStatusKind::Untracked);
+    let is_restoring_deleted = invert && diff.status == FileStatusKind::Deleted;
+    let is_new_file = (!invert
+        && matches!(diff.status, FileStatusKind::New | FileStatusKind::Untracked))
+        || is_restoring_deleted;
     let is_full_delete = !invert && diff.status == FileStatusKind::Deleted && selection.is_all();
 
     let mut patch = format!("diff --git {a_path} {b_path}\n");
     if is_new_file {
-        patch.push_str(&format!(
-            "new file mode {}\n",
+        let mode = if is_restoring_deleted {
+            deleted_file_mode(&diff.raw_patch)
+        } else {
             new_file_mode(&diff.raw_patch)
-        ));
+        };
+        patch.push_str(&format!("new file mode {mode}\n"));
         patch.push_str("--- /dev/null\n");
         patch.push_str(&format!("+++ {b_path}\n"));
     } else if is_full_delete {
@@ -615,6 +649,8 @@ fn read_untracked_diff(
     // `git diff --no-index` exits 1 when the files differ, like `diff` does.
     let mut args = vec![
         "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
         "--no-index".to_string(),
         format!("--unified={context_lines}"),
     ];
@@ -733,20 +769,28 @@ fn read_commit_patch(
     file: &FileChange,
     hide_whitespace: bool,
     context_lines: u32,
-) -> Result<Vec<u8>> {
+    max_stdout_bytes: Option<usize>,
+) -> Result<(Vec<u8>, bool)> {
     // History lists commits newest first, so the range starts at the oldest parent.
     let newest = &commit_shas[0];
     let oldest = &commit_shas[commit_shas.len() - 1];
     let paths = commit_diff_paths(file);
 
     if commit_shas.len() == 1 {
-        return read_single_commit_patch(repo_path, newest, &paths, hide_whitespace, context_lines);
+        return read_single_commit_patch(
+            repo_path,
+            newest,
+            &paths,
+            hide_whitespace,
+            context_lines,
+            max_stdout_bytes,
+        );
     }
 
     let range = format!("{oldest}^..{newest}");
     let args = commit_diff_args(&range, &paths, hide_whitespace, context_lines);
-    match run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT) {
-        Ok(output) => Ok(output.stdout),
+    match run_git_patch(repo_path, &args_refs(&args), max_stdout_bytes) {
+        Ok(result) => Ok(result),
         Err(err) => {
             // The oldest commit of the range may be the root commit, which has no parent.
             let parent = format!("{oldest}^");
@@ -758,8 +802,7 @@ fn read_commit_patch(
             let empty_tree = empty_tree_oid(repo_path)?;
             let range = format!("{empty_tree}..{newest}");
             let args = commit_diff_args(&range, &paths, hide_whitespace, context_lines);
-            let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
-            Ok(output.stdout)
+            run_git_patch(repo_path, &args_refs(&args), max_stdout_bytes)
         }
     }
 }
@@ -781,10 +824,13 @@ fn read_single_commit_patch(
     paths: &[&str],
     hide_whitespace: bool,
     context_lines: u32,
-) -> Result<Vec<u8>> {
+    max_stdout_bytes: Option<usize>,
+) -> Result<(Vec<u8>, bool)> {
     // -m --first-parent makes a merge commit diff against its first parent.
     let mut args = vec![
         "show".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
         "--format=".to_string(),
         format!("--unified={context_lines}"),
         "-m".to_string(),
@@ -797,8 +843,7 @@ fn read_single_commit_patch(
     args.push("--".to_string());
     args.extend(paths.iter().map(|path| (*path).to_string()));
 
-    let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
-    Ok(output.stdout)
+    run_git_patch(repo_path, &args_refs(&args), max_stdout_bytes)
 }
 
 fn working_tree_diff_args(
@@ -809,7 +854,11 @@ fn working_tree_diff_args(
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Vec<String> {
-    let mut args = vec!["diff".to_string()];
+    let mut args = vec![
+        "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
+    ];
     if let Some(rev) = rev {
         args.push(rev.to_string());
     }
@@ -837,6 +886,8 @@ fn commit_diff_args(
 ) -> Vec<String> {
     let mut args = vec![
         "diff".to_string(),
+        "--no-color".to_string(),
+        "--no-ext-diff".to_string(),
         rev.to_string(),
         format!("--unified={context_lines}"),
     ];
@@ -935,8 +986,10 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
 
 fn image_blob(bytes: Vec<u8>, mime: &str) -> ImageBlob {
     let byte_len = bytes.len() as u64;
-    let (width, height) = image::load_from_memory(&bytes)
-        .map(|image| (image.width(), image.height()))
+    let (width, height) = image::ImageReader::new(Cursor::new(bytes.as_slice()))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
         .unwrap_or((0, 0));
     ImageBlob {
         byte_len,
@@ -945,6 +998,25 @@ fn image_blob(bytes: Vec<u8>, mime: &str) -> ImageBlob {
         height,
         mime: mime.to_string(),
     }
+}
+
+fn read_image_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_DIFF_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_IMAGE_DIFF_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_IMAGE_DIFF_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn image_diff(
@@ -975,12 +1047,16 @@ fn read_working_tree_image_diff(repo_path: &Path, file: &FileChange) -> FileDiff
     let previous = if matches!(file.status, FileStatusKind::New | FileStatusKind::Untracked) {
         None
     } else {
-        git_show_bytes(repo_path, &format!("HEAD:{old_path}"))
+        git_show_bytes(
+            repo_path,
+            &format!("HEAD:{old_path}"),
+            MAX_IMAGE_DIFF_BYTES as usize,
+        )
     };
     let current = if file.status == FileStatusKind::Deleted {
         None
     } else {
-        fs::read(repo_path.join(&file.path)).ok()
+        read_image_file(&repo_path.join(&file.path))
     };
     image_diff(file, previous, current)
 }
@@ -993,8 +1069,9 @@ fn read_commit_image_diff(
     let old_path = file.old_path.as_deref().unwrap_or(&file.path);
     let newest = &commit_shas[0];
     let oldest = &commit_shas[commit_shas.len() - 1];
-    let previous = git_show_bytes(repo_path, &format!("{oldest}^:{old_path}"));
-    let current = git_show_bytes(repo_path, &format!("{newest}:{}", file.path));
+    let max_bytes = MAX_IMAGE_DIFF_BYTES as usize;
+    let previous = git_show_bytes(repo_path, &format!("{oldest}^:{old_path}"), max_bytes);
+    let current = git_show_bytes(repo_path, &format!("{newest}:{}", file.path), max_bytes);
     image_diff(file, previous, current)
 }
 
@@ -1031,8 +1108,14 @@ fn read_commit_submodule_diff(
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Result<FileDiffData> {
-    let raw_patch =
-        read_commit_patch(repo_path, commit_shas, file, hide_whitespace, context_lines)?;
+    let (raw_patch, _) = read_commit_patch(
+        repo_path,
+        commit_shas,
+        file,
+        hide_whitespace,
+        context_lines,
+        None,
+    )?;
     let patch = String::from_utf8_lossy(&raw_patch).into_owned();
     let (old_oid, new_oid) = parse_subproject_oids(&patch);
     Ok(submodule_diff_data(
@@ -1085,12 +1168,11 @@ fn clean_subproject_oid(value: &str) -> String {
 }
 
 fn submodule_head_oid(repo_path: &Path, rel_path: &str) -> Option<String> {
-    let output = run_git_allow_fail(
-        &repo_path.join(rel_path),
-        &["rev-parse", "HEAD"],
-        DEFAULT_TIMEOUT,
-    )
-    .ok()?;
+    let full_path = repo_path.join(rel_path);
+    if full_path.join(".git").symlink_metadata().is_err() {
+        return None;
+    }
+    let output = run_git_allow_fail(&full_path, &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).ok()?;
     if output.exit_code != 0 {
         return None;
     }
@@ -1118,6 +1200,9 @@ fn tree_entry_oid(repo_path: &Path, rev: &str, rel_path: &str) -> Option<String>
 }
 
 fn submodule_dirty_state(full_path: &Path) -> (bool, bool) {
+    if full_path.join(".git").symlink_metadata().is_err() {
+        return (false, false);
+    }
     let Ok(output) = run_git_allow_fail(full_path, &["status", "--porcelain"], DEFAULT_TIMEOUT)
     else {
         return (false, false);
@@ -1171,7 +1256,15 @@ fn read_stash_untracked_diff(
     file: &FileChange,
 ) -> Result<FileDiffData> {
     let spec = format!("{stash_ref}^3:{}", file.path);
-    let output = run_git_allow_fail(repo_path, &["show", &spec], DEFAULT_TIMEOUT)?;
+    let (output, truncated) = run_git_allow_fail_bounded(
+        repo_path,
+        &["show", &spec],
+        DEFAULT_TIMEOUT,
+        MAX_AUTO_DIFF_BYTES as usize,
+    )?;
+    if truncated {
+        return Ok(large_text_diff(file, MAX_AUTO_DIFF_BYTES.saturating_add(1)));
+    }
     if output.exit_code != 0 {
         return Ok(empty_diff(file));
     }
@@ -1244,9 +1337,14 @@ fn format_patch_path(prefix: &str, path: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
             '\r' => out.push_str("\\r"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u8)),
             c => out.push(c),
         }
     }
@@ -1409,9 +1507,10 @@ fn push_highlight(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
     ranges.push(range);
 }
 
-fn git_show_bytes(repo_path: &Path, spec: &str) -> Option<Vec<u8>> {
-    let output = run_git_allow_fail(repo_path, &["show", spec], DEFAULT_TIMEOUT).ok()?;
-    if output.exit_code != 0 {
+fn git_show_bytes(repo_path: &Path, spec: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let (output, truncated) =
+        run_git_allow_fail_bounded(repo_path, &["show", spec], DEFAULT_TIMEOUT, max_bytes).ok()?;
+    if truncated || output.exit_code != 0 {
         return None;
     }
     Some(output.stdout)
