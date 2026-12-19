@@ -172,25 +172,20 @@ pub fn list_models(repo_path: Option<&Path>) -> Result<Vec<OpenCodeModelInfo>> {
 
     let mut response = with_headers(agent.get(&url), &endpoint, repo_path)
         .call()
-        .map_err(|err| GitError::GitHubApi {
-            status: 0,
-            message: format!("Failed to reach OpenCode at {}: {err}", endpoint.url),
+        .map_err(|err| {
+            opencode_error(
+                0,
+                format!("Failed to reach OpenCode at {}: {err}", endpoint.url),
+            )
         })?;
 
     let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| GitError::GitHubApi {
-            status,
-            message: format!("Failed to read OpenCode model list: {err}"),
-        })?;
+    let body = response.body_mut().read_to_string().map_err(|err| {
+        opencode_error(status, format!("Failed to read OpenCode model list: {err}"))
+    })?;
 
     if !(200..300).contains(&status) {
-        return Err(GitError::GitHubApi {
-            status,
-            message: extract_error_message(&body, status),
-        });
+        return Err(opencode_error(status, extract_error_message(&body, status)));
     }
 
     parse_models_json(&body)
@@ -257,10 +252,7 @@ pub fn generate_commit_message(
                     "",
                     &msg,
                 );
-                return Err(GitError::GitHubApi {
-                    status: 0,
-                    message: msg,
-                });
+                return Err(opencode_error(0, msg));
             }
         };
 
@@ -277,10 +269,7 @@ pub fn generate_commit_message(
                 "",
                 &msg,
             );
-            return Err(GitError::GitHubApi {
-                status,
-                message: msg,
-            });
+            return Err(opencode_error(status, msg));
         }
     };
 
@@ -295,7 +284,7 @@ pub fn generate_commit_message(
             "",
             &message,
         );
-        return Err(GitError::GitHubApi { status, message });
+        return Err(opencode_error(status, message));
     }
 
     git_exec::record_external_command_log(
@@ -307,11 +296,12 @@ pub fn generate_commit_message(
         "",
     );
 
-    let envelope: GenerateTextEnvelope =
-        serde_json::from_str(&body).map_err(|err| GitError::GitHubApi {
+    let envelope: GenerateTextEnvelope = serde_json::from_str(&body).map_err(|err| {
+        opencode_error(
             status,
-            message: format!("Unexpected OpenCode response format: {err}"),
-        })?;
+            format!("Unexpected OpenCode response format: {err}"),
+        )
+    })?;
 
     parse_commit_message(&envelope.data.text)
 }
@@ -367,9 +357,15 @@ pub(crate) fn parse_models_json(raw: &str) -> Result<Vec<OpenCodeModelInfo>> {
         });
     }
 
+    let default_base = parse_model_ref(DEFAULT_OPENCODE_MODEL).map(|r| (r.provider_id, r.id));
     models.sort_by(|a, b| {
         let rank_a = provider_rank(&a.provider_id);
         let rank_b = provider_rank(&b.provider_id);
+        let is_default = |m: &OpenCodeModelInfo| {
+            default_base
+                .as_ref()
+                .is_some_and(|(p, id)| m.provider_id == *p && m.model_id == *id)
+        };
         rank_a
             .cmp(&rank_b)
             .then_with(|| {
@@ -381,6 +377,7 @@ pub(crate) fn parse_models_json(raw: &str) -> Result<Vec<OpenCodeModelInfo>> {
                     std::cmp::Ordering::Equal
                 }
             })
+            .then_with(|| is_default(b).cmp(&is_default(a)))
             .then_with(|| is_deepseek(b).cmp(&is_deepseek(a)))
             .then_with(|| {
                 a.name
@@ -440,6 +437,15 @@ pub(crate) fn is_lockfile(path: &str) -> bool {
     LOCKFILE_NAMES.contains(&file_name)
 }
 
+fn opencode_error(status: u16, message: impl Into<String>) -> GitError {
+    let message = message.into();
+    if status == 0 {
+        GitError::OpenCode(message)
+    } else {
+        GitError::OpenCode(format!("HTTP {status}: {message}"))
+    }
+}
+
 fn provider_rank(provider_id: &str) -> u8 {
     if provider_id == "opencode" {
         0
@@ -485,10 +491,12 @@ fn strip_wrapping_quotes(s: &str) -> &str {
 }
 
 fn strip_ci_prefix<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
-    let lower = s.to_ascii_lowercase();
     for prefix in prefixes {
-        if lower.starts_with(prefix) {
-            return &s[prefix.len()..];
+        if s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && let Some(after) = s.get(prefix.len()..)
+        {
+            return after;
         }
     }
     s
@@ -496,11 +504,12 @@ fn strip_ci_prefix<'a>(s: &'a str, prefixes: &[&str]) -> &'a str {
 
 fn strip_body_prefix(s: &str) -> Option<&str> {
     for prefix in ["description:", "body:"] {
-        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            let after = &s[prefix.len()..];
-            if after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) {
-                return Some(after);
-            }
+        if s.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && let Some(after) = s.get(prefix.len()..)
+            && (after.is_empty() || after.starts_with(|c: char| c.is_whitespace()))
+        {
+            return Some(after);
         }
     }
     None
@@ -510,9 +519,8 @@ fn discover_service() -> ServiceEndpoint {
     let config_password = read_config_password();
 
     if let Some(url) = non_empty_env("OPENCODE_SERVER") {
-        let password = non_empty_env("OPENCODE_SERVER_PASSWORD")
-            .or_else(|| non_empty_env("OPENCODE_TOKEN"))
-            .or(config_password);
+        let password =
+            non_empty_env("OPENCODE_SERVER_PASSWORD").or_else(|| non_empty_env("OPENCODE_TOKEN"));
         return ServiceEndpoint {
             url: url.trim_end_matches('/').to_string(),
             password,
@@ -553,13 +561,13 @@ fn ensure_service() -> Result<ServiceEndpoint> {
     }
 
     if endpoint.from_env {
-        return Err(GitError::GitHubApi {
-            status: 0,
-            message: format!(
+        return Err(opencode_error(
+            0,
+            format!(
                 "Could not reach OpenCode service at {} (from OPENCODE_SERVER). Verify it is running.",
                 endpoint.url
             ),
-        });
+        ));
     }
 
     if let Some(bin) = find_opencode_binary() {
@@ -579,16 +587,13 @@ fn ensure_service() -> Result<ServiceEndpoint> {
                 bin.display()
             )
         };
-        return Err(GitError::GitHubApi {
-            status: 0,
-            message: detail,
-        });
+        return Err(opencode_error(0, detail));
     }
 
-    Err(GitError::GitHubApi {
-        status: 0,
-        message: "OpenCode service is not running and the `opencode` CLI was not found. Start OpenCode or install the CLI to generate commit messages.".into(),
-    })
+    Err(opencode_error(
+        0,
+        "OpenCode service is not running and the `opencode` CLI was not found. Start OpenCode or install the CLI to generate commit messages.",
+    ))
 }
 
 fn ping_service(endpoint: &ServiceEndpoint) -> std::result::Result<(), String> {
@@ -840,7 +845,8 @@ fn collect_selected_diff(repo_path: &Path, files: &[FileChange], max_bytes: usiz
             continue;
         }
 
-        let section = match diff::read_working_tree_diff(repo_path, file, false, 2, false) {
+        let force_large = matches!(file.selection, LineSelection::Partial(_));
+        let section = match diff::read_working_tree_diff(repo_path, file, false, 3, force_large) {
             Ok(data) => format_file_diff_section(file, &data),
             Err(_) => format!("--- {}: diff unavailable\n", file.path),
         };

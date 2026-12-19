@@ -2,7 +2,7 @@
 //! reflog & recovery, file history, and Git command log viewer.
 
 use git_core::history::format_timestamp;
-use git_core::{BranchKind, CreatePrOptions, ResetMode};
+use git_core::{BranchKind, CreatePrOptions, GitAccount, RepoHost, ResetMode};
 use rune::{Color, Cursor, El, ScrollSpec, col, icon, row, text};
 
 use super::{
@@ -213,6 +213,58 @@ fn discard_selected_lines(s: &AppState, t: &GitTheme, path: &str, line_count: us
     )
 }
 
+fn attached_head_branch(s: &AppState) -> Option<String> {
+    (!s.status.is_detached)
+        .then(|| s.status.current_branch.clone())
+        .flatten()
+}
+
+fn extract_host(url_or_host: &str) -> Option<String> {
+    let trimmed = url_or_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host.trim();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn account_matches_repo_host(account: &GitAccount, repo_host: &RepoHost) -> bool {
+    match repo_host {
+        RepoHost::Origin { host, .. } => {
+            account.is_origin()
+                && extract_host(host).is_some_and(|target| {
+                    extract_host(&account.endpoint).as_deref() == Some(target.as_str())
+                })
+        }
+        RepoHost::GitHub {
+            enterprise_host: Some(host),
+            ..
+        } => {
+            !account.is_origin()
+                && account.is_enterprise
+                && extract_host(host).is_some_and(|target| {
+                    extract_host(&account.endpoint).as_deref() == Some(target.as_str())
+                })
+        }
+        RepoHost::GitHub {
+            enterprise_host: None,
+            ..
+        } => !account.is_origin() && !account.is_enterprise,
+        RepoHost::Other => false,
+    }
+}
+
 fn create_pull_request(
     s: &AppState,
     t: &GitTheme,
@@ -221,17 +273,63 @@ fn create_pull_request(
     account_idx: usize,
     stack_on: Option<u64>,
 ) -> El {
-    let head_branch = s.current_branch_name().to_string();
-    let effective_account_idx = if s.store.accounts.is_empty() {
-        0
-    } else {
-        account_idx.min(s.store.accounts.len() - 1)
-    };
-    let selected_account = s.store.accounts.get(effective_account_idx).cloned();
+    let attached_head = attached_head_branch(s);
+    let head_label = attached_head.clone().unwrap_or_else(|| {
+        if s.status.is_detached {
+            "detached HEAD".to_string()
+        } else {
+            "no branch".to_string()
+        }
+    });
+    let trimmed_base = base_branch.trim();
+    let same_branch = attached_head.is_some() && attached_head.as_deref() == Some(trimmed_base);
     let selected_repo = s.selected_repo();
+    let matching_accounts: Vec<(usize, &GitAccount)> = selected_repo
+        .map(|repo| {
+            s.store
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, acc)| account_matches_repo_host(acc, &repo.host))
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_account_idx = s
+        .account_for_selected_repo()
+        .and_then(|acc| {
+            matching_accounts
+                .iter()
+                .find(|(_, candidate)| candidate.id == acc.id)
+                .map(|(idx, _)| *idx)
+        })
+        .or_else(|| matching_accounts.first().map(|(idx, _)| *idx));
+    let effective_account_idx = if matching_accounts.iter().any(|(idx, _)| *idx == account_idx) {
+        account_idx
+    } else {
+        default_account_idx.unwrap_or(0)
+    };
+    let selected_account = matching_accounts
+        .iter()
+        .find(|(idx, _)| *idx == effective_account_idx)
+        .map(|(_, acc)| (*acc).clone());
     let is_origin = selected_repo.is_some_and(|r| r.is_origin());
     let is_inbound_mirror = selected_repo.is_some_and(|r| r.is_origin_inbound_mirror());
     let forge_name = selected_repo.map(|r| r.forge_name()).unwrap_or("GitHub");
+    let account_target_label = match selected_repo.map(|r| &r.host) {
+        Some(RepoHost::GitHub {
+            enterprise_host: Some(host),
+            ..
+        }) => format!("GitHub Enterprise ({host})"),
+        Some(RepoHost::GitHub {
+            enterprise_host: None,
+            ..
+        }) => "GitHub".to_string(),
+        Some(RepoHost::Origin { host, .. }) if host.eq_ignore_ascii_case("origin.cursor.com") => {
+            "Origin".to_string()
+        }
+        Some(RepoHost::Origin { host, .. }) => format!("Origin ({host})"),
+        Some(RepoHost::Other) | None => forge_name.to_string(),
+    };
     let repo_target = selected_repo.and_then(|r| {
         r.github_owner_repo()
             .map(|(o, n)| (o.to_string(), n.to_string()))
@@ -243,38 +341,89 @@ fn create_pull_request(
     body = body.child(
         row()
             .w_full()
+            .min_w(0.0)
             .px(10.0)
             .py(8.0)
             .gap(8.0)
             .center_y()
+            .flex_wrap()
             .radius(RADIUS)
             .fill(t.box_alt_bg)
             .border(1.0, t.border_muted)
-            .child(icon(&icons::GIT_PULL_REQUEST, 14.0).color(t.accent))
+            .child(
+                icon(&icons::GIT_PULL_REQUEST, 14.0)
+                    .color(t.accent)
+                    .shrink_by(0.0),
+            )
             .child(
                 row()
                     .px(6.0)
                     .h(20.0)
+                    .min_w(0.0)
+                    .max_w_full()
+                    .shrink()
                     .center()
                     .radius(RADIUS_SM)
                     .fill(t.badge_bg)
-                    .child(text(head_branch.clone()).font(FONT_MONO_SM).color(t.text)),
+                    .child(text(head_label).font(FONT_MONO_SM).color(t.text).truncate()),
             )
-            .child(text("→").font(FONT_UI_SEMIBOLD).color(t.text_muted))
+            .child(
+                text("→")
+                    .font(FONT_UI_SEMIBOLD)
+                    .color(t.text_muted)
+                    .shrink_by(0.0),
+            )
             .child(
                 row()
                     .px(6.0)
                     .h(20.0)
+                    .min_w(0.0)
+                    .max_w_full()
+                    .shrink()
                     .center()
                     .radius(RADIUS_SM)
                     .fill(t.badge_bg)
                     .child(
                         text(base_branch.to_string())
                             .font(FONT_MONO_SM)
-                            .color(t.text),
+                            .color(t.text)
+                            .truncate(),
                     ),
             ),
     );
+
+    if attached_head.is_none() {
+        let msg = if s.status.is_detached {
+            "HEAD is detached. Check out or create a branch before creating a pull request."
+        } else {
+            "No branch is checked out. Check out a branch before creating a pull request."
+        };
+        body = body.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(RADIUS_SM)
+                .fill(t.warning_bg)
+                .border(1.0, t.warning_border)
+                .child(icon(&icons::ALERT, 14.0).color(t.warning).shrink_by(0.0))
+                .child(
+                    text(msg)
+                        .font(FONT_SM)
+                        .color(t.text)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    } else if same_branch {
+        body = body.child(hint_text(
+            t,
+            "Choose a different base branch — head and base cannot be the same.",
+        ));
+    }
 
     if is_inbound_mirror {
         body = body.child(
@@ -303,7 +452,10 @@ fn create_pull_request(
     let candidate_bases: Vec<String> = {
         let mut names = Vec::new();
         for b in &s.branches {
-            if b.kind == BranchKind::Local && b.name != head_branch && !names.contains(&b.name) {
+            if b.kind == BranchKind::Local
+                && attached_head.as_deref() != Some(b.name.as_str())
+                && !names.contains(&b.name)
+            {
                 names.push(b.name.clone());
             }
         }
@@ -382,7 +534,12 @@ fn create_pull_request(
     }
 
     // Account selector or warning
-    if s.store.accounts.is_empty() {
+    if repo_target.is_none() {
+        body = body.child(hint_text(
+            t,
+            "This repository has no GitHub or Origin remote.",
+        ));
+    } else if matching_accounts.is_empty() {
         body = body.child(
             row()
                 .w_full()
@@ -393,10 +550,10 @@ fn create_pull_request(
                 .radius(RADIUS_SM)
                 .fill(t.warning_bg)
                 .border(1.0, t.warning_border)
-                .child(icon(&icons::ALERT, 14.0).color(t.warning))
+                .child(icon(&icons::ALERT, 14.0).color(t.warning).shrink_by(0.0))
                 .child(
                     text(format!(
-                        "Sign in to a {forge_name} account in Preferences to create a pull request."
+                        "Sign in to a matching {account_target_label} account in Preferences to create a pull request."
                     ))
                     .font(FONT_SM)
                     .color(t.text)
@@ -405,10 +562,10 @@ fn create_pull_request(
                     .min_w(0.0),
                 ),
         );
-    } else if s.store.accounts.len() > 1 {
+    } else if matching_accounts.len() > 1 {
         let base_owned = base_branch.to_string();
         let mut account_row = row().w_full().gap(6.0).flex_wrap();
-        for (idx, acc) in s.store.accounts.iter().enumerate() {
+        for (idx, acc) in matching_accounts {
             let active = idx == effective_account_idx;
             let label = format!("@{} ({})", acc.login, acc.provider_label());
             let next_base = base_owned.clone();
@@ -431,18 +588,10 @@ fn create_pull_request(
         body = body.child(form_field(t, "Account", account_row));
     }
 
-    if repo_target.is_none() {
-        body = body.child(hint_text(
-            t,
-            "This repository has no GitHub or Origin remote.",
-        ));
-    }
-
     // Unpushed / no-upstream warning banner with quick push
     let needs_upstream = s.status.upstream.is_none();
-    let needs_push = needs_upstream || s.status.ahead_behind.ahead > 0;
+    let needs_push = attached_head.is_some() && (needs_upstream || s.status.ahead_behind.ahead > 0);
     if needs_push {
-        let push_branch = head_branch.clone();
         body = body.child(
             row()
                 .w_full()
@@ -453,7 +602,7 @@ fn create_pull_request(
                 .radius(RADIUS_SM)
                 .fill(t.warning_bg)
                 .border(1.0, t.warning_border)
-                .child(icon(&icons::ALERT, 14.0).color(t.warning))
+                .child(icon(&icons::ALERT, 14.0).color(t.warning).shrink_by(0.0))
                 .child(
                     text(format!(
                         "Push your branch first so {forge_name} has the latest commits."
@@ -468,12 +617,14 @@ fn create_pull_request(
                     t,
                     "create-pr-push-now",
                     "Push now",
-                    s.active_repo_path().is_some(),
+                    s.active_repo_path().is_some() && attached_head.is_some(),
                     move |s: &mut AppState, _| {
-                        if let Some(repo_path) = s.active_repo_path() {
+                        if let (Some(repo_path), Some(branch)) =
+                            (s.active_repo_path(), attached_head_branch(s))
+                        {
                             s.send_bg(BgCommand::Push {
                                 repo_path,
-                                branch: push_branch.clone(),
+                                branch,
                                 set_upstream: needs_upstream,
                                 force_with_lease: false,
                             });
@@ -525,6 +676,9 @@ fn create_pull_request(
     ));
 
     let can_submit = !s.modal_field_1.text.trim().is_empty()
+        && attached_head.is_some()
+        && !trimmed_base.is_empty()
+        && attached_head.as_deref() != Some(trimmed_base)
         && selected_account.is_some()
         && repo_target.is_some();
     let submit_label = if draft {
@@ -532,8 +686,7 @@ fn create_pull_request(
     } else {
         "Create Pull Request"
     };
-    let submit_base = base_branch.to_string();
-    let submit_head = head_branch;
+    let submit_base = trimmed_base.to_string();
     let submit_stack_on = stack_on.filter(|_| is_origin);
 
     dialog_card(t, "dialog-create-pr", "Create Pull Request", 560.0)
@@ -548,7 +701,10 @@ fn create_pull_request(
                     can_submit,
                     move |s: &mut AppState, _| {
                         let title = s.modal_field_1.text.trim().to_string();
-                        if title.is_empty() {
+                        let Some(head) = attached_head_branch(s) else {
+                            return;
+                        };
+                        if title.is_empty() || submit_base.is_empty() || head == submit_base {
                             return;
                         }
                         if let (Some(account), Some((owner, repo))) =
@@ -557,7 +713,7 @@ fn create_pull_request(
                             let opts = CreatePrOptions {
                                 title,
                                 body: s.modal_textarea.text.trim().to_string(),
-                                head: submit_head.clone(),
+                                head,
                                 base: submit_base.clone(),
                                 draft,
                                 stack_on: submit_stack_on,
@@ -716,9 +872,10 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
             let short_sha_reset = entry.short_sha.clone();
             let msg_reset = entry.message.clone();
             let when = format_timestamp(entry.timestamp, s.store.prefs.prefer_absolute_dates);
+            let entry_key = format!("{}-{idx}-{}", entry.selector, entry.short_sha);
 
             let row_el = row()
-                .key(format!("reflog-row-{idx}"))
+                .key(format!("reflog-row-{entry_key}"))
                 .w_full()
                 .px(10.0)
                 .py(7.0)
@@ -737,7 +894,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                 )
                 .child(
                     row()
-                        .key(format!("reflog-sha-{idx}"))
+                        .key(format!("reflog-sha-{entry_key}"))
                         .h(20.0)
                         .px(6.0)
                         .shrink_by(0.0)
@@ -760,6 +917,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                     row()
                         .h(18.0)
                         .px(6.0)
+                        .max_w(140.0)
                         .shrink_by(0.0)
                         .center()
                         .radius(9.0)
@@ -791,7 +949,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                         .shrink_by(0.0)
                         .child(mini_button(
                             t,
-                            format!("reflog-checkout-{idx}"),
+                            format!("reflog-checkout-{entry_key}"),
                             "Checkout",
                             false,
                             move |s: &mut AppState| {
@@ -803,7 +961,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                         ))
                         .child(mini_button(
                             t,
-                            format!("reflog-branch-{idx}"),
+                            format!("reflog-branch-{entry_key}"),
                             "Branch",
                             false,
                             move |s: &mut AppState| {
@@ -814,7 +972,7 @@ fn reflog_dialog(s: &AppState, t: &GitTheme) -> El {
                         ))
                         .child(mini_button(
                             t,
-                            format!("reflog-reset-{idx}"),
+                            format!("reflog-reset-{entry_key}"),
                             "Reset",
                             true,
                             move |s: &mut AppState| {
@@ -896,6 +1054,7 @@ fn file_history_dialog(s: &AppState, t: &GitTheme, path: &str) -> El {
         });
         for (idx, commit) in s.file_history_commits.iter().enumerate() {
             let sha = commit.sha.clone();
+            let selected_commit = commit.clone();
             let target_path = path.to_string();
             let when =
                 format_timestamp(commit.author_timestamp, s.store.prefs.prefer_absolute_dates);
@@ -915,6 +1074,15 @@ fn file_history_dialog(s: &AppState, t: &GitTheme, path: &str) -> El {
                     s.set_tab(SidebarTab::History);
                     s.select_commit(sha.clone(), false, false);
                     s.active_commit_file = Some(target_path.clone());
+                    if !s.fixture_mode
+                        && !s.commits.iter().any(|c| c.sha == sha)
+                        && let Some(repo_path) = s.active_repo_path()
+                    {
+                        s.send_bg(BgCommand::LoadCommitDetails {
+                            repo_path,
+                            commits: vec![selected_commit.clone()],
+                        });
+                    }
                 })
                 .child(theme::avatar_badge_themed(
                     &commit.author_name,
@@ -982,11 +1150,17 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
             } else {
                 (format!("exit {}", entry.exit_code), t.danger, t.danger_bg)
             };
-            let copy_payload = if entry.stderr.trim().is_empty() {
-                entry.command.clone()
-            } else {
-                format!("{}\n{}", entry.command, entry.stderr)
-            };
+            let stdout_preview = entry.stdout_preview.trim();
+            let stderr = entry.stderr.trim();
+            let mut copy_payload = entry.command.clone();
+            if !stdout_preview.is_empty() {
+                copy_payload.push('\n');
+                copy_payload.push_str(stdout_preview);
+            }
+            if !stderr.is_empty() {
+                copy_payload.push('\n');
+                copy_payload.push_str(stderr);
+            }
 
             let mut header = row()
                 .w_full()
@@ -1055,7 +1229,26 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
                 .border(1.0, if ok { t.border_muted } else { t.danger_border })
                 .child(header);
 
-            if !entry.stderr.trim().is_empty() {
+            if !stdout_preview.is_empty() {
+                card = card.child(
+                    col()
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(RADIUS_SM)
+                        .fill(t.box_bg)
+                        .border(1.0, t.border_muted)
+                        .child(
+                            text(stdout_preview.to_string())
+                                .font(FONT_MONO_SM)
+                                .color(t.text_muted)
+                                .wrap()
+                                .selectable(true),
+                        ),
+                );
+            }
+
+            if !stderr.is_empty() {
                 card = card.child(
                     col()
                         .w_full()
@@ -1065,7 +1258,7 @@ fn command_log_dialog(s: &AppState, t: &GitTheme) -> El {
                         .fill(t.danger_bg)
                         .border(1.0, t.danger_border)
                         .child(
-                            text(entry.stderr.trim().to_string())
+                            text(stderr.to_string())
                                 .font(FONT_MONO_SM)
                                 .color(t.danger)
                                 .wrap()

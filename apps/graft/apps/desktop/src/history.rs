@@ -32,6 +32,7 @@ use crate::theme::{
 /// Widest a tag or ref pill gets before its name truncates.
 const TAG_PILL_MAX_W: f32 = 104.0;
 const GRAPH_LANE_W: f32 = 12.0;
+const MAX_GRAPH_LANES: usize = 8;
 
 fn history_rows_version(s: &AppState) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -131,7 +132,10 @@ pub fn sidebar(s: &AppState, t: &GitTheme, branch_rect: Option<[f32; 4]>) -> El 
                 .collect(),
         );
         let build_rows = rows;
-        let reorderable = !s.compare_mode;
+        let reorderable = !s.compare_mode
+            && s.history_search_active.is_none()
+            && s.history_filter.text.trim().is_empty()
+            && !s.store.prefs.history_all_branches;
         let version = history_rows_version(s);
         let theme = *t;
         col()
@@ -284,6 +288,76 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
     let compare_active = s.compare_mode;
     let all_branches = s.store.prefs.history_all_branches;
     let show_graph = s.store.prefs.show_commit_graph;
+    let filter_field = if compare_active {
+        row()
+            .key("history-filter-disabled")
+            .grow(1.0)
+            .min_w(0.0)
+            .h(CONTROL_HEIGHT)
+            .px(8.0)
+            .center_y()
+            .radius(RADIUS)
+            .fill(t.raised_bg)
+            .border(1.0, t.border)
+            .opacity(0.5)
+            .child(
+                text(if s.history_filter.text.is_empty() {
+                    "Filter"
+                } else {
+                    s.history_filter.text.as_str()
+                })
+                .font(FONT_UI)
+                .color(t.text_muted)
+                .truncate(),
+            )
+    } else {
+        let clear = s.history_search_active.is_some().then(|| {
+            row()
+                .key("history-filter-clear")
+                .label("Clear search")
+                .size(18.0, 18.0)
+                .center()
+                .radius(9.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover_overlay)
+                .hover_motion(HOVER_IN, HOVER_OUT)
+                .on_press(|s: &mut AppState| {
+                    s.history_filter.clear();
+                    s.history_search_active = None;
+                    s.request_refresh();
+                })
+                .child(icon(&icons::X, 11.0).color(t.text_muted))
+        });
+        theme::input_with_trailing(
+            t,
+            "history-filter",
+            &s.history_filter,
+            "Filter",
+            |s: &mut AppState| &mut s.history_filter,
+            clear,
+            Some(|s: &mut AppState| {
+                if s.compare_mode {
+                    return;
+                }
+                // Return searches the whole history, past the commits loaded so far;
+                // an empty filter brings the branch log back.
+                let query = s.history_filter.text.trim().to_string();
+                s.history_search_active = if query.is_empty() {
+                    None
+                } else {
+                    Some(query.clone())
+                };
+                if query.is_empty() {
+                    s.request_refresh();
+                } else if let Some(repo_path) = s.active_repo_path() {
+                    s.history_loading = !s.fixture_mode;
+                    s.send_bg(BgCommand::SearchCommits { repo_path, query });
+                }
+            }),
+        )
+        .grow(1.0)
+        .min_w(0.0)
+    };
     row()
         .key("history-filter-bar")
         .w_full()
@@ -291,33 +365,7 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
         .gap(6.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .child(
-            theme::submit_input(
-                t,
-                "history-filter",
-                &s.history_filter,
-                "Filter",
-                |s: &mut AppState| &mut s.history_filter,
-                |s: &mut AppState| {
-                    // Return searches the whole history, past the commits loaded so far;
-                    // an empty filter brings the branch log back.
-                    let query = s.history_filter.text.trim().to_string();
-                    s.history_search_active = if query.is_empty() {
-                        None
-                    } else {
-                        Some(query.clone())
-                    };
-                    if query.is_empty() {
-                        s.request_refresh();
-                    } else if let Some(repo_path) = s.active_repo_path() {
-                        s.history_loading = !s.fixture_mode;
-                        s.send_bg(BgCommand::SearchCommits { repo_path, query });
-                    }
-                },
-            )
-            .grow(1.0)
-            .min_w(0.0),
-        )
+        .child(filter_field)
         .child(filter_icon_toggle(
             t,
             "history-all-branches",
@@ -621,46 +669,74 @@ fn commit_matches(commit: &Commit, query: &str) -> bool {
         || commit.sha.starts_with(query)
 }
 
-/// Loads a commit picked from the list on screen when it lives outside the branch log that
+/// Loads selected commits from the list on screen when any lives outside the branch log that
 /// `select_commit` searches (Compare's Ahead and Behind commits).
-fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>, sha: &str) {
-    if s.fixture_mode
-        || s.selected_commit_shas.len() != 1
-        || s.commits.iter().any(|commit| commit.sha == sha)
-    {
+fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>) {
+    if s.fixture_mode || s.selected_commit_shas.is_empty() {
         return;
     }
-    if let (Some(repo_path), Some(commit)) = (
-        s.active_repo_path(),
-        rows.iter().find(|commit| commit.sha == sha),
-    ) {
-        s.send_bg(BgCommand::LoadCommitDetails {
-            repo_path,
-            commits: vec![commit.clone()],
-        });
+    let any_missing = s
+        .selected_commit_shas
+        .iter()
+        .any(|sha| !s.commits.iter().any(|commit| &commit.sha == sha));
+    if !any_missing {
+        return;
     }
+    let commits: Vec<Commit> = rows
+        .iter()
+        .filter(|commit| s.selected_commit_shas.iter().any(|sha| sha == &commit.sha))
+        .cloned()
+        .collect();
+    if !commits.is_empty()
+        && let Some(repo_path) = s.active_repo_path()
+    {
+        s.send_bg(BgCommand::LoadCommitDetails { repo_path, commits });
+    }
+}
+
+fn is_linear_branch_view(s: &AppState) -> bool {
+    !s.compare_mode && !s.store.prefs.history_all_branches && s.history_search_active.is_none()
 }
 
 /// Squash rewrites one unbroken run of the log, so a cmd-clicked selection that skips commits
 /// cannot be squashed.
 fn selection_contiguous(s: &AppState) -> bool {
+    if !is_linear_branch_view(s) {
+        return false;
+    }
     let mut positions: Vec<usize> = s
         .selected_commit_shas
         .iter()
         .filter_map(|sha| s.commits.iter().position(|commit| &commit.sha == sha))
         .collect();
-    // Compare commits aren't part of the branch log, so leave that selection's Squash alone.
-    if positions.len() < s.selected_commit_shas.len() {
-        return true;
+    if positions.len() != s.selected_commit_shas.len() {
+        return false;
     }
     positions.sort_unstable();
     positions.windows(2).all(|pair| pair[1] == pair[0] + 1)
 }
 
+fn reorder_is_noop(rows: &[Commit], shas: &[String], gap: usize) -> bool {
+    let mut moved_positions: Vec<usize> = shas
+        .iter()
+        .filter_map(|ms| rows.iter().position(|c| &c.sha == ms))
+        .collect();
+    if moved_positions.is_empty() {
+        return true;
+    }
+    moved_positions.sort_unstable();
+    moved_positions.windows(2).all(|w| w[1] == w[0] + 1)
+        && matches!(
+            (moved_positions.first(), moved_positions.last()),
+            (Some(&first), Some(&last)) if gap >= first && gap <= last + 1
+        )
+}
+
 fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
-    let lanes = graph.width_lanes.max(1);
+    let lanes = graph.width_lanes.clamp(1, MAX_GRAPH_LANES);
+    let max_lane = lanes - 1;
     let rail_w = lanes as f32 * GRAPH_LANE_W + 8.0;
-    let mut rail = el().w(rail_w).h_full().shrink_by(0.0);
+    let mut rail = el().w(rail_w).h_full().shrink_by(0.0).clip_rounded(0.0);
 
     let line_color = |color_idx: usize| {
         if highlighted {
@@ -673,6 +749,9 @@ fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
     let mid = COMMIT_ROW_HEIGHT * 0.5;
     let elbow_y = mid + 8.0;
     for &(lane, color_idx) in &graph.incoming {
+        if lane > max_lane {
+            continue;
+        }
         let x = lane as f32 * GRAPH_LANE_W + 7.0;
         rail = rail.child(
             el().absolute(x, 0.0)
@@ -683,6 +762,9 @@ fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
     }
 
     for &(from, to, color_idx) in &graph.outgoing {
+        if from > max_lane && to > max_lane {
+            continue;
+        }
         let c = line_color(color_idx);
         let x1 = from as f32 * GRAPH_LANE_W + 7.0;
         if from == to {
@@ -695,21 +777,26 @@ fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
         } else {
             let x2 = to as f32 * GRAPH_LANE_W + 7.0;
             let left = x1.min(x2);
-            let width = (x1 - x2).abs() + 2.0;
-            rail = rail
-                .child(
+            let right = (x1.max(x2) + 2.0).min(rail_w);
+            if from <= max_lane {
+                rail = rail.child(
                     el().absolute(x1, mid)
                         .w(2.0)
                         .h((elbow_y - mid) + 2.0)
                         .fill(c),
-                )
-                .child(el().absolute(left, elbow_y).w(width).h(2.0).fill(c))
-                .child(
+                );
+            }
+            if right > left {
+                rail = rail.child(el().absolute(left, elbow_y).w(right - left).h(2.0).fill(c));
+            }
+            if to <= max_lane {
+                rail = rail.child(
                     el().absolute(x2, elbow_y)
                         .w(2.0)
                         .h(COMMIT_ROW_HEIGHT - elbow_y)
                         .fill(c),
                 );
+            }
         }
     }
 
@@ -718,7 +805,7 @@ fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
     } else {
         theme::graph_lane_color(t.dark, graph.color)
     };
-    let dot_cx = graph.lane as f32 * GRAPH_LANE_W + 8.0;
+    let dot_cx = graph.lane.min(max_lane) as f32 * GRAPH_LANE_W + 8.0;
     let dot = if graph.is_merge {
         let bg = if highlighted {
             t.box_selected_active_bg
@@ -742,7 +829,7 @@ fn graph_rail(t: &GitTheme, graph: &CommitGraphRow, highlighted: bool) -> El {
 fn ref_pill(t: &GitTheme, raw_ref: &str, on_accent: bool) -> El {
     let (label, is_head) = match raw_ref.strip_prefix("HEAD -> ") {
         Some(branch) => (branch, true),
-        None => (raw_ref, false),
+        None => (raw_ref, raw_ref == "HEAD"),
     };
     let (fill, border_color, ink) = if on_accent {
         (
@@ -766,6 +853,27 @@ fn ref_pill(t: &GitTheme, raw_ref: &str, on_accent: bool) -> El {
         .border(1.0, border_color)
         .shrink_by(0.0)
         .child(text(label.to_string()).font(FONT_XS).color(ink).truncate())
+}
+
+fn overflow_pill(t: &GitTheme, hidden: usize, on_accent: bool) -> El {
+    let (fill, border_color, ink) = if on_accent {
+        (
+            t.text_on_accent.alpha(0.14),
+            t.text_on_accent.alpha(0.28),
+            t.text_on_accent.alpha(0.85),
+        )
+    } else {
+        (t.box_alt_bg, t.border, t.text_muted)
+    };
+    row()
+        .h(16.0)
+        .px(5.0)
+        .center()
+        .radius(8.0)
+        .fill(fill)
+        .border(1.0, border_color)
+        .shrink_by(0.0)
+        .child(text(format!("+{hidden}")).font(FONT_XS).color(ink))
 }
 
 /// A 50px commit row: the summary line carries branch refs, tags and the unpushed arrow at its
@@ -845,6 +953,7 @@ fn commit_row(
     }
 
     let badges_row = if !squash_target && (!commit.refs.is_empty() || !commit.tags.is_empty()) {
+        const MAX_PILLS_PER_KIND: usize = 2;
         let mut pills = row()
             .w_full()
             .min_w(0.0)
@@ -852,11 +961,16 @@ fn commit_row(
             .center_y()
             .gap(4.0)
             .clip_rounded(0.0);
-        for r in commit.refs.iter().take(2) {
+        for r in commit.refs.iter().take(MAX_PILLS_PER_KIND) {
             pills = pills.child(ref_pill(t, r, highlighted));
         }
-        for tag in commit.tags.iter().take(2) {
+        for tag in commit.tags.iter().take(MAX_PILLS_PER_KIND) {
             pills = pills.child(tag_pill(t, tag, highlighted));
+        }
+        let hidden = commit.refs.len().saturating_sub(MAX_PILLS_PER_KIND)
+            + commit.tags.len().saturating_sub(MAX_PILLS_PER_KIND);
+        if hidden > 0 {
+            pills = pills.child(overflow_pill(t, hidden, highlighted));
         }
         Some(pills)
     } else {
@@ -896,12 +1010,17 @@ fn commit_row(
     } else {
         None
     };
+    let (pad_y, row_gap) = if badges_row.is_some() {
+        (2.0, 1.0)
+    } else {
+        (4.0, 2.0)
+    };
     let mut text_col = col()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .py(4.0)
-        .gap(2.0)
+        .py(pad_y)
+        .gap(row_gap)
         .justify_center()
         .child(summary);
     if let Some(pills) = badges_row {
@@ -960,7 +1079,7 @@ fn commit_row(
     row_el = row_el.on_press(move |s: &mut AppState, tx: &mut Tx| {
         let mods = tx.mods();
         s.select_commit(press_sha.clone(), mods.cmd || mods.ctrl, mods.shift);
-        load_visible_commit(s, &press_rows, &press_sha);
+        load_visible_commit(s, &press_rows);
     });
 
     if reorderable {
@@ -1039,7 +1158,7 @@ fn commit_row(
                                 && drag_rows
                                     .get(gap)
                                     .is_some_and(|c| shas.iter().any(|sha| sha == &c.sha)));
-                        if !merges_into_block {
+                        if !merges_into_block && !reorder_is_noop(&drag_rows, &shas, gap) {
                             hover_reorder_before = Some(gap);
                         }
                     }
@@ -1088,27 +1207,25 @@ fn commit_row(
                         return;
                     }
                     if let Some(gap) = hover_reorder_before {
-                        let mut moved_positions: Vec<usize> = shas
-                            .iter()
-                            .filter_map(|ms| drag_rows.iter().position(|c| &c.sha == ms))
-                            .collect();
-                        moved_positions.sort_unstable();
-                        let is_noop = moved_positions.windows(2).all(|w| w[1] == w[0] + 1)
-                            && matches!(
-                                (moved_positions.first(), moved_positions.last()),
-                                (Some(&first), Some(&last)) if gap >= first && gap <= last + 1
-                            );
-                        if !is_noop && let Some(repo_path) = s.active_repo_path() {
-                            // The move lands above the row before the gap: gap 0 is the newest commit
-                            // (the end of the rebase todo), a gap takes the row above it as "before".
-                            let before_sha = if gap == 0 {
-                                None
-                            } else {
-                                drag_rows.get(gap - 1).map(|commit| commit.sha.clone())
-                            };
+                        if reorder_is_noop(&drag_rows, &shas, gap) {
+                            return;
+                        }
+                        if let Some(repo_path) = s.active_repo_path() {
+                            // The move lands immediately older than `before_sha`: gap 0 is the
+                            // newest commit (the end of the rebase todo), otherwise walk backward
+                            // to the nearest unmoved row above the gap.
+                            let before_sha = drag_rows[..gap.min(drag_rows.len())]
+                                .iter()
+                                .rev()
+                                .find(|c| !shas.iter().any(|sha| sha == &c.sha))
+                                .map(|c| c.sha.clone());
+                            // `drag_rows` is newest-first, while `ReorderCommits` emits
+                            // `moved_shas` verbatim into Git's oldest-first rebase todo.
+                            let mut moved_shas = shas;
+                            moved_shas.reverse();
                             s.send_bg(BgCommand::ReorderCommits {
                                 repo_path,
-                                moved_shas: shas,
+                                moved_shas,
                                 before_sha,
                             });
                         }
@@ -1128,27 +1245,43 @@ fn commit_row(
         {
             s.select_commit(menu_sha.clone(), false, false);
         }
-        load_visible_commit(s, &menu_rows, &menu_sha);
+        load_visible_commit(s, &menu_rows);
+        let linear_branch_view = is_linear_branch_view(s);
         let head_commit = s.commits.first();
-        let head = head_commit
-            .map(|commit| commit.sha == menu_sha)
-            .unwrap_or(false);
+        let head_matches = s
+            .status
+            .head_sha
+            .as_deref()
+            .is_none_or(|head_sha| head_sha == menu_sha);
+        let head = linear_branch_view
+            && head_matches
+            && head_commit.is_some_and(|commit| commit.sha == menu_sha);
         let commit_pos = s.commits.iter().position(|c| c.sha == menu_sha);
-        let target_commit = commit_pos.and_then(|pos| s.commits.get(pos));
-        let can_undo = head
-            && head_commit
-                .map(|commit| commit.is_unpushed)
-                .unwrap_or(false);
-        let has_parent = target_commit
-            .map(|c| !c.parent_shas.is_empty())
-            .unwrap_or(false);
-        let fixup_target_sha = commit_pos.and_then(|pos| {
-            let c = s.commits.get(pos)?;
-            if !c.is_unpushed || c.parent_shas.len() > 1 {
-                return None;
-            }
-            s.commits.get(pos + 1).map(|prev| prev.sha.clone())
-        });
+        let target_commit = commit_pos
+            .and_then(|pos| s.commits.get(pos))
+            .or_else(|| menu_rows.iter().find(|c| c.sha == menu_sha));
+        let can_undo =
+            linear_branch_view && head && head_commit.is_some_and(|commit| commit.is_unpushed);
+        let has_parent = target_commit.is_some_and(|c| !c.parent_shas.is_empty());
+        let is_merge = target_commit.is_some_and(|c| c.parent_shas.len() > 1);
+        let can_reword = linear_branch_view && (!is_merge || head);
+        let can_drop = linear_branch_view && has_parent && (!is_merge || head);
+        let can_revert = !is_merge;
+        let fixup_target_sha = if linear_branch_view {
+            commit_pos.and_then(|pos| {
+                let c = s.commits.get(pos)?;
+                if !c.is_unpushed || c.parent_shas.len() > 1 {
+                    return None;
+                }
+                let prev = s.commits.get(pos + 1)?;
+                c.parent_shas
+                    .first()
+                    .is_some_and(|p| p == &prev.sha)
+                    .then(|| prev.sha.clone())
+            })
+        } else {
+            None
+        };
         let multi = s.selected_commit_shas.len() > 1 && selection_contiguous(s);
         let forge_name = s
             .selected_repo()
@@ -1164,7 +1297,7 @@ fn commit_row(
             menu_item("Amend commit", head, ContextMenuAction::AmendCommit),
             menu_item(
                 "Reword Commit…",
-                true,
+                can_reword,
                 ContextMenuAction::RewordCommit(sha.clone()),
             ),
             menu_item("Undo commit", can_undo, ContextMenuAction::UndoCommit),
@@ -1181,7 +1314,7 @@ fn commit_row(
         }
         items.push(menu_item_danger(
             "Drop Commit…",
-            has_parent,
+            can_drop,
             ContextMenuAction::DropCommit(sha.clone()),
         ));
         items.extend([
@@ -1214,7 +1347,7 @@ fn commit_row(
             ),
             menu_item(
                 "Revert commit",
-                true,
+                can_revert,
                 ContextMenuAction::RevertCommit(sha.clone()),
             ),
             ContextMenuItem::Separator,

@@ -198,7 +198,9 @@ impl Twin {
             }),
             CreateCommit { repo_path, req } => self.commit(&repo_path, req),
             UndoLastCommit { repo_path } => self.with_mut(&repo_path, |repo, wt, _| {
-                let Some(head) = repo.head_sha(wt) else { return Vec::new() };
+                let Some(head) = repo.head_sha(wt) else {
+                    return failed("There is no commit to undo.");
+                };
                 match repo.commits[&head].parents.first().cloned() {
                     Some(parent) => {
                         repo.move_head(wt, parent);
@@ -209,6 +211,9 @@ impl Twin {
             }),
             RevertCommit { repo_path, sha } => self.revert(&repo_path, &sha),
             ResetToCommit { repo_path, sha, mode } => self.with_mut(&repo_path, |repo, wt, _| {
+                if !repo.commits.contains_key(&sha) {
+                    return failed("That commit is gone.");
+                }
                 let untracked = repo.untracked(wt);
                 repo.move_head(wt, sha.clone());
                 if mode == ResetMode::Hard {
@@ -274,7 +279,10 @@ impl Twin {
             SwitchBranch { repo_path, name, is_remote, stash_first } => self.with_mut(&repo_path, |repo, wt, now| repo.switch(wt, &name, is_remote, stash_first, now)),
             RenameBranch { repo_path, old_name, new_name } => self.with_mut(&repo_path, |repo, _, _| {
                 let new_name = branch_ops::sanitize_branch_name(&new_name);
-                if new_name.is_empty() || repo.branches.contains_key(&new_name) {
+                if new_name.is_empty() {
+                    return failed("A branch needs a name.");
+                }
+                if repo.branches.contains_key(&new_name) {
                     return failed(format!("A branch named {new_name} already exists."));
                 }
                 let Some(tip) = repo.branches.remove(&old_name) else { return failed(format!("There's no branch named {old_name}.")) };
@@ -341,7 +349,11 @@ impl Twin {
                 let old = head.get(file.old_path.as_deref().unwrap_or(&file.path)).map_or("", |c| c.as_ref()).to_string();
                 let new = repo.worktrees[wt].work.get(&file.path).map_or("", |c| c.as_ref()).to_string();
                 let kept = with_selection(&file, &old, &new, &selection, true);
-                repo.worktrees[wt].work.insert(file.path.clone(), kept.into());
+                if kept.is_empty() && !head.contains_key(&file.path) {
+                    repo.worktrees[wt].work.remove(&file.path);
+                } else {
+                    repo.worktrees[wt].work.insert(file.path.clone(), kept.into());
+                }
                 done("Discarded selected lines")
             }),
             DiscardAll { repo_path } => self.with_mut(&repo_path, |repo, wt, _| {
@@ -397,7 +409,10 @@ impl Twin {
             }),
             CreateTag { repo_path, name, target_sha, .. } => self.with_mut(&repo_path, |repo, _, _| {
                 let name = name.trim().to_string();
-                if name.is_empty() || repo.tags.iter().any(|(tag, _)| *tag == name) {
+                if name.is_empty() {
+                    return failed("A tag needs a name.");
+                }
+                if repo.tags.iter().any(|(tag, _)| *tag == name) {
                     return failed(format!("A tag named {name} already exists."));
                 }
                 repo.tags.push((name, target_sha.clone()));
@@ -412,6 +427,9 @@ impl Twin {
                     return failed(format!("{} is already a worktree.", target_path.display()));
                 }
                 let branch = branch_ops::sanitize_branch_name(&branch_name);
+                if branch.is_empty() {
+                    return failed("A branch needs a name.");
+                }
                 if create_new_branch {
                     if repo.branches.contains_key(&branch) {
                         return failed(format!("A branch named {branch} already exists."));
@@ -433,7 +451,14 @@ impl Twin {
             }),
             RenameWorktree { old_path, new_name, .. } => {
                 let Some((r, w)) = self.at(&old_path) else { return failed("That worktree is gone.") };
-                let new_path = old_path.with_file_name(new_name.trim());
+                let new_name = new_name.trim();
+                if new_name.is_empty() {
+                    return failed("A worktree needs a name.");
+                }
+                if new_name.contains(['/', '\\']) || matches!(new_name, "." | "..") {
+                    return failed(format!("Invalid worktree name: {new_name}."));
+                }
+                let new_path = old_path.with_file_name(new_name);
                 if self.demo.repos[r].worktrees.iter().any(|worktree| worktree.path == new_path) {
                     return failed(format!("{} is already a worktree.", new_path.display()));
                 }
@@ -472,7 +497,9 @@ impl Twin {
                 if !remote_url.trim().is_empty() {
                     repo.meta.remote_url = Some(remote_url.trim().to_string());
                 }
-                repo.worktrees[wt].work.insert(".gitignore".into(), gitignore.as_str().into());
+                if !gitignore.is_empty() || repo.worktrees[wt].work.contains_key(".gitignore") {
+                    repo.worktrees[wt].work.insert(".gitignore".into(), gitignore.as_str().into());
+                }
                 repo.user.0 = user_name.trim().to_string();
                 repo.user.1 = user_email.trim().to_string();
                 done("")
@@ -1253,15 +1280,13 @@ impl DemoRepo {
                 worktree.path.display()
             ));
         }
-        let tip = match self.branches.get(&local) {
-            Some(tip) => tip.clone(),
+        let (tip, create_tracking) = match self.branches.get(&local) {
+            Some(tip) => (tip.clone(), false),
             None => {
                 let Some(tip) = self.remotes.get(name).cloned() else {
                     return failed(format!("There's no branch named {name}."));
                 };
-                self.branches.insert(local.clone(), tip.clone());
-                self.upstreams.insert(local.clone(), name.to_string());
-                tip
+                (tip, true)
             }
         };
         if stash_first && let Some(current) = self.branch_name(wt) {
@@ -1272,6 +1297,10 @@ impl DemoRepo {
                 "Your changes to {} would be overwritten by switching to {local}. Commit or stash them first.",
                 paths.join(", ")
             ));
+        }
+        if create_tracking {
+            self.branches.insert(local.clone(), tip);
+            self.upstreams.insert(local.clone(), name.to_string());
         }
         self.worktrees[wt].head = Head::Branch(local);
         done("Switched branch")

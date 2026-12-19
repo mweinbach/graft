@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ use rune_kit::syntax::SyntaxTheme;
 use crate::icons;
 use crate::state::{
     AppState, BgCommand, ContextMenuAction, ContextMenuItem, ContextMenuState, Dialog, DragState,
-    SidebarTab,
+    Foldout, SidebarTab,
 };
 use crate::theme::{
     self, DIFF_LINE_HEIGHT, FILE_ROW_HEIGHT, FONT_DIFF, FONT_DIFF_NUM, FONT_MD, FONT_SM,
@@ -144,16 +144,7 @@ pub fn render_file_diff_with_width(
         && is_text_diff
         && let Some(text_diff) = diff
     {
-        let selectable = interactive && !s.store.prefs.hide_whitespace_changes;
-        let flat = flattened_diff(
-            text_diff,
-            s.diff_revision,
-            s.store.prefs.diff_mode,
-            selectable,
-            viewport_w,
-            s.store.prefs.diff_wrap_lines,
-            s.diff_search.text.as_str(),
-        );
+        let flat = flattened_diff(text_diff, s.diff_revision, s.store.prefs.diff_mode);
         let matches = compute_search_matches(
             &flat.rows,
             s.diff_search.text.as_str(),
@@ -192,10 +183,12 @@ pub fn jump_hunk(s: &AppState, tx: &mut Tx, forward: bool) {
         return;
     }
     let count = hunk_rows.len();
-    let prev = LAST_HUNK_JUMP_PATH.with(|path_cell| {
-        let mut last_path = path_cell.borrow_mut();
-        if *last_path != diff.path {
-            *last_path = diff.path.clone();
+    let prev = LAST_HUNK_JUMP_KEY.with(|key_cell| {
+        let mut last_key = key_cell.borrow_mut();
+        if last_key.0 != s.active_tab || last_key.1 != s.diff_revision || last_key.2 != diff.path {
+            *last_key = (s.active_tab, s.diff_revision, diff.path.clone());
+            LAST_HUNK_JUMP_INDEX.set(usize::MAX);
+        } else if LAST_HUNK_JUMP_INDEX.get() >= count {
             LAST_HUNK_JUMP_INDEX.set(usize::MAX);
         }
         LAST_HUNK_JUMP_INDEX.get()
@@ -213,7 +206,7 @@ pub fn jump_hunk(s: &AppState, tx: &mut Tx, forward: bool) {
 }
 
 /// Where a rendered diff came from, so the Diff Options actions reload the right thing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum DiffSource {
     Changes,
     Stash,
@@ -221,12 +214,12 @@ enum DiffSource {
 }
 
 fn diff_source(s: &AppState, interactive: bool) -> DiffSource {
-    if s.viewing_stash {
-        DiffSource::Stash
-    } else if interactive {
-        DiffSource::Changes
-    } else {
+    if !interactive && s.active_tab == SidebarTab::History {
         DiffSource::History
+    } else if s.viewing_stash {
+        DiffSource::Stash
+    } else {
+        DiffSource::Changes
     }
 }
 
@@ -305,10 +298,8 @@ fn reload_diff(s: &mut AppState, source: DiffSource, force_large: bool) {
 }
 
 pub fn viewed_stash(s: &AppState) -> Option<&StashEntry> {
-    s.status
-        .stashes
-        .get(s.active_stash_index)
-        .or_else(|| s.status.stashes.first())
+    let last = s.status.stashes.len().checked_sub(1)?;
+    s.status.stashes.get(s.active_stash_index.min(last))
 }
 
 fn stash_file<'a>(s: &AppState, stash: &'a StashEntry) -> Option<&'a FileChange> {
@@ -482,16 +473,24 @@ fn conflict_banner(t: &GitTheme, path: &str) -> El {
         .py(4.0)
         .gap(6.0)
         .center_y()
+        .flex_wrap()
         .fill(t.warning_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.warning_border)
-        .child(icon(&icons::ALERT, 14.0).color(t.warning).shrink_by(0.0))
         .child(
-            text("This file has merge conflicts")
-                .font(FONT_SM_SEMIBOLD)
-                .color(t.text)
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::ALERT, 14.0).color(t.warning).shrink_by(0.0))
+                .child(
+                    text("This file has merge conflicts")
+                        .font(FONT_SM_SEMIBOLD)
+                        .color(t.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
         )
         .child(resolve_btn(
             "conflict-use-ours",
@@ -550,28 +549,31 @@ fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     if needle_chars.is_empty() {
         return ranges;
     }
-    let mut lower_chars: Vec<(usize, char)> = Vec::new();
-    for (byte_idx, ch) in haystack.char_indices() {
+    let mut lower_chars: Vec<(usize, usize, char)> = Vec::new();
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
         for lc in ch.to_lowercase() {
-            lower_chars.push((byte_idx, lc));
+            lower_chars.push((orig_start, orig_end, lc));
         }
     }
     let mut i = 0;
     while i + needle_chars.len() <= lower_chars.len() {
-        if lower_chars[i..i + needle_chars.len()]
-            .iter()
-            .zip(needle_chars.iter())
-            .all(|((_, a), b)| a == b)
+        let start = lower_chars[i].0;
+        let at_char_start = i == 0 || lower_chars[i - 1].0 != start;
+        if at_char_start
+            && lower_chars[i..i + needle_chars.len()]
+                .iter()
+                .zip(needle_chars.iter())
+                .all(|((_, _, a), b)| a == b)
         {
-            let start = lower_chars[i].0;
-            let end_idx = i + needle_chars.len();
-            let end = if end_idx < lower_chars.len() {
-                lower_chars[end_idx].0
-            } else {
-                haystack.len()
-            };
-            if start < end && haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
-                ranges.push(start..end);
+            let end = lower_chars[i + needle_chars.len() - 1].1;
+            let range = start..end;
+            if start < end
+                && haystack.is_char_boundary(start)
+                && haystack.is_char_boundary(end)
+                && ranges.last() != Some(&range)
+            {
+                ranges.push(range);
             }
             i += needle_chars.len();
         } else {
@@ -581,11 +583,25 @@ fn find_ci_ranges(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn compute_search_matches(
-    rows: &[FlatDiffRow],
-    query: &str,
-    raw_active: usize,
-) -> DiffSearchMatches {
+/// Returns `0` while `raw_index` is still the stale value from before the latest query change,
+/// since `text_input::on_edit` only hands back `&mut TextEdit` and cannot reset it directly.
+fn effective_search_index(query: &str, raw_index: usize) -> usize {
+    LAST_SEARCH_STATE.with_borrow_mut(|(last_query, stale_raw)| {
+        if last_query.as_str() != query {
+            last_query.clear();
+            last_query.push_str(query);
+            *stale_raw = Some(raw_index);
+            0
+        } else if *stale_raw == Some(raw_index) {
+            0
+        } else {
+            *stale_raw = None;
+            raw_index
+        }
+    })
+}
+
+fn collect_search_matches(rows: &[FlatDiffRow], query: &str) -> (Vec<usize>, Vec<usize>) {
     let mut match_rows = Vec::new();
     let mut row_offsets = Vec::with_capacity(rows.len());
     if !query.is_empty() {
@@ -615,8 +631,18 @@ fn compute_search_matches(
     } else {
         row_offsets.resize(rows.len(), 0);
     }
+    (match_rows, row_offsets)
+}
+
+fn compute_search_matches(
+    rows: &[FlatDiffRow],
+    query: &str,
+    raw_active: usize,
+) -> DiffSearchMatches {
+    let (match_rows, row_offsets) = collect_search_matches(rows, query);
     let total = match_rows.len();
-    let active = if total > 0 { raw_active % total } else { 0 };
+    let effective = effective_search_index(query, raw_active);
+    let active = if total > 0 { effective % total } else { 0 };
     DiffSearchMatches {
         total,
         active,
@@ -625,18 +651,50 @@ fn compute_search_matches(
     }
 }
 
+fn active_search_match_rows(s: &AppState) -> Vec<usize> {
+    if s.diff_search.text.is_empty() {
+        return Vec::new();
+    }
+    let diff = match s.active_tab {
+        SidebarTab::Changes if s.viewing_stash => {
+            let expected = viewed_stash(s)
+                .filter(|st| st.files_loaded)
+                .and_then(|st| stash_file(s, st));
+            s.active_diff
+                .as_ref()
+                .filter(|d| expected.is_some_and(|f| f.path == d.path))
+        }
+        SidebarTab::Changes => s
+            .active_diff
+            .as_ref()
+            .filter(|d| s.active_change_path.as_deref() == Some(d.path.as_str())),
+        SidebarTab::History => s.commit_file_diff.as_ref(),
+    };
+    let Some(diff) = diff else {
+        return Vec::new();
+    };
+    let flat = flattened_diff(diff, s.diff_revision, s.store.prefs.diff_mode);
+    collect_search_matches(&flat.rows, s.diff_search.text.as_str()).0
+}
+
 fn step_search_match(s: &mut AppState, tx: &mut Tx, match_rows: &[usize], forward: bool) {
     let total = match_rows.len();
     if total == 0 {
         return;
     }
-    let cur = s.diff_search_match_index % total;
+    let cur =
+        effective_search_index(s.diff_search.text.as_str(), s.diff_search_match_index) % total;
     let next = if forward {
         (cur + 1) % total
     } else {
         (cur + total - 1) % total
     };
     s.diff_search_match_index = next;
+    LAST_SEARCH_STATE.with_borrow_mut(|state| {
+        state.0.clear();
+        state.0.push_str(s.diff_search.text.as_str());
+        state.1 = None;
+    });
     let target_y = (match_rows[next] as f32 * DIFF_LINE_HEIGHT - 120.0).max(0.0);
     tx.scroll_to_y("diff-body", target_y);
 }
@@ -683,13 +741,15 @@ fn diff_search_bar(s: &AppState, t: &GitTheme, matches: &DiffSearchMatches) -> E
     } else {
         format!("{} of {}", matches.active + 1, matches.total)
     };
-    let rows_enter = Rc::clone(&matches.match_rows);
     let rows_prev = Rc::clone(&matches.match_rows);
     let rows_next = Rc::clone(&matches.match_rows);
     let has_matches = matches.total > 0;
 
     let input = row()
-        .w(220.0)
+        .max_w(220.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(80.0)
         .h(24.0)
         .px(8.0)
         .center_y()
@@ -698,7 +758,6 @@ fn diff_search_bar(s: &AppState, t: &GitTheme, matches: &DiffSearchMatches) -> E
         .border(1.0, t.border)
         .focus_within_ring(1.0, -1.0, t.focus)
         .clip_rounded(RADIUS_SM)
-        .shrink_by(0.0)
         .child(
             text_input(&s.diff_search, FONT_UI)
                 .key("diff-search-input")
@@ -712,8 +771,9 @@ fn diff_search_bar(s: &AppState, t: &GitTheme, matches: &DiffSearchMatches) -> E
                 .placeholder("Find in diff…", t.text_muted)
                 .caret(t.text, t.accent.alpha(0.35))
                 .on_edit(|s: &mut AppState| &mut s.diff_search)
-                .on_submit(move |s: &mut AppState, tx: &mut Tx| {
-                    step_search_match(s, tx, &rows_enter, true);
+                .on_submit(|s: &mut AppState, tx: &mut Tx| {
+                    let rows = active_search_match_rows(s);
+                    step_search_match(s, tx, &rows, true);
                 }),
         );
 
@@ -767,6 +827,7 @@ fn diff_search_bar(s: &AppState, t: &GitTheme, matches: &DiffSearchMatches) -> E
                 false,
                 |s: &mut AppState| {
                     s.diff_search_open = false;
+                    s.diff_search_match_index = 0;
                 },
             )
             .label("Close find bar"),
@@ -858,23 +919,25 @@ fn diff_options_popover(s: &AppState, t: &GitTheme, path: &str, source: DiffSour
             },
         ));
     }
-    let expand_path = path.to_string();
-    body = body.child(
-        theme::secondary_button(
-            t,
-            "diff-options-expand-file",
-            "Expand whole file",
-            true,
-            move |s: &mut AppState, _tx: &mut Tx| {
-                s.diff_context_by_file
-                    .insert(expand_path.clone(), WHOLE_FILE_CONTEXT_LINES);
-                s.diff_options_open = false;
-                reload_diff(s, source, true);
-            },
-        )
-        .w_full()
-        .mt(4.0),
-    );
+    if source != DiffSource::Stash {
+        let expand_path = path.to_string();
+        body = body.child(
+            theme::secondary_button(
+                t,
+                "diff-options-expand-file",
+                "Expand whole file",
+                true,
+                move |s: &mut AppState, _tx: &mut Tx| {
+                    s.diff_context_by_file
+                        .insert(expand_path.clone(), WHOLE_FILE_CONTEXT_LINES);
+                    s.diff_options_open = false;
+                    reload_diff(s, source, true);
+                },
+            )
+            .w_full()
+            .mt(4.0),
+        );
+    }
     let history_path = path.to_string();
     body = body.child(
         theme::secondary_button(
@@ -915,11 +978,12 @@ fn diff_options_popover(s: &AppState, t: &GitTheme, path: &str, source: DiffSour
             .label("Close Diff Options"),
         );
 
-    let card = col()
+    let is_top_modal =
+        s.context_menu.is_none() && s.dialog == Dialog::None && s.foldout == Foldout::None;
+    let mut card = col()
         .key("diff-options")
         .role("dialog")
         .label("Diff Options")
-        .modal(true, |s: &mut AppState| s.diff_options_open = false)
         .pin(None, Some(FILE_HEADER_HEIGHT + 4.0), Some(6.0), None)
         .w(DIFF_OPTIONS_W)
         .fill(t.raised_bg)
@@ -932,6 +996,9 @@ fn diff_options_popover(s: &AppState, t: &GitTheme, path: &str, source: DiffSour
         .transition_motion(SPRING_POPOVER, SPRING_POPOVER)
         .child(head)
         .child(body);
+    if is_top_modal {
+        card = card.modal(true, |s: &mut AppState| s.diff_options_open = false);
+    }
     theme::floating(t, card)
 }
 
@@ -1135,7 +1202,11 @@ fn stash_diff_pane(s: &AppState, t: &GitTheme, viewport_w: f32) -> El {
             .min_w(0.0)
             .h_full()
     } else {
-        render_file_diff_with_width(s, t, file, s.active_diff.as_ref(), false, viewport_w)
+        let diff = s
+            .active_diff
+            .as_ref()
+            .filter(|d| file.is_some_and(|f| f.path == d.path));
+        render_file_diff_with_width(s, t, file, diff, false, viewport_w)
             .grow(1.0)
             .min_w(0.0)
             .h_full()
@@ -1183,6 +1254,7 @@ fn stash_picker_strip(s: &AppState, t: &GitTheme) -> El {
                 s.active_stash_file = None;
                 s.active_diff = None;
                 s.diff_revision = s.diff_revision.wrapping_add(1);
+                s.diff_search_match_index = 0;
                 if s.fixture_mode {
                     if let Some(first) = s.status.stashes.get(i).and_then(|st| st.files.first()) {
                         s.active_stash_file = Some(first.path.clone());
@@ -1277,9 +1349,11 @@ fn stash_header(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
                         index,
                         branch: branch.clone(),
                     };
-                } else if let Some(repo_path) = s.active_repo_path() {
+                } else if let Some(repo_path) = s.active_repo_path()
+                    && s.try_send_bg(BgCommand::DropStash { repo_path, index })
+                        .is_some()
+                {
                     s.stash_in_flight = true;
-                    s.send_bg(BgCommand::DropStash { repo_path, index });
                 }
             },
         ))
@@ -1292,13 +1366,15 @@ fn stash_header(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
                 if s.stash_in_flight {
                     return;
                 }
-                if let Some(repo_path) = s.active_repo_path() {
-                    s.stash_in_flight = true;
-                    s.send_bg(BgCommand::RestoreStash {
+                if let Some(repo_path) = s.active_repo_path()
+                    && s.try_send_bg(BgCommand::RestoreStash {
                         repo_path,
                         index,
                         drop_after: false,
-                    });
+                    })
+                    .is_some()
+                {
+                    s.stash_in_flight = true;
                 }
             },
         ))
@@ -1311,19 +1387,22 @@ fn stash_header(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
                 if s.stash_in_flight {
                     return;
                 }
-                if let Some(repo_path) = s.active_repo_path() {
-                    s.stash_in_flight = true;
-                    s.send_bg(BgCommand::RestoreStash {
+                if let Some(repo_path) = s.active_repo_path()
+                    && s.try_send_bg(BgCommand::RestoreStash {
                         repo_path,
                         index,
                         drop_after: true,
-                    });
+                    })
+                    .is_some()
+                {
+                    s.stash_in_flight = true;
                 }
             },
         ))
 }
 
 fn stash_file_list(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
+    let active_path = stash_file(s, stash).map(|f| f.path.as_str());
     col()
         .key("stash-files")
         .w(s.commit_files_width)
@@ -1334,14 +1413,16 @@ fn stash_file_list(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
             stick_bottom: false,
         })
         .child(
-            col()
-                .w_full()
-                .children(stash.files.iter().map(|file| stash_file_row(s, t, file))),
+            col().w_full().children(
+                stash
+                    .files
+                    .iter()
+                    .map(|file| stash_file_row(t, file, active_path == Some(file.path.as_str()))),
+            ),
         )
 }
 
-fn stash_file_row(s: &AppState, t: &GitTheme, file: &FileChange) -> El {
-    let selected = s.active_stash_file.as_deref() == Some(file.path.as_str());
+fn stash_file_row(t: &GitTheme, file: &FileChange, selected: bool) -> El {
     let path = file.path.clone();
     let mut row_el = row()
         .key(format!("stash-file-{}", file.path))
@@ -1364,6 +1445,11 @@ fn stash_file_row(s: &AppState, t: &GitTheme, file: &FileChange) -> El {
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState| {
             s.active_stash_file = Some(path.clone());
+            if !s.fixture_mode {
+                s.active_diff = None;
+            }
+            s.diff_revision = s.diff_revision.wrapping_add(1);
+            s.diff_search_match_index = 0;
             reload_diff(s, DiffSource::Stash, false);
         })
         .child(path_label(t, &file.path, 530.0).grow(1.0));
@@ -1472,45 +1558,24 @@ struct DiffStamp {
     status: FileStatusKind,
     hunk_count: usize,
     total_lines: usize,
-    selectable: bool,
     is_split: bool,
-    split_width: u32,
-    wrap: bool,
-    search_query: String,
 }
 
 impl DiffStamp {
-    fn of(
-        diff: &FileDiffData,
-        revision: u64,
-        mode: DiffLayoutMode,
-        selectable: bool,
-        viewport_w: f32,
-        wrap: bool,
-        search_query: &str,
-    ) -> Self {
+    fn of(diff: &FileDiffData, revision: u64, mode: DiffLayoutMode) -> Self {
         let (hunk_count, total_lines) = match &diff.kind {
             FileDiffKind::Text {
                 hunks, total_lines, ..
             } => (hunks.len(), *total_lines),
             _ => (0, 0),
         };
-        let is_split = mode == DiffLayoutMode::Split;
         Self {
             revision,
             path: diff.path.clone(),
             status: diff.status,
             hunk_count,
             total_lines,
-            selectable,
-            is_split,
-            split_width: if is_split {
-                viewport_w.round().max(0.0) as u32
-            } else {
-                0
-            },
-            wrap,
-            search_query: search_query.to_string(),
+            is_split: mode == DiffLayoutMode::Split,
         }
     }
 }
@@ -1518,27 +1583,16 @@ impl DiffStamp {
 thread_local! {
     static FLATTENED_DIFFS: RefCell<Vec<Rc<FlattenedDiff>>> = const { RefCell::new(Vec::new()) };
     static LAST_HUNK_JUMP_INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
-    static LAST_HUNK_JUMP_PATH: RefCell<String> = const { RefCell::new(String::new()) };
+    static LAST_HUNK_JUMP_KEY: RefCell<(SidebarTab, u64, String)> =
+        const { RefCell::new((SidebarTab::Changes, 0, String::new())) };
+    static LAST_SEARCH_STATE: RefCell<(String, Option<usize>)> =
+        const { RefCell::new((String::new(), None)) };
+    static DRAG_SELECT_SNAPSHOT: RefCell<Option<(String, LineSelection)>> =
+        const { RefCell::new(None) };
 }
 
-fn flattened_diff(
-    diff: &FileDiffData,
-    revision: u64,
-    mode: DiffLayoutMode,
-    selectable: bool,
-    viewport_w: f32,
-    wrap: bool,
-    search_query: &str,
-) -> Rc<FlattenedDiff> {
-    let stamp = DiffStamp::of(
-        diff,
-        revision,
-        mode,
-        selectable,
-        viewport_w,
-        wrap,
-        search_query,
-    );
+fn flattened_diff(diff: &FileDiffData, revision: u64, mode: DiffLayoutMode) -> Rc<FlattenedDiff> {
+    let stamp = DiffStamp::of(diff, revision, mode);
     let cached =
         FLATTENED_DIFFS.with_borrow(|cache| cache.iter().find(|flat| flat.stamp == stamp).cloned());
     if let Some(flat) = cached {
@@ -1752,21 +1806,12 @@ fn text_diff_body(
     };
     // Hiding whitespace disables partial staging, as GitHub Desktop does.
     let selectable = interactive && !hide_whitespace;
-    let wrap = s.store.prefs.diff_wrap_lines;
     let search_query = if s.diff_search_open {
         s.diff_search.text.clone()
     } else {
         String::new()
     };
-    let flat = flattened_diff(
-        diff,
-        s.diff_revision,
-        mode,
-        selectable,
-        viewport_w,
-        wrap,
-        &search_query,
-    );
+    let flat = flattened_diff(diff, s.diff_revision, mode);
     let count = flat.rows.len();
     let selection = selectable.then(|| build_selection(diff, mode, &flat.rows));
     let search_matches =
@@ -1793,7 +1838,7 @@ fn text_diff_body(
         ),
         (
             active_match,
-            wrap,
+            source,
             t.dark,
             split_width,
             s.store.prefs.show_diff_checkmarks,
@@ -1961,38 +2006,40 @@ fn hunk_row(s: &AppState, cx: RowCx, hunk: usize, header: &str, can_expand: bool
         );
     }
 
-    let expand_w = if cx.m.interactive {
-        cx.m.gutter_w - SELECTION_W
-    } else {
-        HISTORY_EXPAND_W
-    };
     if !cx.m.interactive {
         strip = strip.center();
     }
-    let mut expand = row()
-        .key(format!("hunk-expand-{hunk}"))
-        .label("Expand context lines")
-        .w(expand_w)
-        .h_full()
-        .center()
-        .hover_motion(HOVER_IN, HOVER_OUT)
-        .child(icon(&icons::UNFOLD, 12.0).color(t.diff_hunk_text));
-    if can_expand {
-        let expand_path = cx.path.to_string();
-        expand = expand
-            .cursor(Cursor::Pointer)
-            .hover_fill(t.hover_overlay)
-            .on_press(move |s: &mut AppState| {
-                let next = s
-                    .context_lines_for(&expand_path)
-                    .saturating_add(EXPAND_CONTEXT_LINES);
-                s.diff_context_by_file.insert(expand_path.clone(), next);
-                reload_diff(s, source, true);
-            });
-    } else {
-        expand = expand.opacity(0.4);
+    if source != DiffSource::Stash {
+        let expand_w = if cx.m.interactive {
+            cx.m.gutter_w - SELECTION_W
+        } else {
+            HISTORY_EXPAND_W
+        };
+        let mut expand = row()
+            .key(format!("hunk-expand-{hunk}"))
+            .label("Expand context lines")
+            .w(expand_w)
+            .h_full()
+            .center()
+            .hover_motion(HOVER_IN, HOVER_OUT)
+            .child(icon(&icons::UNFOLD, 12.0).color(t.diff_hunk_text));
+        if can_expand {
+            let expand_path = cx.path.to_string();
+            expand = expand
+                .cursor(Cursor::Pointer)
+                .hover_fill(t.hover_overlay)
+                .on_press(move |s: &mut AppState| {
+                    let next = s
+                        .context_lines_for(&expand_path)
+                        .saturating_add(EXPAND_CONTEXT_LINES);
+                    s.diff_context_by_file.insert(expand_path.clone(), next);
+                    reload_diff(s, source, false);
+                });
+        } else {
+            expand = expand.opacity(0.4);
+        }
+        strip = strip.child(expand);
     }
-    strip = strip.child(expand);
 
     let mut header_text = row().grow(1.0).min_w(0.0).h_full().center_y().child(
         text(header.to_string())
@@ -2210,7 +2257,7 @@ fn split_row(
     } else {
         old.map_or(0, |line| find_ci_ranges(&line.text, cx.search_query).len())
     };
-    let mut row_el = row()
+    row()
         .w(cx.m.content_w())
         .shrink_by(0.0)
         .h(DIFF_LINE_HEIGHT)
@@ -2228,19 +2275,7 @@ fn split_row(
                 .shrink_by(0.0)
                 .h_full()
                 .clip_rounded(0.0),
-        );
-    if cx.selection.is_some() {
-        let path = Rc::clone(cx.path);
-        let line_text = new.or(old).map(|l| l.text.clone());
-        let diffable = old.is_some_and(|l| line_is_diffable(l.kind))
-            || new.is_some_and(|l| line_is_diffable(l.kind));
-        row_el = row_el.on_secondary_press(
-            move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
-                open_line_menu(s, press, &path, line_text.as_deref(), diffable);
-            },
-        );
-    }
-    row_el
+        )
 }
 
 fn split_half(
@@ -2286,7 +2321,7 @@ fn split_half(
         .fill(background)
         .child(strip)
         .child(sign_cell(t, kind.unwrap_or(DiffLineKind::Context)));
-    match line {
+    let mut half = match line {
         Some(line) => half.child(code_cell(
             cx,
             &line.text,
@@ -2296,7 +2331,17 @@ fn split_half(
             true,
         )),
         None => half.child(row().grow(1.0).min_w(0.0).h_full()),
+    };
+    if cx.selection.is_some() {
+        let path = Rc::clone(cx.path);
+        let line_text = line.map(|l| l.text.clone());
+        let diffable = line.is_some_and(|l| line_is_diffable(l.kind));
+        half =
+            half.on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
+                open_line_menu(s, press, &path, line_text.as_deref(), diffable);
+            });
     }
+    half
 }
 
 fn number_cell(t: &GitTheme, number: Option<u32>, kind: DiffLineKind) -> El {
@@ -2522,6 +2567,7 @@ fn line_selection_cell(
         .child(content)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drag_select_line(
     s: &mut AppState,
     drag: &Drag,
@@ -2533,11 +2579,21 @@ fn drag_select_line(
     flat: usize,
 ) {
     let Some(file_index) = s.status.files.iter().position(|file| file.path == path) else {
+        if matches!(drag.phase, Phase::Up) {
+            DRAG_SELECT_SNAPSHOT.with_borrow_mut(|slot| *slot = None);
+            if matches!(s.drag, DragState::DiffGutterSelect { .. }) {
+                s.drag = DragState::None;
+            }
+        }
         return;
     };
     match drag.phase {
         Phase::Down => {
-            let selected = s.status.files[file_index].selection.is_line_selected(flat);
+            let snapshot = s.status.files[file_index].selection.clone();
+            let selected = snapshot.is_line_selected(flat);
+            DRAG_SELECT_SNAPSHOT.with_borrow_mut(|slot| {
+                *slot = Some((path.to_string(), snapshot));
+            });
             s.status.files[file_index]
                 .selection
                 .set_range(&[flat], !selected, all);
@@ -2555,11 +2611,13 @@ fn drag_select_line(
             else {
                 return;
             };
-            let delta = (drag.y / DIFF_LINE_HEIGHT).floor() as isize;
-            let Some(mut target_row) = index.checked_add_signed(delta) else {
+            if map.is_empty() {
                 return;
-            };
-            target_row = target_row.min(map.len().saturating_sub(1));
+            }
+            let delta = (drag.y / DIFF_LINE_HEIGHT).floor() as isize;
+            let mut target_row = index
+                .saturating_add_signed(delta)
+                .min(map.len().saturating_sub(1));
             let target = loop {
                 if let Some(flat) = map.get(target_row).copied().flatten() {
                     break Some(flat);
@@ -2586,6 +2644,13 @@ fn drag_select_line(
                 .copied()
                 .filter(|flat| (low..=high).contains(flat))
                 .collect();
+            DRAG_SELECT_SNAPSHOT.with_borrow(|slot| {
+                if let Some((snap_path, snapshot)) = slot.as_ref()
+                    && snap_path == path
+                {
+                    s.status.files[file_index].selection = snapshot.clone();
+                }
+            });
             s.status.files[file_index]
                 .selection
                 .set_range(&range, select_value, all);
@@ -2593,11 +2658,22 @@ fn drag_select_line(
             tx.instant();
         }
         Phase::Up => {
+            let snapshot = DRAG_SELECT_SNAPSHOT.with_borrow_mut(Option::take);
+            let was_gutter_drag = matches!(s.drag, DragState::DiffGutterSelect { .. });
             if drag.cancelled() {
-                s.drag = DragState::None;
+                if was_gutter_drag
+                    && let Some((snap_path, snapshot)) = snapshot
+                    && snap_path == path
+                {
+                    s.status.files[file_index].selection = snapshot;
+                    s.status_revision = s.status_revision.wrapping_add(1);
+                }
+                if was_gutter_drag {
+                    s.drag = DragState::None;
+                }
                 return;
             }
-            if matches!(s.drag, DragState::DiffGutterSelect { .. }) {
+            if was_gutter_drag {
                 s.drag = DragState::None;
             }
         }
@@ -2610,9 +2686,19 @@ fn image_diff_body(
     previous: Option<&ImageBlob>,
     current: Option<&ImageBlob>,
 ) -> El {
-    let previous_pixels = previous.and_then(decoded_pixels);
-    let current_pixels = current.and_then(decoded_pixels);
     let mode = s.image_diff_mode;
+    let decode_individual =
+        mode != ImageDiffMode::Difference || previous.is_none() || current.is_none();
+    let previous_pixels = if decode_individual {
+        previous.and_then(decoded_pixels)
+    } else {
+        None
+    };
+    let current_pixels = if decode_individual {
+        current.and_then(decoded_pixels)
+    } else {
+        None
+    };
     let mut body = col()
         .key("image-diff")
         .w_full()
@@ -2740,18 +2826,26 @@ fn swipe_stage(
                 .pixels_fit(pixels, SurfaceFit::Fit),
         );
     }
-    if fraction > 0.0 {
-        let safe_fraction = fraction.clamp(0.02, 0.98);
-        let mut revealed = el().w_frac(safe_fraction).h_full().clip_rounded(0.0);
+    if fraction > 0.001 {
+        let mut revealed = if fraction >= 1.0 {
+            el().w_full()
+        } else {
+            el().w_frac(fraction)
+        }
+        .h_full()
+        .clip_rounded(0.0);
         if let Some(pixels) = previous {
-            // The clip is a fraction of the stage; the inverse keeps the image inside it at the
-            // stage's full width, so both sides letterbox their image identically.
-            revealed = revealed.child(
-                el().w_frac(1.0 / safe_fraction).h_full().child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .pixels_fit(pixels, SurfaceFit::Fit),
-                ),
-            );
+            let img = el()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(pixels, SurfaceFit::Fit);
+            let inner = if fraction >= 1.0 {
+                el().w_full().h_full().child(img)
+            } else {
+                // The clip is a fraction of the stage; the inverse keeps the image inside it at the
+                // stage's full width, so both sides letterbox their image identically.
+                el().w_frac(1.0 / fraction).h_full().child(img)
+            };
+            revealed = revealed.child(inner);
         }
         stage = stage.child(
             revealed.child(
@@ -2801,11 +2895,6 @@ fn difference_stage(
     previous_pixels: Option<&Pixels>,
     current_pixels: Option<&Pixels>,
 ) -> El {
-    let difference = match (previous, current) {
-        (Some(previous), Some(current)) => difference_pixels(previous, current),
-        _ => None,
-    };
-    let shown = difference.as_ref().or(current_pixels).or(previous_pixels);
     let mut stage = el()
         .key("image-difference-stage")
         .w_full()
@@ -2813,11 +2902,38 @@ fn difference_stage(
         .fill(t.diff_empty_bg)
         .border(1.0, t.border)
         .clip_rounded(0.0);
-    if let Some(pixels) = shown {
-        stage = stage.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(pixels, SurfaceFit::Fit),
-        );
+    match (previous, current) {
+        (Some(previous), Some(current)) => {
+            if let Some(pixels) = difference_pixels(previous, current) {
+                stage = stage.child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(&pixels, SurfaceFit::Fit),
+                );
+            } else {
+                stage = stage.center().child(
+                    text("Could not decode images to compute difference.")
+                        .font(FONT_SM)
+                        .color(t.text_muted),
+                );
+            }
+        }
+        (None, Some(_)) => {
+            if let Some(pixels) = current_pixels {
+                stage = stage.child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(pixels, SurfaceFit::Fit),
+                );
+            }
+        }
+        (Some(_), None) => {
+            if let Some(pixels) = previous_pixels {
+                stage = stage.child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(pixels, SurfaceFit::Fit),
+                );
+            }
+        }
+        (None, None) => {}
     }
     stage
 }
@@ -2844,9 +2960,15 @@ fn image_slider(
                 .w_full()
                 .h(20.0)
                 .items_center()
-                .child(row().w_frac(value).h(2.0).fill(t.accent))
-                .child(el().w(2.0).h(12.0).fill(t.accent))
-                .child(row().w_frac(1.0 - value).h(2.0).fill(t.border_contrast)),
+                .child(row().grow(value).min_w(0.0).h(2.0).fill(t.accent))
+                .child(el().w(2.0).h(12.0).shrink_by(0.0).fill(t.accent))
+                .child(
+                    row()
+                        .grow(1.0 - value)
+                        .min_w(0.0)
+                        .h(2.0)
+                        .fill(t.border_contrast),
+                ),
         )
 }
 
@@ -2888,9 +3010,44 @@ fn image_facts(blob: &ImageBlob) -> String {
     )
 }
 
+type ImageCacheKey = (u64, usize);
+type DifferenceCacheKey = (ImageCacheKey, ImageCacheKey);
+
+struct PixelFifoCache<K> {
+    entries: VecDeque<(K, Pixels)>,
+    capacity: usize,
+}
+
+impl<K: Eq> PixelFifoCache<K> {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<Pixels> {
+        self.entries
+            .iter()
+            .find_map(|(k, pixels)| (k == key).then(|| pixels.clone()))
+    }
+
+    fn insert(&mut self, key: K, pixels: Pixels) {
+        if self.entries.iter().any(|(k, _)| k == &key) {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, pixels));
+    }
+}
+
 thread_local! {
-    static IMAGE_CACHE: RefCell<HashMap<u64, Pixels>> = RefCell::new(HashMap::new());
-    static DIFFERENCE_CACHE: RefCell<HashMap<u64, Pixels>> = RefCell::new(HashMap::new());
+    static IMAGE_CACHE: RefCell<PixelFifoCache<ImageCacheKey>> =
+        const { RefCell::new(PixelFifoCache::new(8)) };
+    static DIFFERENCE_CACHE: RefCell<PixelFifoCache<DifferenceCacheKey>> =
+        const { RefCell::new(PixelFifoCache::new(4)) };
 }
 
 fn content_hash(bytes: &[u8]) -> u64 {
@@ -2902,27 +3059,29 @@ fn content_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn image_cache_key(bytes: &[u8]) -> ImageCacheKey {
+    (content_hash(bytes), bytes.len())
+}
+
 fn decoded_pixels(blob: &ImageBlob) -> Option<Pixels> {
-    let key = content_hash(&blob.bytes);
-    if let Some(pixels) = IMAGE_CACHE.with_borrow(|cache| cache.get(&key).cloned()) {
+    let key = image_cache_key(&blob.bytes);
+    if let Some(pixels) = IMAGE_CACHE.with_borrow(|cache| cache.get(&key)) {
         return Some(pixels);
     }
     let image = image::load_from_memory(&blob.bytes).ok()?.to_rgba8();
     let (width, height) = image.dimensions();
     let pixels = Pixels::new();
     pixels.set(width, height, image.into_raw());
-    IMAGE_CACHE.with_borrow_mut(|cache| {
-        if cache.len() >= 8 {
-            cache.clear();
-        }
-        cache.insert(key, pixels.clone());
-    });
+    IMAGE_CACHE.with_borrow_mut(|cache| cache.insert(key, pixels.clone()));
     Some(pixels)
 }
 
 fn difference_pixels(previous: &ImageBlob, current: &ImageBlob) -> Option<Pixels> {
-    let key = content_hash(&previous.bytes) ^ content_hash(&current.bytes).rotate_left(17);
-    if let Some(pixels) = DIFFERENCE_CACHE.with_borrow(|cache| cache.get(&key).cloned()) {
+    let key = (
+        image_cache_key(&previous.bytes),
+        image_cache_key(&current.bytes),
+    );
+    if let Some(pixels) = DIFFERENCE_CACHE.with_borrow(|cache| cache.get(&key)) {
         return Some(pixels);
     }
     let previous = image::load_from_memory(&previous.bytes).ok()?.to_rgba8();
@@ -2939,20 +3098,15 @@ fn difference_pixels(previous: &ImageBlob, current: &ImageBlob) -> Option<Pixels
     };
     let mut rgba = Vec::with_capacity(current.as_raw().len());
     for (before, after) in previous.pixels().zip(current.pixels()) {
-        let delta = (u16::from(before[0].abs_diff(after[0]))
-            + u16::from(before[1].abs_diff(after[1]))
-            + u16::from(before[2].abs_diff(after[2])))
-            / 3;
-        let value = delta as u8;
+        let dr = before[0].abs_diff(after[0]);
+        let dg = before[1].abs_diff(after[1]);
+        let db = before[2].abs_diff(after[2]);
+        let da = before[3].abs_diff(after[3]);
+        let value = dr.max(dg).max(db).max(da);
         rgba.extend_from_slice(&[value, value, value, 255]);
     }
     let pixels = Pixels::new();
     pixels.set(current.width(), current.height(), rgba);
-    DIFFERENCE_CACHE.with_borrow_mut(|cache| {
-        if cache.len() >= 4 {
-            cache.clear();
-        }
-        cache.insert(key, pixels.clone());
-    });
+    DIFFERENCE_CACHE.with_borrow_mut(|cache| cache.insert(key, pixels.clone()));
     Some(pixels)
 }

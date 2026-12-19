@@ -2,7 +2,8 @@
 //! search/filtering, and branch comparison (Ahead / Behind).
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path};
 
 use crate::git_exec::{self, DEFAULT_TIMEOUT};
 use crate::model::{
@@ -16,6 +17,9 @@ const LOG_FORMAT: &str =
 
 /// Git's empty tree object id, used as the base when a range starts at a root commit.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Upper bound on bytes read from a conflicted file when generating a preview.
+const MAX_CONFLICT_PREVIEW_BYTES: u64 = 256 * 1024;
 
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
@@ -84,8 +88,10 @@ fn read_commits_inner(
             }
         }
     }
-    if let Some(rev) = rev.map(str::trim).filter(|rev| !rev.is_empty()) {
+    let rev = rev.map(str::trim).filter(|rev| !rev.is_empty());
+    if let Some(rev) = rev {
         args.push(rev.to_string());
+        args.push("--".to_string());
     }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -93,7 +99,7 @@ fn read_commits_inner(
         Ok(output) => output,
         Err(err) => {
             // An unborn repository has no history yet, which is an empty log, not an error.
-            if is_unborn_repository(repo_path) {
+            if rev.is_none() && is_unborn_repository(repo_path) {
                 return Ok(Vec::new());
             }
             return Err(err);
@@ -107,7 +113,8 @@ fn read_commits_inner(
         && let Some(query) = query
         && is_short_sha(query)
     {
-        commits = lookup_sha_commit(repo_path, query, &unpushed)?;
+        let scope = rev.or_else(|| (!all_branches).then_some("HEAD"));
+        commits = lookup_sha_commit(repo_path, query, scope, &unpushed)?;
     }
     Ok(commits)
 }
@@ -133,16 +140,36 @@ pub fn read_file_history(repo_path: &Path, path: &str, limit: usize) -> Result<V
 /// Read a bounded text preview of a conflicted file centered around the first conflict marker.
 pub fn read_conflict_preview(repo_path: &Path, path: &str, max_lines: usize) -> Result<String> {
     let rel = Path::new(path);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+    if path.is_empty()
+        || rel.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
     {
         return Err(crate::model::GitError::InvalidInput(format!(
             "invalid conflict file path: {path}"
         )));
     }
-    let bytes = std::fs::read(repo_path.join(rel))?;
+    let full_path = repo_path.join(rel);
+    let metadata = std::fs::symlink_metadata(&full_path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(crate::model::GitError::InvalidInput(format!(
+            "conflict file path cannot be a symlink: {path}"
+        )));
+    }
+    let canon_repo = std::fs::canonicalize(repo_path)?;
+    let canon_full = std::fs::canonicalize(&full_path)?;
+    if !canon_full.starts_with(&canon_repo) {
+        return Err(crate::model::GitError::InvalidInput(format!(
+            "conflict file path escapes repository: {path}"
+        )));
+    }
+    let file = std::fs::File::open(&canon_full)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFLICT_PREVIEW_BYTES)
+        .read_to_end(&mut bytes)?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return Ok("(binary file)".to_string());
     }
@@ -463,14 +490,32 @@ fn read_unpushed_shas(repo_path: &Path) -> Result<HashSet<String>> {
         .collect())
 }
 
-/// A repository whose HEAD has no commit exits 1 from `rev-parse` with no stderr;
-/// a path that is not a repository exits 128 with a fatal message.
+/// A repository is unborn when `HEAD` cannot be resolved to a commit yet still points
+/// symbolically to a `refs/heads/...` branch ref (rather than a detached or dangling `HEAD`).
 fn is_unborn_repository(repo_path: &Path) -> bool {
-    let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
-    match git_exec::run_git_allow_fail(repo_path, &args, DEFAULT_TIMEOUT) {
-        Ok(output) => output.exit_code != 0 && output.stderr.trim().is_empty(),
-        Err(_) => false,
+    let Ok(head) = git_exec::run_git_allow_fail(
+        repo_path,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        DEFAULT_TIMEOUT,
+    ) else {
+        return false;
+    };
+    if head.exit_code == 0 || !head.stderr.trim().is_empty() {
+        return false;
     }
+    let Ok(sym) = git_exec::run_git_allow_fail(
+        repo_path,
+        &["symbolic-ref", "--quiet", "HEAD"],
+        DEFAULT_TIMEOUT,
+    ) else {
+        return false;
+    };
+    sym.exit_code == 0
+        && sym
+            .stdout_str()
+            .trim()
+            .strip_prefix("refs/heads/")
+            .is_some_and(|branch| !branch.is_empty())
 }
 
 /// A 4..=40 character hex string can name a commit by prefix.
@@ -478,19 +523,48 @@ fn is_short_sha(query: &str) -> bool {
     (4..=40).contains(&query.len()) && query.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Resolve a SHA prefix typed into search into the commit it names.
+/// Resolve a SHA prefix typed into search into the commit it names,
+/// optionally requiring it to be included in `scope` (a revision or revision range).
 fn lookup_sha_commit(
     repo_path: &Path,
     prefix: &str,
+    scope: Option<&str>,
     unpushed: &HashSet<String>,
 ) -> Result<Vec<Commit>> {
     let format_arg = format!("--format={LOG_FORMAT}");
-    let args = ["log", "-n", "1", &format_arg, prefix];
+    let args = ["log", "-n", "1", &format_arg, prefix, "--"];
     let output = git_exec::run_git_allow_fail(repo_path, &args, DEFAULT_TIMEOUT)?;
     if output.exit_code != 0 {
         return Ok(Vec::new());
     }
-    Ok(parse_commits(&output.stdout, unpushed))
+    let commits = parse_commits(&output.stdout, unpushed);
+    if let Some(target) = scope
+        && let Some(commit) = commits.first()
+    {
+        let in_scope = if target.contains("..") {
+            let list = git_exec::run_git_allow_fail(
+                repo_path,
+                &["rev-list", target, "--"],
+                DEFAULT_TIMEOUT,
+            )?;
+            list.exit_code == 0
+                && list
+                    .stdout_str()
+                    .lines()
+                    .any(|line| line.trim() == commit.sha)
+        } else {
+            let ancestor = git_exec::run_git_allow_fail(
+                repo_path,
+                &["merge-base", "--is-ancestor", &commit.sha, target],
+                DEFAULT_TIMEOUT,
+            )?;
+            ancestor.exit_code == 0
+        };
+        if !in_scope {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(commits)
 }
 
 pub(crate) fn parse_commits(stdout: &[u8], unpushed: &HashSet<String>) -> Vec<Commit> {

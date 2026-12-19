@@ -27,8 +27,14 @@ pub fn discover_gh_cli_account() -> Option<GitAccount> {
 /// Verify a personal access token against `endpoint` (e.g. `https://api.github.com`)
 /// and return the authenticated `GitAccount`.
 pub fn authenticate_token(endpoint: &str, token: &str, is_enterprise: bool) -> Result<GitAccount> {
-    if crate::origin::is_origin_endpoint(endpoint) || token.trim().starts_with("oit_") {
-        return crate::origin::authenticate_token(endpoint, token);
+    let is_origin = crate::origin::is_origin_endpoint(endpoint);
+    if is_origin || token.trim().starts_with("oit_") {
+        let origin_endpoint = if is_origin {
+            endpoint
+        } else {
+            crate::origin::DEFAULT_ORIGIN_ENDPOINT
+        };
+        return crate::origin::authenticate_token(origin_endpoint, token);
     }
     let endpoint = endpoint.trim_end_matches('/');
     let url = format!("{endpoint}/user");
@@ -135,13 +141,10 @@ pub fn create_pull_request(
         base: &opts.base,
         draft: opts.draft,
     };
-    let mut response = with_headers(http_agent().post(&url), &account.token)
+    let response = with_headers(http_agent().post(&url), &account.token)
         .send_json(&body)
         .map_err(|err| api_error("POST", &url, err))?;
-    let response_body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| api_error("POST", &url, err))?;
+    let response_body = read_response("POST", &url, response)?;
     let created: PullRequestResponse = serde_json::from_str(&response_body)?;
     Ok(to_pull_request(created))
 }
@@ -176,9 +179,10 @@ pub fn rerun_workflow(
         account,
         &format!("/repos/{owner}/{repo}/actions/runs/{workflow_run_id}/{action}"),
     );
-    with_headers(http_agent().post(&url), &account.token)
+    let mut response = with_headers(http_agent().post(&url), &account.token)
         .send_json(serde_json::json!({}))
         .map_err(|err| api_error("POST", &url, err))?;
+    ensure_success("POST", &url, &mut response)?;
     Ok(())
 }
 
@@ -200,13 +204,10 @@ pub fn publish_repository(
         description: &opts.description,
         private: opts.private,
     };
-    let mut response = with_headers(http_agent().post(&url), &account.token)
+    let response = with_headers(http_agent().post(&url), &account.token)
         .send_json(&body)
         .map_err(|err| api_error("POST", &url, err))?;
-    let response_body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|err| api_error("POST", &url, err))?;
+    let response_body = read_response("POST", &url, response)?;
     let created: CreatedRepoResponse = serde_json::from_str(&response_body)?;
 
     let branch = crate::git_exec::run_git(
@@ -440,6 +441,7 @@ struct CreatedRepoResponse {
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
         .build()
         .into()
 }
@@ -457,14 +459,58 @@ fn get_json<T: serde::de::DeserializeOwned>(
     token: &str,
     url: &str,
 ) -> Result<T> {
-    let mut response = with_headers(agent.get(url), token)
+    let response = with_headers(agent.get(url), token)
         .call()
         .map_err(|err| api_error("GET", url, err))?;
-    let body = response
+    let body = read_response("GET", url, response)?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn ensure_success(
+    method: &str,
+    url: &str,
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<()> {
+    let status = response.status().as_u16();
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    Err(status_error(method, url, status, &body))
+}
+
+fn read_response(
+    method: &str,
+    url: &str,
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<String> {
+    ensure_success(method, url, &mut response)?;
+    response
         .body_mut()
         .read_to_string()
-        .map_err(|err| api_error("GET", url, err))?;
-    Ok(serde_json::from_str(&body)?)
+        .map_err(|err| api_error(method, url, err))
+}
+
+fn status_error(method: &str, url: &str, status: u16, body: &str) -> GitError {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                format!("{method} {url} failed")
+            } else {
+                trimmed.chars().take(400).collect()
+            }
+        });
+    GitError::GitHubApi { status, message }
 }
 
 fn api_url(account: &GitAccount, path: &str) -> String {

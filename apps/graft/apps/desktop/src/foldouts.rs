@@ -52,30 +52,35 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> Option<El> {
         return None;
     }
     let (segment_x, segment_w) = toolbar::segment_frame(s, cx, s.foldout);
+    let win_size = cx
+        .layout_size("window")
+        .or_else(|| cx.layout_size("graft-root"));
+    let win_w = win_size.map(|sz| sz[0]).filter(|&w| w > 0.0);
+    let avail_h = win_size
+        .map(|sz| sz[1])
+        .filter(|&h| h > 0.0)
+        .map(|h| (h - theme::top_chrome_height()).max(0.0));
     // The repository list starts at the window's edge; the others start on the divider
     // left of their segment, so their left hairline continues that divider straight down.
-    let (mut x, panel_w, panel) = match s.foldout {
+    let (mut x, mut panel_w) = match s.foldout {
         Foldout::None => return None,
-        Foldout::Repositories => {
-            let w = s.sidebar_width.max(REPO_PANEL_MIN_W);
-            (0.0, w, repositories(s, t))
-        }
-        Foldout::Worktrees => {
-            let w = WORKTREE_PANEL_W.max(toolbar::WORKTREE_BUTTON_W + 1.0);
-            (segment_x - 1.0, w, worktrees(s, t))
-        }
-        Foldout::Branches => {
-            let w = branch_panel_w();
-            (segment_x - 1.0, w, branches(s, t))
-        }
+        Foldout::Repositories => (0.0, s.sidebar_width.max(REPO_PANEL_MIN_W)),
+        Foldout::Worktrees => (
+            segment_x - 1.0,
+            WORKTREE_PANEL_W.max(toolbar::WORKTREE_BUTTON_W + 1.0),
+        ),
+        Foldout::Branches => (segment_x - 1.0, branch_panel_w()),
     };
-    if let Some(win_w) = cx
-        .layout_size("window")
-        .or_else(|| cx.layout_size("graft-root"))
-        .map(|sz| sz[0])
-    {
+    if let Some(win_w) = win_w {
+        panel_w = panel_w.min(win_w);
         x = x.min((win_w - panel_w).max(0.0)).max(0.0);
     }
+    let panel = match s.foldout {
+        Foldout::None => return None,
+        Foldout::Repositories => repositories(s, t, panel_w, avail_h),
+        Foldout::Worktrees => worktrees(s, t, panel_w, avail_h),
+        Foldout::Branches => branches(s, t, panel_w, avail_h),
+    };
 
     // A 1px bridge over the toolbar's bottom hairline under the open segment (its own right
     // divider excepted) removes the seam between the segment and the panel below it.
@@ -132,7 +137,7 @@ fn panel(t: &GitTheme, key: &str, width: f32, max_h: f32, height: f32, left_edge
         ))
         .transition_motion(SPRING_POPOVER, SPRING_PANEL)
         .motion(SPRING_POPOVER)
-        .on_key_preview(handle_foldout_key)
+        .on_key_preview(handle_foldout_key_preview)
         .key_layer(handle_foldout_key)
         // Presses on the panel's own surface must not reach the scrim underneath it.
         .on_press(|s: &mut AppState| {
@@ -268,7 +273,7 @@ fn foldout_item_count(s: &AppState) -> usize {
     }
 }
 
-fn handle_foldout_key(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
+fn handle_foldout_key_preview(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
     if s.context_menu.is_some() {
         return false;
     }
@@ -280,27 +285,32 @@ fn handle_foldout_key(s: &mut AppState, key: &KeyEvent, _tx: &mut Tx) -> bool {
         Key::Down => {
             let count = foldout_item_count(s);
             if count > 0 {
-                s.foldout_selected_index = (s.foldout_selected_index + 1) % count;
+                let cur = s.foldout_selected_index.min(count - 1);
+                s.foldout_selected_index = (cur + 1) % count;
             }
             true
         }
         Key::Up => {
             let count = foldout_item_count(s);
             if count > 0 {
-                s.foldout_selected_index = if s.foldout_selected_index == 0 {
-                    count - 1
-                } else {
-                    s.foldout_selected_index - 1
-                };
+                let cur = s.foldout_selected_index.min(count - 1);
+                s.foldout_selected_index = if cur == 0 { count - 1 } else { cur - 1 };
             }
-            true
-        }
-        Key::Enter => {
-            activate_selected_foldout_item(s);
             true
         }
         _ => false,
     }
+}
+
+fn handle_foldout_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.context_menu.is_some() {
+        return false;
+    }
+    if key.key == Key::Enter && key.mods == Default::default() {
+        activate_selected_foldout_item(s);
+        return true;
+    }
+    handle_foldout_key_preview(s, key, tx)
 }
 
 fn activate_selected_foldout_item(s: &mut AppState) {
@@ -333,6 +343,7 @@ fn activate_selected_foldout_item(s: &mut AppState) {
             };
             if let Some((path, name, stale)) = target {
                 if stale {
+                    s.foldout = Foldout::None;
                     s.dialog = Dialog::DeleteWorktree {
                         path,
                         name,
@@ -440,8 +451,7 @@ fn list_row(t: &GitTheme, key: String, height: f32, selected: bool, kbd_selected
         .hover_motion(HOVER_IN, HOVER_OUT)
 }
 
-fn repositories(s: &AppState, t: &GitTheme) -> El {
-    let width = s.sidebar_width.max(REPO_PANEL_MIN_W);
+fn repositories(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
     let query_empty = s.repo_filter.text.trim().is_empty();
     let ordered = ordered_repos(s);
     let total_repos: usize = ordered.iter().map(|(_, rs)| rs.len()).sum();
@@ -474,7 +484,8 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
         }
         content_h += 6.0;
     }
-    let list_h = content_h.min(REPO_PANEL_MAX_H - TOP_BAR_HEIGHT);
+    let max_h = avail_h.map_or(REPO_PANEL_MAX_H, |h| REPO_PANEL_MAX_H.min(h));
+    let list_h = content_h.min((max_h - TOP_BAR_HEIGHT).max(0.0));
 
     let add_menu = vec![
         menu_action(
@@ -496,7 +507,7 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
             false,
         ),
     ];
-    let menu_x = width - MENU_WIDTH - SPACING;
+    let menu_x = (width - MENU_WIDTH - SPACING).max(0.0);
     let add = dropdown_button(t, "repo-foldout-add", "Add", move |s: &mut AppState| {
         s.context_menu = Some(ContextMenuState {
             x: menu_x,
@@ -504,20 +515,19 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
             items: add_menu.clone(),
         });
     });
-    let filter = theme::input_box(
+    let filter = theme::input_box_autofocus(
         t,
         "repo-foldout-filter",
         &s.repo_filter,
         "Filter",
         |s: &mut AppState| &mut s.repo_filter,
-    )
-    .autofocus();
+    );
 
     panel(
         t,
         "repo-foldout",
         width,
-        REPO_PANEL_MAX_H,
+        max_h,
         TOP_BAR_HEIGHT + list_h,
         false,
     )
@@ -674,8 +684,7 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
     ]
 }
 
-fn worktrees(s: &AppState, t: &GitTheme) -> El {
-    let width = WORKTREE_PANEL_W.max(toolbar::WORKTREE_BUTTON_W + 1.0);
+fn worktrees(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
     let worktrees = filtered_worktrees(s);
     let active_kbd = s
         .foldout_selected_index
@@ -699,16 +708,16 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
             .collect();
         (rows, len as f32 * WORKTREE_ROW_HEIGHT + 6.0)
     };
-    let list_h = content_h.min(WORKTREE_PANEL_MAX_H - TOP_BAR_HEIGHT - FOOTER_HEIGHT);
+    let max_h = avail_h.map_or(WORKTREE_PANEL_MAX_H, |h| WORKTREE_PANEL_MAX_H.min(h));
+    let list_h = content_h.min((max_h - TOP_BAR_HEIGHT - FOOTER_HEIGHT).max(0.0));
 
-    let filter = theme::input_box(
+    let filter = theme::input_box_autofocus(
         t,
         "worktree-foldout-filter",
         &s.worktree_filter,
         "Filter worktrees",
         |s: &mut AppState| &mut s.worktree_filter,
-    )
-    .autofocus();
+    );
     let prune = theme::secondary_button(
         t,
         "worktree-foldout-prune",
@@ -749,7 +758,7 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
         t,
         "worktree-foldout",
         width,
-        WORKTREE_PANEL_MAX_H,
+        max_h,
         TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT,
         true,
     )
@@ -770,7 +779,7 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: boo
     let menu_name = wt.name.clone();
     let menu_locked = wt.is_locked;
 
-    let mut title = row().w_full().gap(6.0).center_y().child(
+    let mut title = row().w_full().min_w(0.0).gap(6.0).center_y().child(
         text(&wt.name)
             .font(if active {
                 FONT_UI_SEMIBOLD
@@ -779,13 +788,18 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: boo
             })
             .color(t.text)
             .truncate()
-            .shrink(),
+            .shrink()
+            .min_w(0.0),
     );
     if wt.is_main {
         title = title.child(chip(t, "Main", None));
     }
     if let Some(branch) = wt.branch.as_deref() {
-        title = title.child(chip(t, branch, Some(&icons::GIT_BRANCH)));
+        title = title.child(
+            chip(t, branch, Some(&icons::GIT_BRANCH))
+                .min_w(0.0)
+                .shrink(),
+        );
     }
     if wt.is_locked {
         title = title.child(icon(&icons::LOCK, 12.0).color(t.text_muted));
@@ -831,6 +845,7 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo, kbd_selected: boo
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState| {
             if stale {
+                s.foldout = Foldout::None;
                 s.dialog = Dialog::DeleteWorktree {
                     path: open_path.clone(),
                     name: open_name.clone(),
@@ -882,6 +897,8 @@ fn chip(t: &GitTheme, label: &str, glyph: Option<&'static rune::Icon>) -> El {
             .font(FONT_SM_SEMIBOLD)
             .color(t.text)
             .max_w(150.0)
+            .min_w(0.0)
+            .shrink()
             .truncate(),
     )
 }
@@ -951,10 +968,10 @@ fn worktree_menu(s: &AppState, path: PathBuf, name: String, locked: bool) -> Vec
     ]
 }
 
-fn branches(s: &AppState, t: &GitTheme) -> El {
+fn branches(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
     match s.branch_foldout_tab {
-        BranchFoldoutTab::Branches => branch_list(s, t),
-        BranchFoldoutTab::PullRequests => pull_request_list(s, t),
+        BranchFoldoutTab::Branches => branch_list(s, t, width, avail_h),
+        BranchFoldoutTab::PullRequests => pull_request_list(s, t, width, avail_h),
     }
 }
 
@@ -962,7 +979,7 @@ fn branch_panel_w() -> f32 {
     BRANCH_PANEL_W.max(toolbar::BRANCH_BUTTON_W + 1.0)
 }
 
-fn branch_list(s: &AppState, t: &GitTheme) -> El {
+fn branch_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
     let query_empty = s.branch_filter.text.trim().is_empty();
     let (defaults, recent, other) = ordered_branches(s);
     let total = defaults.len() + recent.len() + other.len();
@@ -1002,24 +1019,24 @@ fn branch_list(s: &AppState, t: &GitTheme) -> El {
         }
     }
 
-    let list_h =
-        content_h.min(BRANCH_PANEL_MAX_H - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT - FOOTER_HEIGHT);
+    let max_h = avail_h.map_or(BRANCH_PANEL_MAX_H, |h| BRANCH_PANEL_MAX_H.min(h));
+    let list_h = content_h.min((max_h - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT - FOOTER_HEIGHT).max(0.0));
     let panel_h = TAB_BAR_HEIGHT + TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT;
 
-    let filter = theme::input_box(
+    let filter = theme::input_box_autofocus(
         t,
         "branch-foldout-filter",
         &s.branch_filter,
         "Filter",
         |s: &mut AppState| &mut s.branch_filter,
-    )
-    .autofocus();
+    );
     let new = theme::secondary_button(
         t,
         "branch-foldout-new",
         "New Branch",
         true,
         |s: &mut AppState, _| {
+            s.foldout = Foldout::None;
             s.modal_field_1.clear();
             s.dialog = Dialog::CreateBranch {
                 from_commit: None,
@@ -1028,21 +1045,14 @@ fn branch_list(s: &AppState, t: &GitTheme) -> El {
         },
     );
 
-    panel(
-        t,
-        "branch-foldout",
-        branch_panel_w(),
-        BRANCH_PANEL_MAX_H,
-        panel_h,
-        true,
-    )
-    .child(tab_bar(s, t))
-    .child(top_bar(t, "branch-foldout-filter-bar", filter, Some(new)))
-    .child(scroll_list("branch-foldout-list", list_h, rows).pb(6.0))
-    .child(branch_footer(s, t))
+    panel(t, "branch-foldout", width, max_h, panel_h, true)
+        .child(tab_bar(s, t))
+        .child(top_bar(t, "branch-foldout-filter-bar", filter, Some(new)))
+        .child(scroll_list("branch-foldout-list", list_h, rows).pb(6.0))
+        .child(branch_footer(s, t))
 }
 
-fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
+fn pull_request_list(s: &AppState, t: &GitTheme, width: f32, avail_h: Option<f32>) -> El {
     let query_empty = s.pr_filter.text.trim().is_empty();
     let pull_requests = filtered_pull_requests(s);
     let active_kbd = s
@@ -1071,18 +1081,17 @@ fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
             .collect();
         (rows, len as f32 * PR_ROW_HEIGHT + 6.0)
     };
-    let list_h =
-        content_h.min(BRANCH_PANEL_MAX_H - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT - FOOTER_HEIGHT);
+    let max_h = avail_h.map_or(BRANCH_PANEL_MAX_H, |h| BRANCH_PANEL_MAX_H.min(h));
+    let list_h = content_h.min((max_h - TAB_BAR_HEIGHT - TOP_BAR_HEIGHT - FOOTER_HEIGHT).max(0.0));
     let panel_h = TAB_BAR_HEIGHT + TOP_BAR_HEIGHT + list_h + FOOTER_HEIGHT;
 
-    let filter = theme::input_box(
+    let filter = theme::input_box_autofocus(
         t,
         "pull-request-foldout-filter",
         &s.pr_filter,
         "Filter pull requests",
         |s: &mut AppState| &mut s.pr_filter,
-    )
-    .autofocus();
+    );
     let k = theme::kit(t.dark);
     let refresh = k.elevate(
         row()
@@ -1122,23 +1131,16 @@ fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
             .w_full(),
         );
 
-    panel(
-        t,
-        "branch-foldout",
-        branch_panel_w(),
-        BRANCH_PANEL_MAX_H,
-        panel_h,
-        true,
-    )
-    .child(tab_bar(s, t))
-    .child(top_bar(
-        t,
-        "pull-request-foldout-filter-bar",
-        filter,
-        Some(refresh),
-    ))
-    .child(scroll_list("pull-request-foldout-list", list_h, rows).pb(6.0))
-    .child(footer)
+    panel(t, "branch-foldout", width, max_h, panel_h, true)
+        .child(tab_bar(s, t))
+        .child(top_bar(
+            t,
+            "pull-request-foldout-filter-bar",
+            filter,
+            Some(refresh),
+        ))
+        .child(scroll_list("pull-request-foldout-list", list_h, rows).pb(6.0))
+        .child(footer)
 }
 
 fn tab_bar(s: &AppState, t: &GitTheme) -> El {

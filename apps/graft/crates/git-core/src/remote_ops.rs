@@ -10,30 +10,32 @@ use crate::model::{
     Result,
 };
 
-/// Fetch from origin (or all remotes) with progress reporting.
+/// Fetch from the current branch's upstream remote (or `origin`) with progress reporting.
 pub fn fetch(repo_path: &Path, prune: bool, on_progress: impl FnMut(GitProgress)) -> Result<()> {
+    let remote = resolve_default_remote(repo_path);
     let mut args: Vec<&str> = vec!["fetch", "--progress"];
     if prune {
         args.push("--prune");
     }
-    args.push("origin");
+    args.push(&remote);
     git_exec::run_git_with_progress(Some(repo_path), &args, &[], NETWORK_TIMEOUT, on_progress)?;
     Ok(())
 }
 
 /// Pull from upstream (merge or `--rebase`) with progress reporting.
 pub fn pull(repo_path: &Path, rebase: bool, on_progress: impl FnMut(GitProgress)) -> Result<()> {
+    let remote = resolve_default_remote(repo_path);
     let mut args: Vec<&str> = vec!["pull", "--progress"];
     if rebase {
         args.push("--rebase");
     }
-    args.push("origin");
+    args.push(&remote);
     git_exec::run_git_with_progress(Some(repo_path), &args, &[], NETWORK_TIMEOUT, on_progress)?;
     Ok(())
 }
 
-/// Push current branch to origin. Sets upstream if `set_upstream` is true; uses
-/// `--force-with-lease` when `force_with_lease` is true.
+/// Push current branch to its upstream remote (or `origin`). Sets upstream if `set_upstream` is
+/// true; uses `--force-with-lease` when `force_with_lease` is true.
 pub fn push(
     repo_path: &Path,
     branch_name: &str,
@@ -42,9 +44,10 @@ pub fn push(
     push_tags: bool,
     on_progress: impl FnMut(GitProgress),
 ) -> Result<()> {
+    let remote = resolve_default_remote(repo_path);
     push_impl(
         repo_path,
-        "origin",
+        &remote,
         branch_name,
         set_upstream,
         force_with_lease,
@@ -91,16 +94,17 @@ fn push_impl(
     git_exec::validate_ref_name(branch_name)?;
     let remote_url = run_git_line(repo_path, &["remote", "get-url", "--push", remote])
         .or_else(|| run_git_line(repo_path, &["remote", "get-url", remote]));
-    let header = token
-        .filter(|tok| !tok.is_empty())
-        .filter(|_| remote_url.as_deref().is_some_and(|url| url.starts_with("https://")))
-        .map(basic_auth_header);
-    let mut env: Vec<(&str, &str)> = Vec::new();
-    if let Some(header) = header.as_deref() {
-        env.push(("GIT_CONFIG_COUNT", "1"));
-        env.push(("GIT_CONFIG_KEY_0", "http.extraHeader"));
-        env.push(("GIT_CONFIG_VALUE_0", header));
-    }
+    let auth_env = if let Some(token) = token.filter(|tok| !tok.is_empty())
+        && let Some(key) = remote_url.as_deref().and_then(http_extra_header_key)
+    {
+        append_git_config_env(&key, &basic_auth_header(token))
+    } else {
+        Vec::new()
+    };
+    let env: Vec<(&str, &str)> = auth_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     let mut args: Vec<&str> = vec!["push", "--progress"];
     if set_upstream {
@@ -134,7 +138,7 @@ pub fn clone_repository(
     token: Option<&str>,
     on_progress: impl FnMut(GitProgress),
 ) -> Result<Repository> {
-    validate_remote_url(url)?;
+    let url = validate_remote_url(url)?;
     let destination_arg = destination.to_str().ok_or_else(|| {
         GitError::InvalidInput(format!(
             "clone destination is not valid UTF-8: {}",
@@ -149,15 +153,17 @@ pub fn clone_repository(
 
     // Authentication rides in the environment, never on argv, so the token cannot leak into
     // process listings or git error messages. Nothing is written to .git/config.
-    let header = token
-        .filter(|tok| !tok.is_empty() && url.starts_with("https://"))
-        .map(basic_auth_header);
-    let mut env: Vec<(&str, &str)> = Vec::new();
-    if let Some(header) = header.as_deref() {
-        env.push(("GIT_CONFIG_COUNT", "1"));
-        env.push(("GIT_CONFIG_KEY_0", "http.extraHeader"));
-        env.push(("GIT_CONFIG_VALUE_0", header));
-    }
+    let auth_env = if let Some(token) = token.filter(|tok| !tok.is_empty())
+        && let Some(key) = http_extra_header_key(url)
+    {
+        append_git_config_env(&key, &basic_auth_header(token))
+    } else {
+        Vec::new()
+    };
+    let env: Vec<(&str, &str)> = auth_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     let args = ["clone", "--progress", "--", url, destination_arg];
     git_exec::run_git_with_progress(None, &args, &env, NETWORK_TIMEOUT, on_progress)?;
@@ -272,11 +278,13 @@ pub fn list_remotes(repo_path: &Path) -> Result<Vec<RemoteInfo>> {
         } else {
             continue;
         };
-        let entry = remotes.entry(name.to_string()).or_insert_with(|| RemoteInfo {
-            name: name.to_string(),
-            fetch_url: String::new(),
-            push_url: String::new(),
-        });
+        let entry = remotes
+            .entry(name.to_string())
+            .or_insert_with(|| RemoteInfo {
+                name: name.to_string(),
+                fetch_url: String::new(),
+                push_url: String::new(),
+            });
         if is_push {
             entry.push_url = url.to_string();
         } else {
@@ -297,15 +305,19 @@ pub fn list_remotes(repo_path: &Path) -> Result<Vec<RemoteInfo>> {
 /// Add a new Git remote.
 pub fn add_remote(repo_path: &Path, name: &str, url: &str) -> Result<()> {
     git_exec::validate_ref_name(name)?;
-    validate_remote_url(url)?;
-    git_exec::run_git(repo_path, &["remote", "add", "--", name, url], DEFAULT_TIMEOUT)?;
+    let url = validate_remote_url(url)?;
+    git_exec::run_git(
+        repo_path,
+        &["remote", "add", "--", name, url],
+        DEFAULT_TIMEOUT,
+    )?;
     Ok(())
 }
 
 /// Update the URL of an existing Git remote.
 pub fn set_remote_url(repo_path: &Path, name: &str, url: &str) -> Result<()> {
     git_exec::validate_ref_name(name)?;
-    validate_remote_url(url)?;
+    let url = validate_remote_url(url)?;
     git_exec::run_git(
         repo_path,
         &["remote", "set-url", "--", name, url],
@@ -327,12 +339,13 @@ pub fn get_origin_url(repo_path: &Path) -> Option<String> {
 }
 
 pub fn set_origin_url(repo_path: &Path, url: &str) -> Result<()> {
-    validate_remote_url(url)?;
-    let action = if get_origin_url(repo_path).is_some() {
-        "set-url"
-    } else {
-        "add"
-    };
+    let url = validate_remote_url(url)?;
+    let remotes = git_exec::run_git(repo_path, &["remote"], DEFAULT_TIMEOUT)?;
+    let has_origin = remotes
+        .stdout_str()
+        .lines()
+        .any(|line| line.trim() == "origin");
+    let action = if has_origin { "set-url" } else { "add" };
     git_exec::run_git(
         repo_path,
         &["remote", action, "--", "origin", url],
@@ -341,7 +354,7 @@ pub fn set_origin_url(repo_path: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_remote_url(url: &str) -> Result<()> {
+fn validate_remote_url(url: &str) -> Result<&str> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(GitError::InvalidInput(
@@ -353,7 +366,7 @@ fn validate_remote_url(url: &str) -> Result<()> {
             "remote URL cannot start with '-'".to_string(),
         ));
     }
-    Ok(())
+    Ok(trimmed)
 }
 
 /// Read and write `.gitignore` content for Repository Settings.
@@ -411,6 +424,19 @@ fn run_git_line(repo_path: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+/// Upstream remote configured for the current branch, falling back to `origin`.
+fn resolve_default_remote(repo_path: &Path) -> String {
+    if let Some(branch) = run_git_line(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        && let Some(remote) =
+            git_exec::get_config(Some(repo_path), &format!("branch.{branch}.remote"))
+        && !remote.is_empty()
+        && remote != "."
+    {
+        return remote;
+    }
+    "origin".to_string()
+}
+
 /// Default branch from `origin/HEAD`, otherwise the checked-out branch, otherwise `main`.
 fn resolve_default_branch(repo_path: &Path) -> String {
     if let Some(remote_head) = run_git_line(
@@ -444,6 +470,48 @@ fn sanitize_clone_name(repo_name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+/// Build an origin-scoped `http.<scheme>://<authority>.extraHeader` config key for HTTPS URLs.
+fn http_extra_header_key(url: &str) -> Option<String> {
+    let url = url.trim();
+    if !is_https_url(url) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(format!(
+        "http.{}://{authority}.extraHeader",
+        scheme.to_ascii_lowercase()
+    ))
+}
+
+/// Append one `GIT_CONFIG_*` entry without clobbering entries already in the environment.
+fn append_git_config_env(key: &str, value: &str) -> Vec<(String, String)> {
+    let count = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    vec![
+        ("GIT_CONFIG_COUNT".to_string(), (count + 1).to_string()),
+        (format!("GIT_CONFIG_KEY_{count}"), key.to_string()),
+        (format!("GIT_CONFIG_VALUE_{count}"), value.to_string()),
+    ]
 }
 
 /// `Authorization: Basic ...` value for an HTTPS clone. GitHub accepts any username

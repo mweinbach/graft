@@ -34,6 +34,10 @@ pub enum GitError {
     PushRejectedNeedsPull { stderr: String },
     #[error("github api error ({status}): {message}")]
     GitHubApi { status: u16, message: String },
+    #[error("origin error: {0}")]
+    Origin(String),
+    #[error("opencode error: {0}")]
+    OpenCode(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("i/o error: {0}")]
@@ -360,7 +364,8 @@ impl LineSelection {
         *self = Self::normalize(set, all_diffable);
     }
 
-    pub fn normalize(set: BTreeSet<usize>, all_diffable: &[usize]) -> Self {
+    pub fn normalize(mut set: BTreeSet<usize>, all_diffable: &[usize]) -> Self {
+        set.retain(|i| all_diffable.contains(i));
         if set.is_empty() {
             Self::None
         } else if !all_diffable.is_empty() && all_diffable.iter().all(|i| set.contains(i)) {

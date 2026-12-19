@@ -146,6 +146,7 @@ pub fn web(s: &mut AppState, dark: bool) -> Demo {
         .unwrap_or_default();
     s.repo_user_name_cache = repo.user.0.clone();
     s.repo_user_email_cache = repo.user.1.clone();
+    s.repo_settings_loaded = true;
     s.status = status;
 
     // Changes: diff_view.rs open, its first two hunks ticked; the rename left out.
@@ -1871,7 +1872,7 @@ pub(crate) fn remote_repos() -> Vec<RemoteRepoInfo> {
             default_branch: branch.into(),
             updated_at: "2026-12-01T09:00:00Z".into(),
             is_enterprise: false,
-            account_id: "1".into(),
+            account_id: "8412093".into(),
             forge: ForgeKind::GitHub,
             mirror_status: None,
         },

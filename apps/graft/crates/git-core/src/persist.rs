@@ -1,6 +1,7 @@
 //! Atomic JSON persistence for repositories, accounts, and preferences, plus
 //! OS-native External Editor / External Shell detection and launchers.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,7 +15,7 @@ pub fn app_data_dir() -> PathBuf {
 }
 
 /// Load persisted store from disk, returning a warning if the existing file could not be read
-/// or parsed (after attempting to back it up to `store.json.corrupt-{epoch}`).
+/// or parsed (attempting to back up unparseable files to `store.json.corrupt-{epoch}-{nanos}`).
 pub fn load_store_checked() -> (PersistedStore, Option<String>) {
     let store_path = app_data_dir().join("store.json");
     let raw = match std::fs::read_to_string(&store_path) {
@@ -23,9 +24,13 @@ pub fn load_store_checked() -> (PersistedStore, Option<String>) {
             return (default_store(), None);
         }
         Err(err) => {
-            let warning =
-                backup_corrupt_store(&store_path, &format!("failed to read store: {err}"));
-            return (default_store(), Some(warning));
+            return (
+                default_store(),
+                Some(format!(
+                    "Saved settings could not be read ({err}). Starting with defaults without modifying {}.",
+                    store_path.display()
+                )),
+            );
         }
     };
 
@@ -51,8 +56,19 @@ pub fn load_store() -> PersistedStore {
 }
 
 fn backup_corrupt_store(store_path: &Path, reason: &str) -> String {
-    let epoch = jiff::Timestamp::now().as_second();
-    let backup_path = store_path.with_file_name(format!("store.json.corrupt-{epoch}"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let nanos = now.subsec_nanos();
+    let mut backup_path =
+        store_path.with_file_name(format!("store.json.corrupt-{secs}-{nanos:09}"));
+    let mut suffix = 1u64;
+    while backup_path.exists() {
+        backup_path =
+            store_path.with_file_name(format!("store.json.corrupt-{secs}-{nanos:09}-{suffix}"));
+        suffix += 1;
+    }
     match std::fs::rename(store_path, &backup_path) {
         Ok(()) => format!(
             "Saved settings could not be loaded ({reason}). The previous file was backed up to {}.",
@@ -73,28 +89,45 @@ fn default_store() -> PersistedStore {
     store
 }
 
+fn remove_temp_store(tmp_path: &Path) {
+    if let Err(rm_err) = std::fs::remove_file(tmp_path) {
+        tracing::warn!(path = %tmp_path.display(), %rm_err, "failed to clean up temp store");
+    }
+}
+
 /// Atomically save store to disk via unique temp file + rename.
 pub fn save_store(store: &PersistedStore) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
     let dir = app_data_dir();
     std::fs::create_dir_all(&dir)?;
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let tmp_path = dir.join(format!("store.{}.{nanos}.tmp", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("store.{}.{nanos}.{seq}.tmp", std::process::id()));
     let store_path = dir.join("store.json");
     let json = serde_json::to_string_pretty(store)?;
-    std::fs::write(&tmp_path, json)?;
-    #[cfg(unix)]
     {
-        // The store holds account tokens, so keep it private before it becomes the live file.
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) =
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
-            if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
-                tracing::warn!(path = %tmp_path.display(), %rm_err, "failed to clean up temp store");
-            }
+            // The store holds account tokens, so create it private before writing anything.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        if let Err(err) = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            remove_temp_store(&tmp_path);
             return Err(err.into());
         }
     }
@@ -104,10 +137,16 @@ pub fn save_store(store: &PersistedStore) -> Result<()> {
         // the replacement succeeds so a failed rename cannot leave the user without a store.
         let bak_path = dir.join("store.json.bak");
         let had_backup = if store_path.exists() {
-            if bak_path.exists() {
-                std::fs::remove_file(&bak_path)?;
+            if bak_path.exists()
+                && let Err(err) = std::fs::remove_file(&bak_path)
+            {
+                remove_temp_store(&tmp_path);
+                return Err(err.into());
             }
-            std::fs::rename(&store_path, &bak_path)?;
+            if let Err(err) = std::fs::rename(&store_path, &bak_path) {
+                remove_temp_store(&tmp_path);
+                return Err(err.into());
+            }
             true
         } else {
             false
@@ -120,9 +159,7 @@ pub fn save_store(store: &PersistedStore) -> Result<()> {
                     "failed to restore backup store after rename failure"
                 );
             }
-            if let Err(rm_err) = std::fs::remove_file(&tmp_path) {
-                tracing::warn!(path = %tmp_path.display(), %rm_err, "failed to clean up temp store");
-            }
+            remove_temp_store(&tmp_path);
             return Err(err.into());
         }
         if had_backup && let Err(rm_err) = std::fs::remove_file(&bak_path) {
@@ -131,7 +168,10 @@ pub fn save_store(store: &PersistedStore) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::rename(&tmp_path, &store_path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, &store_path) {
+            remove_temp_store(&tmp_path);
+            return Err(err.into());
+        }
     }
 
     Ok(())
@@ -553,15 +593,17 @@ fn detect_editors() -> Vec<ExternalEditor> {
 
     let mut editors: Vec<ExternalEditor> = CANDIDATES
         .iter()
-        .filter(|candidate| match candidate.app {
-            Some(app) => app_bundle_exists(app),
-            None => binary_on_path(candidate.command),
-        })
-        .map(|candidate| ExternalEditor {
-            id: candidate.id.to_string(),
-            name: candidate.name.to_string(),
-            command: candidate.command.to_string(),
-            bundle_id: candidate.bundle_id.map(str::to_string),
+        .filter_map(|candidate| {
+            let command = match candidate.app {
+                Some(app) => app_bundle_exists(app).then(|| candidate.command.to_string()),
+                None => resolve_binary(candidate.command),
+            }?;
+            Some(ExternalEditor {
+                id: candidate.id.to_string(),
+                name: candidate.name.to_string(),
+                command,
+                bundle_id: candidate.bundle_id.map(str::to_string),
+            })
         })
         .collect();
 
@@ -1184,11 +1226,13 @@ fn detect_shells() -> Vec<ExternalShell> {
 
     CANDIDATES
         .iter()
-        .filter(|candidate| binary_on_path(candidate.command))
-        .map(|candidate| ExternalShell {
-            id: candidate.id.to_string(),
-            name: candidate.name.to_string(),
-            command: candidate.command.to_string(),
+        .filter_map(|candidate| {
+            let command = resolve_binary(candidate.command)?;
+            Some(ExternalShell {
+                id: candidate.id.to_string(),
+                name: candidate.name.to_string(),
+                command,
+            })
         })
         .collect()
 }
@@ -1213,11 +1257,29 @@ fn app_bundle_exists(app: &str) -> bool {
     find_app_bundle(app).is_some()
 }
 
-fn binary_on_path(name: &str) -> bool {
-    if let Some(path) = std::env::var_os("PATH")
-        && std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
     {
-        return true;
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_binary(name: &str) -> Option<String> {
+    if let Some(path) = std::env::var_os("PATH")
+        && std::env::split_paths(&path).any(|dir| is_executable_file(&dir.join(name)))
+    {
+        return Some(name.to_string());
     }
     #[cfg(unix)]
     {
@@ -1231,12 +1293,21 @@ fn binary_on_path(name: &str) -> bool {
             extra.push(home.join(".cargo/bin"));
             extra.push(home.join(".bun/bin"));
         }
-        return extra.into_iter().any(|dir| dir.join(name).is_file());
+        extra
+            .into_iter()
+            .map(|dir| dir.join(name))
+            .find(|path| is_executable_file(path))
+            .map(|path| path.to_string_lossy().into_owned())
     }
     #[cfg(not(unix))]
     {
-        false
+        None
     }
+}
+
+#[cfg(target_os = "windows")]
+fn binary_on_path(name: &str) -> bool {
+    resolve_binary(name).is_some()
 }
 
 #[cfg(target_os = "windows")]
@@ -1250,8 +1321,8 @@ fn installed_binary(installs: &[(&str, &str)]) -> Option<String> {
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn linux_command(name: &str) -> Option<String> {
-    if binary_on_path(name) {
-        return Some(name.to_string());
+    if let Some(command) = resolve_binary(name) {
+        return Some(command);
     }
 
     let mut roots = vec![
@@ -1265,8 +1336,17 @@ fn linux_command(name: &str) -> Option<String> {
     roots
         .iter()
         .map(|root| root.join(name))
-        .find(|path| path.is_file())
+        .find(|path| is_executable_file(path))
         .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Prefix a relative path beginning with `-` so downstream CLIs do not parse it as an option flag.
+fn safe_path_arg(path: &Path) -> Cow<'_, Path> {
+    if path.is_relative() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Launch a file or directory in the chosen external editor, opening terminal-based editors
@@ -1285,23 +1365,17 @@ pub fn open_in_editor_with_shell(
             Command::new("open")
                 .arg("-a")
                 .arg(&bundle_path)
-                .arg(target)
+                .arg("--")
+                .arg(safe_path_arg(target).as_os_str())
                 .spawn()?;
             return Ok(());
         }
-        if let Some(bundle_id) = editor.bundle_id.as_deref() {
-            Command::new("open")
-                .arg("-b")
-                .arg(bundle_id)
-                .arg(target)
-                .spawn()?;
-            return Ok(());
-        }
-        if editor.name.ends_with(".app") {
+        if editor.bundle_id.is_some() || editor.name.ends_with(".app") {
             Command::new("open")
                 .arg("-a")
                 .arg(&editor.name)
-                .arg(target)
+                .arg("--")
+                .arg(safe_path_arg(target).as_os_str())
                 .spawn()?;
             return Ok(());
         }
@@ -1314,10 +1388,31 @@ pub fn open_in_editor_with_shell(
         if command.ends_with(".cmd") || command.ends_with(".bat") {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let cmd = editor.command.as_str();
+            let tgt = target.to_str().ok_or_else(|| {
+                crate::model::GitError::InvalidInput(
+                    "editor target path is not valid UTF-8".to_string(),
+                )
+            })?;
+            let is_unsafe = |ch: char| {
+                matches!(
+                    ch,
+                    '\0' | '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"'
+                )
+            };
+            if cmd.chars().any(is_unsafe) {
+                return Err(crate::model::GitError::InvalidInput(
+                    "editor command contains unsupported cmd.exe characters".to_string(),
+                ));
+            }
+            if tgt.chars().any(is_unsafe) {
+                return Err(crate::model::GitError::InvalidInput(
+                    "editor target path contains unsupported cmd.exe characters".to_string(),
+                ));
+            }
             Command::new("cmd")
                 .arg("/C")
-                .arg(&editor.command)
-                .arg(target)
+                .raw_arg(format!("\"\"{cmd}\" \"{tgt}\"\""))
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
             return Ok(());
@@ -1333,7 +1428,9 @@ pub fn open_in_editor_with_shell(
         }
     }
 
-    Command::new(&editor.command).arg(target).spawn()?;
+    Command::new(&editor.command)
+        .arg(safe_path_arg(target).as_os_str())
+        .spawn()?;
     Ok(())
 }
 
@@ -1368,31 +1465,32 @@ fn open_terminal_editor_macos(
     shell: Option<&ExternalShell>,
     target: &Path,
 ) -> Result<()> {
+    let target = safe_path_arg(target);
     let shell_id = shell.map(|s| s.id.as_str());
     match shell_id {
         Some("ghostty" | "ghostty-nightly") => {
             let app = shell.map(|s| s.name.as_str()).unwrap_or("Ghostty");
             Command::new("open")
                 .args(["-na", app, "--args", "-e", &editor.command])
-                .arg(target)
+                .arg(target.as_os_str())
                 .spawn()?;
         }
         Some("kitty") => {
             Command::new("open")
                 .args(["-na", "kitty", "--args", &editor.command])
-                .arg(target)
+                .arg(target.as_os_str())
                 .spawn()?;
         }
         Some("alacritty") => {
             Command::new("open")
                 .args(["-na", "Alacritty", "--args", "-e", &editor.command])
-                .arg(target)
+                .arg(target.as_os_str())
                 .spawn()?;
         }
         Some("wezterm") => {
             Command::new("open")
                 .args(["-na", "WezTerm", "--args", "start", "--", &editor.command])
-                .arg(target)
+                .arg(target.as_os_str())
                 .spawn()?;
         }
         Some("iterm") => {
@@ -1465,19 +1563,34 @@ fn open_terminal_editor_linux(
         .and_then(|name| name.to_str())
         .unwrap_or(shell.command.as_str());
 
+    let target = safe_path_arg(target);
     let mut process = Command::new(&shell.command);
     match command {
         "gnome-terminal" => {
-            process.arg("--").arg(&editor.command).arg(target);
+            process
+                .arg("--")
+                .arg(&editor.command)
+                .arg(target.as_os_str());
         }
         "kitty" => {
-            process.arg(&editor.command).arg(target);
+            process.arg(&editor.command).arg(target.as_os_str());
         }
         "wezterm" => {
-            process.args(["start", "--", &editor.command]).arg(target);
+            process
+                .args(["start", "--", &editor.command])
+                .arg(target.as_os_str());
+        }
+        "xfce4-terminal" => {
+            process
+                .arg("-x")
+                .arg(&editor.command)
+                .arg(target.as_os_str());
         }
         _ => {
-            process.arg("-e").arg(&editor.command).arg(target);
+            process
+                .arg("-e")
+                .arg(&editor.command)
+                .arg(target.as_os_str());
         }
     }
     process.spawn()?;
@@ -1488,17 +1601,20 @@ fn open_terminal_editor_linux(
 pub fn open_in_shell(shell: &ExternalShell, repo_path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        let repo_arg = safe_path_arg(repo_path);
         if let Some(bundle_path) = find_app_bundle(&shell.name) {
             Command::new("open")
                 .arg("-a")
                 .arg(&bundle_path)
-                .arg(repo_path)
+                .arg("--")
+                .arg(repo_arg.as_os_str())
                 .spawn()?;
         } else {
             Command::new("open")
                 .arg("-a")
                 .arg(&shell.name)
-                .arg(repo_path)
+                .arg("--")
+                .arg(repo_arg.as_os_str())
                 .spawn()?;
         }
         Ok(())
@@ -1527,7 +1643,7 @@ fn open_in_shell_windows(shell: &ExternalShell, repo_path: &Path) -> Result<()> 
         "wt.exe" => {
             Command::new(&shell.command)
                 .arg("-d")
-                .arg(repo_path)
+                .arg(safe_path_arg(repo_path).as_os_str())
                 .spawn()?;
         }
         "git-bash.exe" => {
@@ -1535,23 +1651,12 @@ fn open_in_shell_windows(shell: &ExternalShell, repo_path: &Path) -> Result<()> 
                 .arg(format!("--cd={}", repo_path.display()))
                 .spawn()?;
         }
-        "pwsh.exe" | "powershell.exe" => {
-            Command::new("cmd")
-                .arg("/C")
-                .arg("start")
-                .arg("")
-                .arg(&shell.command)
+        "pwsh.exe" | "powershell.exe" | "cmd.exe" => {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            Command::new(&shell.command)
                 .current_dir(repo_path)
-                .spawn()?;
-        }
-        "cmd.exe" => {
-            Command::new("cmd")
-                .arg("/C")
-                .arg("start")
-                .arg("")
-                .arg("/D")
-                .arg(repo_path)
-                .arg("cmd")
+                .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn()?;
         }
         _ => {
@@ -1571,19 +1676,20 @@ fn open_in_shell_linux(shell: &ExternalShell, repo_path: &Path) -> Result<()> {
         .and_then(|name| name.to_str())
         .unwrap_or(shell.command.as_str());
 
+    let repo_arg = safe_path_arg(repo_path);
     let mut process = Command::new(&shell.command);
     match command {
         "gnome-terminal" => {
-            process.arg("--working-directory").arg(repo_path);
+            process.arg("--working-directory").arg(repo_arg.as_os_str());
         }
         "konsole" => {
-            process.arg("--workdir").arg(repo_path);
+            process.arg("--workdir").arg(repo_arg.as_os_str());
         }
         "kitty" => {
-            process.arg("--directory").arg(repo_path);
+            process.arg("--directory").arg(repo_arg.as_os_str());
         }
         "alacritty" | "ghostty" => {
-            process.arg("--working-directory").arg(repo_path);
+            process.arg("--working-directory").arg(repo_arg.as_os_str());
         }
         _ => {
             process.current_dir(repo_path);
@@ -1602,7 +1708,10 @@ pub fn reveal_in_file_manager(target: &Path) -> Result<()> {
         if !target.is_dir() {
             command.arg("-R");
         }
-        command.arg(target).spawn()?;
+        command
+            .arg("--")
+            .arg(safe_path_arg(target).as_os_str())
+            .spawn()?;
         Ok(())
     }
 
@@ -1625,7 +1734,9 @@ pub fn reveal_in_file_manager(target: &Path) -> Result<()> {
         } else {
             target.parent().unwrap_or(target)
         };
-        Command::new("xdg-open").arg(dir).spawn()?;
+        Command::new("xdg-open")
+            .arg(safe_path_arg(dir).as_os_str())
+            .spawn()?;
         Ok(())
     }
 }

@@ -42,7 +42,6 @@ enum PaletteAction {
     ToggleCommitGraph,
     ToggleAllBranches,
     ToggleHideWhitespace,
-    ToggleWrapDiffLines,
     FindInDiff,
     OpenReflog,
     OpenCommandLog,
@@ -167,6 +166,8 @@ fn entry_score(query: &str, entry: &PaletteEntry) -> Option<i32> {
 fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     let repo = s.selected_repo();
     let has_repo = repo.is_some();
+    let missing = repo.is_some_and(|r| r.missing);
+    let has_present_repo = has_repo && !missing;
     let has_remote = repo.is_some_and(|r| r.remote_url.is_some());
     let has_github = repo.is_some_and(|r| r.github_owner_repo().is_some());
     let is_origin = repo.is_some_and(|r| r.is_origin());
@@ -174,6 +175,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     let forge_name = repo.map(|r| r.forge_name()).unwrap_or("GitHub");
     let has_changes = !s.status.files.is_empty();
     let idle = s.progress.is_none();
+    let has_branch = s.status.current_branch.is_some() && !s.status.is_detached;
 
     let mut entries = Vec::with_capacity(64);
     let mut push = |icon: &'static Icon,
@@ -193,7 +195,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     };
 
     // Actions
-    if has_remote && idle {
+    if has_remote && !missing && idle {
         push(
             &icons::SYNC,
             "Action",
@@ -219,7 +221,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::PullRebase,
         );
     }
-    if has_repo && idle {
+    if has_present_repo && idle && (!has_remote || has_branch) {
         push(
             &icons::ARROW_UP,
             "Action",
@@ -229,7 +231,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::Push,
         );
     }
-    if s.can_commit() {
+    if !missing && s.can_commit() {
         push(
             &icons::GIT_COMMIT,
             "Action",
@@ -239,7 +241,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::CommitChanges,
         );
     }
-    if has_repo && s.selected_file_count() > 0 {
+    if has_present_repo && s.selected_file_count() > 0 {
         push(
             &icons::SPARKLE,
             "Action",
@@ -249,7 +251,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::GenerateCommitMessage,
         );
     }
-    if has_repo && !s.commits.is_empty() {
+    if has_present_repo && !s.status.is_unborn && s.status.head_sha.is_some() {
         push(
             &icons::PENCIL,
             "Action",
@@ -263,7 +265,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::ToggleAmend,
         );
     }
-    if has_repo {
+    if has_present_repo {
         push(
             &icons::GIT_BRANCH,
             "Action",
@@ -281,7 +283,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::MergeOrRebase,
         );
     }
-    if has_github {
+    if toolbar::can_create_pr(s) {
         let pr_subtitle = format!("Open a new pull request on {forge_name}");
         push(
             &icons::GIT_PULL_REQUEST,
@@ -292,7 +294,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::CreatePullRequest,
         );
     }
-    if has_repo && has_changes && idle && !s.stash_in_flight {
+    if has_present_repo && has_changes && idle && !s.stash_in_flight {
         push(
             &icons::ARCHIVE,
             "Action",
@@ -302,7 +304,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::StashAll,
         );
     }
-    if has_repo && has_changes {
+    if has_present_repo && has_changes {
         push(
             &icons::TRASH,
             "Action",
@@ -385,27 +387,17 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
         None,
         PaletteAction::ToggleHideWhitespace,
     );
-    push(
-        &icons::FILE_CODE,
-        "View",
-        "Toggle Wrap Diff Lines",
-        if s.store.prefs.diff_wrap_lines {
-            "Disable soft wrapping in diff viewer"
-        } else {
-            "Enable soft wrapping in diff viewer"
-        },
-        None,
-        PaletteAction::ToggleWrapDiffLines,
-    );
-    push(
-        &icons::SEARCH,
-        "View",
-        "Find in Diff",
-        "Search text inside the active file diff",
-        Some("/"),
-        PaletteAction::FindInDiff,
-    );
     if has_repo {
+        push(
+            &icons::SEARCH,
+            "View",
+            "Find in Diff",
+            "Search text inside the active file diff",
+            Some("/"),
+            PaletteAction::FindInDiff,
+        );
+    }
+    if has_present_repo {
         push(
             &icons::HISTORY,
             "Repo",
@@ -423,7 +415,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
         Some(mod_key("⌘⇧L", "Ctrl+Shift+L")),
         PaletteAction::OpenCommandLog,
     );
-    if has_repo {
+    if has_present_repo {
         push(
             &icons::WORKTREE,
             "Repo",
@@ -513,7 +505,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
         Some(mod_key("⌘⇧O", "Ctrl+Shift+O")),
         PaletteAction::CloneRepository,
     );
-    if has_repo {
+    if has_present_repo {
         push(
             &icons::CODE,
             "Repo",
@@ -542,7 +534,7 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
             PaletteAction::ViewOnGitHub,
         );
     }
-    if is_origin {
+    if is_origin && !missing {
         if is_inbound_mirror {
             push(
                 &icons::ORIGIN,
@@ -654,30 +646,36 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Branches (excluding current head)
-    for b in &s.branches {
-        if b.is_head {
-            continue;
+    if !missing {
+        for b in &s.branches {
+            if b.is_head {
+                continue;
+            }
+            let kind = match b.kind {
+                BranchKind::Local => "local",
+                BranchKind::Remote => "remote",
+            };
+            entries.push(PaletteEntry {
+                icon: &icons::GIT_BRANCH,
+                category: "Branch",
+                title: b.name.clone(),
+                subtitle: kind.to_string(),
+                shortcut: None,
+                action: PaletteAction::SwitchBranch {
+                    name: b.name.clone(),
+                    is_remote: b.kind == BranchKind::Remote,
+                },
+            });
         }
-        let kind = match b.kind {
-            BranchKind::Local => "local",
-            BranchKind::Remote => "remote",
-        };
-        entries.push(PaletteEntry {
-            icon: &icons::GIT_BRANCH,
-            category: "Branch",
-            title: b.name.clone(),
-            subtitle: kind.to_string(),
-            shortcut: None,
-            action: PaletteAction::SwitchBranch {
-                name: b.name.clone(),
-                is_remote: b.kind == BranchKind::Remote,
-            },
-        });
     }
 
-    // Worktrees (only when more than one exists)
-    if s.worktrees.len() > 1 {
+    // Worktrees (only when more than one exists, excluding the active worktree)
+    if !missing && s.worktrees.len() > 1 {
+        let active_path = s.active_repo_path();
         for wt in &s.worktrees {
+            if active_path.as_deref() == Some(wt.path.as_path()) {
+                continue;
+            }
             let subtitle = wt
                 .branch
                 .clone()
@@ -694,32 +692,36 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
     }
 
     // Pull Requests
-    for pr in &s.pull_requests {
-        entries.push(PaletteEntry {
-            icon: &icons::GIT_PULL_REQUEST,
-            category: "PR",
-            title: format!("#{} {}", pr.number, pr.title),
-            subtitle: format!("{} · {}", pr.head_ref, pr.author_login),
-            shortcut: None,
-            action: PaletteAction::CheckoutPullRequest {
-                number: pr.number,
-                head_ref: pr.head_ref.clone(),
-                head_sha: pr.head_sha.clone(),
-                head_repo_clone_url: pr.head_repo_clone_url.clone(),
-            },
-        });
+    if !missing {
+        for pr in &s.pull_requests {
+            entries.push(PaletteEntry {
+                icon: &icons::GIT_PULL_REQUEST,
+                category: "PR",
+                title: format!("#{} {}", pr.number, pr.title),
+                subtitle: format!("{} · {}", pr.head_ref, pr.author_login),
+                shortcut: None,
+                action: PaletteAction::CheckoutPullRequest {
+                    number: pr.number,
+                    head_ref: pr.head_ref.clone(),
+                    head_sha: pr.head_sha.clone(),
+                    head_repo_clone_url: pr.head_repo_clone_url.clone(),
+                },
+            });
+        }
     }
 
     // Stashes
-    for stash in &s.status.stashes {
-        entries.push(PaletteEntry {
-            icon: &icons::ARCHIVE,
-            category: "Stash",
-            title: stash.ref_name.clone(),
-            subtitle: stash.message.clone(),
-            shortcut: None,
-            action: PaletteAction::ViewStash(stash.index),
-        });
+    if !missing {
+        for stash in &s.status.stashes {
+            entries.push(PaletteEntry {
+                icon: &icons::ARCHIVE,
+                category: "Stash",
+                title: stash.ref_name.clone(),
+                subtitle: stash.message.clone(),
+                shortcut: None,
+                action: PaletteAction::ViewStash(stash.index),
+            });
+        }
     }
 
     entries
@@ -759,14 +761,7 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
         }
         PaletteAction::ToggleAmend => {
             s.set_tab(SidebarTab::Changes);
-            s.amend_mode = !s.amend_mode;
-            if s.amend_mode
-                && s.commit_summary.text.trim().is_empty()
-                && let Some(first) = s.commits.first().cloned()
-            {
-                s.commit_summary.replace_text(first.summary);
-                s.commit_description.replace_text(first.body);
-            }
+            crate::changes::toggle_amend(s);
         }
         PaletteAction::NewBranch => {
             s.clear_modal_fields();
@@ -814,7 +809,27 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
             match s.active_tab {
                 SidebarTab::Changes => {
                     s.store.prefs.hide_whitespace_changes = !s.store.prefs.hide_whitespace_changes;
-                    if let Some(path) = s.active_change_path.clone() {
+                    if s.viewing_stash {
+                        if !s.fixture_mode
+                            && let (Some(repo_path), Some(path)) =
+                                (s.active_repo_path(), s.active_stash_file.clone())
+                            && let Some((stash_ref, file)) = crate::diff_view::viewed_stash(s)
+                                .and_then(|st| {
+                                    st.files
+                                        .iter()
+                                        .find(|f| f.path == path)
+                                        .map(|f| (st.ref_name.clone(), f.clone()))
+                                })
+                        {
+                            let seq = s.send_bg_tracked(BgCommand::LoadStashFileDiff {
+                                repo_path,
+                                stash_ref,
+                                file,
+                                hide_whitespace: s.store.prefs.hide_whitespace_changes,
+                            });
+                            s.pending_stash_diff_seq.set(seq);
+                        }
+                    } else if let Some(path) = s.active_change_path.clone() {
                         s.select_change_file(path);
                     }
                 }
@@ -842,10 +857,6 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
             }
             s.save_prefs();
         }
-        PaletteAction::ToggleWrapDiffLines => {
-            s.store.prefs.diff_wrap_lines = !s.store.prefs.diff_wrap_lines;
-            s.save_prefs();
-        }
         PaletteAction::FindInDiff => {
             s.diff_search_open = true;
         }
@@ -867,14 +878,10 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
             }
         }
         PaletteAction::Preferences => {
-            s.dialog = Dialog::Preferences {
-                tab: crate::state::SettingsTab::Accounts,
-            };
+            s.open_preferences(crate::state::SettingsTab::Accounts);
         }
         PaletteAction::AiCommitModelSettings => {
-            s.dialog = Dialog::Preferences {
-                tab: crate::state::SettingsTab::Ai,
-            };
+            s.open_preferences(crate::state::SettingsTab::Ai);
             s.request_opencode_models();
         }
         PaletteAction::SetTheme(pref) => {
@@ -895,13 +902,7 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
                 s.open_path_in_editor(&path);
             }
         }
-        PaletteAction::OpenInTerminal => {
-            if let (Some(path), Some(shell)) = (s.active_repo_path(), s.selected_shell().cloned())
-                && let Err(err) = git_core::persist::open_in_shell(&shell, &path)
-            {
-                s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
-            }
-        }
+        PaletteAction::OpenInTerminal => toolbar::open_in_terminal(s),
         PaletteAction::ViewOnGitHub => {
             s.execute_context_action(ContextMenuAction::ViewRepoOnGitHub)
         }
@@ -954,6 +955,8 @@ fn execute_action(s: &mut AppState, action: PaletteAction) {
             s.set_tab(SidebarTab::Changes);
             s.viewing_stash = true;
             s.active_stash_index = index;
+            s.active_stash_file = None;
+            s.active_diff = None;
             if let Some(stash) = s
                 .status
                 .stashes
@@ -1000,7 +1003,11 @@ fn handle_palette_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => {
             let count = filtered_entries(s).len();
             if count > 0 {
-                let next = (current + 1) % count;
+                let next = if current >= count {
+                    0
+                } else {
+                    (current + 1) % count
+                };
                 s.dialog = Dialog::CommandPalette {
                     selected_index: next,
                 };
@@ -1047,7 +1054,10 @@ fn handle_palette_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             tx.scroll_to_y("palette-results", 0.0);
             false
         }
-        Key::Command('x' | 'v') if !key.mods.alt => {
+        Key::Command(c)
+            if !key.mods.alt
+                && (matches!(*c, 'x' | 'v' | 'z') || (!cfg!(target_os = "macos") && *c == 'y')) =>
+        {
             s.dialog = Dialog::CommandPalette { selected_index: 0 };
             tx.scroll_to_y("palette-results", 0.0);
             false
@@ -1216,11 +1226,10 @@ pub fn view(s: &AppState, t: &GitTheme, selected_index: usize) -> El {
         list
     };
 
-    let card = col()
+    let mut card = col()
         .key("command-palette")
         .role("dialog")
         .label("Command palette")
-        .modal(true, |s: &mut AppState| s.dialog = Dialog::None)
         .on_key_preview(handle_palette_key)
         .on_press(|_: &mut AppState| {})
         .w(PALETTE_WIDTH)
@@ -1234,6 +1243,9 @@ pub fn view(s: &AppState, t: &GitTheme, selected_index: usize) -> El {
         .transition_motion(SPRING_POPOVER, SPRING_POPOVER)
         .child(search_bar)
         .child(results);
+    if s.context_menu.is_none() {
+        card = card.modal(true, |s: &mut AppState| s.dialog = Dialog::None);
+    }
 
     let elevated = theme::overlay(t, card);
 

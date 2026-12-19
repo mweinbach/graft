@@ -347,7 +347,11 @@ impl GitTheme {
 
         // Diff tints: OpenCode's surface-diff-* steps; word highlights mix a further step of the
         // text-diff-* ink in, so changed tokens read without any glow.
-        let add_text = tk("text-diff-add-base");
+        let add_text = if dark {
+            tk("text-diff-add-base")
+        } else {
+            Color::srgb(0x116329)
+        };
         let del_text = tk("text-diff-delete-base");
         let (add_bg, add_gutter, del_bg, del_gutter) = if dark {
             (
@@ -405,9 +409,19 @@ impl GitTheme {
             Color::srgb(0x57606a)
         };
         let text_muted = if dark {
-            c.text_faint
+            Color::srgb(0x9e9e9e)
         } else {
-            Color::srgb(0x6e7781)
+            Color::srgb(0x57606a)
+        };
+        let warning = if dark {
+            c.warning.fg
+        } else {
+            Color::srgb(0x9a6700)
+        };
+        let success = if dark {
+            c.success.fg
+        } else {
+            Color::srgb(0x116329)
         };
 
         Self {
@@ -478,18 +492,22 @@ impl GitTheme {
             danger: c.danger.fg,
             danger_bg: c.danger.bg,
             danger_border: c.danger.border,
-            warning: c.warning.fg,
+            warning,
             warning_bg: c.warning.bg,
             warning_border: c.warning.border,
-            success: c.success.fg,
+            success,
             success_bg: c.success.bg,
             success_border: c.success.border,
 
-            status_new: c.success.fg,
-            status_modified: c.warning.fg,
+            status_new: success,
+            status_modified: warning,
             status_deleted: c.danger.fg,
             status_renamed: c.info.fg,
-            status_conflicted: rune_theme_opencode::brand(dark),
+            status_conflicted: if dark {
+                rune_theme_opencode::brand(dark)
+            } else {
+                Color::srgb(0xcf222e)
+            },
 
             diff_bg: bg,
             diff_gutter_bg: gutter,
@@ -613,6 +631,7 @@ fn button_shell(key: impl Into<String>) -> El {
     let key: String = key.into();
     row()
         .key(key)
+        .role("button")
         .h(CONTROL_HEIGHT)
         .px(12.0)
         .center()
@@ -644,7 +663,7 @@ pub fn primary_button<S: 'static>(
             .press_scale(0.98)
             .on_press(on_press);
     } else {
-        b = b.opacity(0.5);
+        b = b.opacity(0.5).disabled(true);
     }
     b
 }
@@ -682,7 +701,7 @@ pub fn secondary_button<S: 'static>(
             .press_scale(0.98)
             .on_press(on_press);
     } else {
-        b = b.opacity(0.5);
+        b = b.opacity(0.5).disabled(true);
     }
     b
 }
@@ -712,7 +731,7 @@ pub fn danger_button<S: 'static>(
             .press_scale(0.98)
             .on_press(on_press);
     } else {
-        b = b.opacity(0.5);
+        b = b.opacity(0.5).disabled(true);
     }
     b
 }
@@ -822,6 +841,26 @@ pub fn input_box<S: 'static>(
     input_with_trailing(t, key, edit, placeholder, access, None, None::<fn(&mut S)>)
 }
 
+/// [`input_box`] with [`El::autofocus`] applied directly to the inner text input.
+pub fn input_box_autofocus<S: 'static>(
+    t: &GitTheme,
+    key: impl Into<String>,
+    edit: &TextEdit,
+    placeholder: impl Into<String>,
+    access: fn(&mut S) -> &mut TextEdit,
+) -> El {
+    input_field(
+        t,
+        key,
+        edit,
+        placeholder,
+        access,
+        None,
+        None::<fn(&mut S)>,
+        true,
+    )
+}
+
 /// input_box with a trailing slot inside the box (a counter, a clear button), kept clear of the
 /// clipped value by a 6px gap; on_submit runs when Return is pressed in it (a form's default
 /// action).
@@ -834,7 +873,16 @@ pub fn input_with_trailing<S: 'static>(
     trailing: Option<El>,
     on_submit: Option<impl Fn(&mut S) + 'static>,
 ) -> El {
-    input_field(t, key, edit, placeholder, access, trailing, on_submit)
+    input_field(
+        t,
+        key,
+        edit,
+        placeholder,
+        access,
+        trailing,
+        on_submit,
+        false,
+    )
 }
 
 /// input_box that runs on_submit when Return is pressed in it (a search that reaches past the
@@ -847,9 +895,19 @@ pub fn submit_input<S: 'static>(
     access: fn(&mut S) -> &mut TextEdit,
     on_submit: impl Fn(&mut S) + 'static,
 ) -> El {
-    input_field(t, key, edit, placeholder, access, None, Some(on_submit))
+    input_field(
+        t,
+        key,
+        edit,
+        placeholder,
+        access,
+        None,
+        Some(on_submit),
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn input_field<S: 'static, F: Fn(&mut S) + 'static>(
     t: &GitTheme,
     key: impl Into<String>,
@@ -858,6 +916,7 @@ fn input_field<S: 'static, F: Fn(&mut S) + 'static>(
     access: fn(&mut S) -> &mut TextEdit,
     trailing: Option<El>,
     on_submit: Option<F>,
+    autofocus: bool,
 ) -> El {
     let key: String = key.into();
     let placeholder: String = placeholder.into();
@@ -873,6 +932,9 @@ fn input_field<S: 'static, F: Fn(&mut S) + 'static>(
         .placeholder(placeholder, t.text_muted)
         .caret(t.text, t.accent.alpha(0.35))
         .on_edit(access);
+    if autofocus {
+        field = field.autofocus();
+    }
     if let Some(on_submit) = on_submit {
         field = field.on_submit(move |s: &mut S, _| on_submit(s));
     }
@@ -1023,7 +1085,7 @@ pub fn avatar_badge(name: &str, size: f32) -> El {
 
 /// Deterministic avatar circle with initials, tinted from Rune's step-9 colour scales for `dark`
 /// or light mode, choosing high-contrast foreground ink against the resolved fill.
-pub fn avatar_badge_themed(name: &str, size: f32, dark: bool) -> El {
+pub fn avatar_badge_themed(name: &str, size: f32, _dark: bool) -> El {
     let initials: String = name
         .split_whitespace()
         .filter_map(|w| w.chars().next())
@@ -1044,7 +1106,6 @@ pub fn avatar_badge_themed(name: &str, size: f32, dark: bool) -> El {
         0x0969da, 0x1f883d, 0x8250df, 0xcf222e, 0x9a6700, 0x0550ae, 0x1b7c83, 0xbc4c00,
     ];
     let bg = Color::srgb(PALETTE[(hash as usize) % PALETTE.len()]);
-    let bg = if dark { bg.mix(Color::WHITE, 0.08) } else { bg };
     let fg = Color::WHITE;
     row()
         .size(size, size)

@@ -217,10 +217,41 @@ fn init() -> AppState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn first_positional_arg(args: &[String]) -> Option<std::path::PathBuf> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--inspect-socket",
+        "--scene",
+        "--snapshot",
+        "--out",
+        "--script",
+        "--config",
+        "--size",
+        "--scale",
+    ];
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return iter.next().map(std::path::PathBuf::from);
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            if iter.next().is_none() {
+                break;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(std::path::PathBuf::from(arg));
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn setup(s: &mut AppState, waker: Waker) {
     if !s.fixture_mode {
         worker::start_worker(s, waker);
-        let cli_arg = rune::extra_args().first().map(std::path::PathBuf::from);
+        let cli_arg = first_positional_arg(rune::extra_args());
         let explicit = cli_arg.is_some();
         let initial_path = cli_arg.or_else(|| std::env::current_dir().ok());
         s.send_bg(BgCommand::BootstrapApp {
@@ -354,8 +385,11 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
     let repo = s.selected_repo();
     let repo_id = repo.map(|r| r.id.clone());
     let has_repo = repo_id.is_some();
+    let missing = repo.is_some_and(|r| r.missing);
     let has_remote = repo.is_some_and(|r| r.remote_url.is_some());
     let has_github = repo.is_some_and(|r| r.github_owner_repo().is_some());
+    let has_branch = s.status.current_branch.is_some() && !s.status.is_detached;
+    let can_create_pr = toolbar::can_create_pr(s);
     let has_changes = !s.status.files.is_empty();
     let idle = s.progress.is_none();
 
@@ -365,9 +399,7 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             true
         }
         Preferences => {
-            s.dialog = Dialog::Preferences {
-                tab: SettingsTab::Accounts,
-            };
+            s.open_preferences(SettingsTab::Accounts);
             true
         }
         NewRepository => {
@@ -414,30 +446,26 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             }
             true
         }
-        Push if has_repo && idle => {
+        Push if has_repo && !missing && idle && (!has_remote || has_branch) => {
             toolbar::push_or_publish(s);
             true
         }
-        Pull if has_remote && idle => {
+        Pull if has_remote && !missing && idle => {
             s.execute_context_action(ContextMenuAction::PullOrigin);
             true
         }
-        Fetch if has_remote && idle => {
+        Fetch if has_remote && !missing && idle => {
             s.execute_context_action(ContextMenuAction::FetchOrigin);
             true
         }
-        OpenInEditor if has_repo => {
+        OpenInEditor if has_repo && !missing => {
             if let Some(path) = s.active_repo_path() {
                 s.open_path_in_editor(&path);
             }
             true
         }
-        OpenInTerminal if has_repo => {
-            if let (Some(path), Some(shell)) = (s.active_repo_path(), s.selected_shell().cloned())
-                && let Err(err) = persist::open_in_shell(&shell, &path)
-            {
-                s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
-            }
+        OpenInTerminal if has_repo && !missing => {
+            toolbar::open_in_terminal(s);
             true
         }
         ViewOnGitHub if has_github => {
@@ -470,7 +498,7 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
             open_merge_dialog(s);
             true
         }
-        CreatePullRequest if has_github => {
+        CreatePullRequest if can_create_pr => {
             s.execute_context_action(ContextMenuAction::OpenCreatePrDialog);
             true
         }
@@ -529,10 +557,18 @@ fn run_command(s: &mut AppState, command: AppCommand) -> bool {
         }
         _ => false,
     };
-    if ran && s.dialog != Dialog::None {
-        s.foldout = Foldout::None;
+    if ran {
         s.context_menu = None;
         s.diff_options_open = false;
+        if !matches!(
+            command,
+            ShowRepositoryList | ShowBranchesList | ShowWorktreesList
+        ) {
+            s.foldout = Foldout::None;
+        }
+        if s.dialog != Dialog::None {
+            s.diff_search_open = false;
+        }
     }
     ran
 }
@@ -895,7 +931,9 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('`') if !cfg!(target_os = "macos") && !shift && !key.mods.alt => {
             tx.key_repeat() || run_command(s, AppCommand::OpenInTerminal)
         }
-        Key::Text(t_str) if key.mods.ctrl && t_str == "`" => {
+        Key::Text(t_str)
+            if key.mods.ctrl && !key.mods.cmd && !key.mods.alt && !shift && t_str == "`" =>
+        {
             tx.key_repeat() || run_command(s, AppCommand::OpenInTerminal)
         }
         Key::Command(c) if !foreign => match chord_command(*c, shift) {
@@ -904,7 +942,11 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             Some(command) => run_command(s, command),
             None => false,
         },
-        Key::Enter if key.mods.cmd || (!cfg!(target_os = "macos") && key.mods.ctrl) => {
+        Key::Enter
+            if (key.mods.cmd || (!cfg!(target_os = "macos") && key.mods.ctrl))
+                && !foreign
+                && !shift =>
+        {
             if s.active_tab == SidebarTab::Changes
                 && s.dialog == Dialog::None
                 && s.foldout == Foldout::None
@@ -929,20 +971,46 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
             let forward = key.key == Key::Down;
             match s.active_tab {
                 SidebarTab::Changes => {
-                    if s.status.files.is_empty() {
+                    let query = s.changes_filter.text.trim().to_lowercase();
+                    let indices: Vec<usize> = s
+                        .status
+                        .files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, file)| {
+                            query.is_empty() || file.path.to_lowercase().contains(&query)
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    let visible = if s.store.prefs.changes_tree_view {
+                        file_tree::build_tree_rows(
+                            &s.status.files,
+                            &indices,
+                            &s.collapsed_changes_dirs,
+                        )
+                        .into_iter()
+                        .filter_map(|row| match row {
+                            file_tree::TreeRow::File { file_index, .. } => Some(file_index),
+                            file_tree::TreeRow::Folder { .. } => None,
+                        })
+                        .collect()
+                    } else {
+                        indices
+                    };
+                    if visible.is_empty() {
                         return false;
                     }
                     let cur = s
                         .active_change_path
                         .as_deref()
-                        .and_then(|p| s.status.files.iter().position(|f| f.path == p));
+                        .and_then(|p| visible.iter().position(|&i| s.status.files[i].path == p));
                     let next = match (cur, forward) {
-                        (Some(i), true) => (i + 1).min(s.status.files.len() - 1),
+                        (Some(i), true) => (i + 1).min(visible.len() - 1),
                         (Some(i), false) => i.saturating_sub(1),
                         (None, true) => 0,
-                        (None, false) => s.status.files.len() - 1,
+                        (None, false) => visible.len() - 1,
                     };
-                    let next_path = s.status.files[next].path.clone();
+                    let next_path = s.status.files[visible[next]].path.clone();
                     if s.active_change_path.as_deref() != Some(next_path.as_str()) {
                         s.select_change_file(next_path);
                         return true;
@@ -950,20 +1018,38 @@ fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
                     false
                 }
                 SidebarTab::History => {
-                    if s.commits.is_empty() {
+                    if s.compare_mode {
+                        return false;
+                    }
+                    let query = s.history_filter.text.trim().to_lowercase();
+                    let visible: Vec<&str> = s
+                        .commits
+                        .iter()
+                        .filter(|c| {
+                            s.history_search_active.is_some()
+                                || query.is_empty()
+                                || c.summary.to_lowercase().contains(&query)
+                                || c.body.to_lowercase().contains(&query)
+                                || c.author_name.to_lowercase().contains(&query)
+                                || c.short_sha.starts_with(&query)
+                                || c.sha.starts_with(&query)
+                        })
+                        .map(|c| c.sha.as_str())
+                        .collect();
+                    if visible.is_empty() {
                         return false;
                     }
                     let cur = s
                         .selected_commit_shas
                         .first()
-                        .and_then(|sha| s.commits.iter().position(|c| &c.sha == sha));
+                        .and_then(|sha| visible.iter().position(|&v| v == sha.as_str()));
                     let next = match (cur, forward) {
-                        (Some(i), true) => (i + 1).min(s.commits.len() - 1),
+                        (Some(i), true) => (i + 1).min(visible.len() - 1),
                         (Some(i), false) => i.saturating_sub(1),
                         (None, true) => 0,
-                        (None, false) => s.commits.len() - 1,
+                        (None, false) => visible.len() - 1,
                     };
-                    let next_sha = s.commits[next].sha.clone();
+                    let next_sha = visible[next].to_string();
                     if s.selected_commit_shas.len() != 1
                         || s.selected_commit_shas.first().map(String::as_str)
                             != Some(next_sha.as_str())

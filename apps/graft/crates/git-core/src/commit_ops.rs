@@ -1,10 +1,10 @@
 //! Commit creation (with partial line staging, co-authors, amend), undo, revert, reset,
 //! checkout commit, cherry-pick, interactive squash/reorder, tags, discard, and stashing.
 
-use std::cmp::Reverse;
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::diff;
@@ -14,14 +14,32 @@ use crate::model::{
     ReflogEntry, ResetMode, Result, StashEntry, TagInfo, UndoCommitInfo,
 };
 
+const PENDING_MESSAGE_FILE: &str = "graft-pending-msg";
+
 /// Stage selected files/lines (handling partial line selections!) and create or amend a commit.
 pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommitInfo> {
-    let saved_tree = save_index_tree(repo_path);
+    let conflicts = conflicted_files(repo_path)?;
+    if !conflicts.is_empty() {
+        return Err(GitError::Conflict {
+            count: conflicts.len(),
+            files: conflicts,
+        });
+    }
+
+    let index_path = resolve_index_path(repo_path)?;
+    let saved_index = read_index_bytes(&index_path)?;
+
     let commit_result = (|| -> Result<UndoCommitInfo> {
         if head_exists(repo_path)? {
             git_exec::run_git(
                 repo_path,
                 &["reset", "-q", "HEAD"],
+                git_exec::DEFAULT_TIMEOUT,
+            )?;
+        } else {
+            git_exec::run_git(
+                repo_path,
+                &["read-tree", "--empty"],
                 git_exec::DEFAULT_TIMEOUT,
             )?;
         }
@@ -59,9 +77,9 @@ pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommit
                 "missing commit metadata after commit".into(),
             ));
         };
-        let timestamp = timestamp
-            .parse::<i64>()
-            .map_err(|_| GitError::InvalidInput(format!("invalid commit timestamp: {timestamp}")))?;
+        let timestamp = timestamp.parse::<i64>().map_err(|_| {
+            GitError::InvalidInput(format!("invalid commit timestamp: {timestamp}"))
+        })?;
 
         Ok(UndoCommitInfo {
             sha: sha.to_string(),
@@ -74,9 +92,7 @@ pub fn create_commit(repo_path: &Path, req: &CommitRequest) -> Result<UndoCommit
     })();
 
     if commit_result.is_err()
-        && let Some(tree) = saved_tree.as_deref()
-        && let Err(restore_err) =
-            git_exec::run_git_allow_fail(repo_path, &["read-tree", tree], git_exec::DEFAULT_TIMEOUT)
+        && let Err(restore_err) = restore_index_bytes(&index_path, saved_index.as_deref())
     {
         tracing::warn!(%restore_err, "failed to restore git index after failed commit");
     }
@@ -209,6 +225,10 @@ pub fn squash_commits(
         ));
     }
 
+    git_exec::validate_ref_name(target_sha)?;
+    for sha in source_shas {
+        git_exec::validate_ref_name(sha)?;
+    }
     let mut involved = vec![resolve_commit(repo_path, target_sha)?];
     involved.extend(
         source_shas
@@ -222,12 +242,8 @@ pub fn squash_commits(
 
     let mut temp = TempFiles::new();
     let message = format_message(summary, description, &[]);
-    let message_path = temp.write("message", &message, false)?;
-    let editor_script = format!(
-        "#!/bin/sh\ncat {} > \"$1\"\n",
-        shell_quote(&shell_path(&message_path))
-    );
-    let editor_path = temp.write("message-editor.sh", &editor_script, true)?;
+    let pending_path = pending_message_path(repo_path)?;
+    let editor = write_pending_message_editor(&mut temp, &pending_path)?;
 
     let sequence_script = r#"#!/bin/sh
 set -e
@@ -277,7 +293,6 @@ mv "$tmp" "$todo"
     let sequence_path = temp.write("sequence-editor.sh", &sequence_script, true)?;
 
     let sequence_editor = shell_quote(&shell_path(&sequence_path));
-    let editor = shell_quote(&shell_path(&editor_path));
     let env = [
         ("GIT_SEQUENCE_EDITOR", sequence_editor.as_str()),
         ("GIT_EDITOR", editor.as_str()),
@@ -287,7 +302,7 @@ mv "$tmp" "$todo"
         Some(base) => args.push(base),
         None => args.push("--root"),
     }
-    run_rebase(repo_path, &args, &env)
+    run_rebase_with_pending_message(repo_path, &args, &env, &pending_path, &message)
 }
 
 /// Reorder commits by moving `moved_shas` immediately before `before_sha` (or after if None)
@@ -301,14 +316,28 @@ pub fn reorder_commits(
         return Err(GitError::InvalidInput("no commits selected to move".into()));
     }
 
+    for sha in moved_shas {
+        git_exec::validate_ref_name(sha)?;
+    }
+    if let Some(sha) = before_sha {
+        git_exec::validate_ref_name(sha)?;
+    }
     let moved = moved_shas
         .iter()
         .map(|sha| resolve_commit(repo_path, sha))
         .collect::<Result<Vec<_>>>()?;
+    let moved = sort_oldest_first(repo_path, &moved)?;
     let before = match before_sha {
         Some(sha) => Some(resolve_commit(repo_path, sha)?),
         None => None,
     };
+    if let Some(before) = &before
+        && moved.iter().any(|s| s == before)
+    {
+        return Err(GitError::InvalidInput(
+            "cannot reorder commits relative to a moved commit".into(),
+        ));
+    }
     let mut involved = moved.clone();
     if let Some(before) = &before {
         involved.push(before.clone());
@@ -400,12 +429,8 @@ pub fn reword_commit(repo_path: &Path, sha: &str, summary: &str, description: &s
 
     let base = rebase_base(repo_path, std::slice::from_ref(&resolved))?;
     let mut temp = TempFiles::new();
-    let message_path = temp.write("reword-message", &message, false)?;
-    let editor_script = format!(
-        "#!/bin/sh\ncat {} > \"$1\"\n",
-        shell_quote(&shell_path(&message_path))
-    );
-    let editor_path = temp.write("reword-editor.sh", &editor_script, true)?;
+    let pending_path = pending_message_path(repo_path)?;
+    let editor = write_pending_message_editor(&mut temp, &pending_path)?;
     let sequence_script = r#"#!/bin/sh
 set -e
 todo="$1"
@@ -431,7 +456,6 @@ mv "$tmp" "$todo"
     let sequence_path = temp.write("reword-sequence.sh", &sequence_script, true)?;
 
     let sequence_editor = shell_quote(&shell_path(&sequence_path));
-    let editor = shell_quote(&shell_path(&editor_path));
     let env = [
         ("GIT_SEQUENCE_EDITOR", sequence_editor.as_str()),
         ("GIT_EDITOR", editor.as_str()),
@@ -441,7 +465,7 @@ mv "$tmp" "$todo"
         Some(base) => args.push(base),
         None => args.push("--root"),
     }
-    run_rebase(repo_path, &args, &env)
+    run_rebase_with_pending_message(repo_path, &args, &env, &pending_path, &message)
 }
 
 /// Drop a commit from current branch history via non-interactive rebase.
@@ -449,9 +473,7 @@ pub fn drop_commit(repo_path: &Path, sha: &str) -> Result<()> {
     git_exec::validate_ref_name(sha)?;
     let resolved = resolve_commit(repo_path, sha)?;
     let Some(base) = rebase_base(repo_path, std::slice::from_ref(&resolved))? else {
-        return Err(GitError::InvalidInput(
-            "cannot drop the root commit".into(),
-        ));
+        return Err(GitError::InvalidInput("cannot drop the root commit".into()));
     };
 
     let mut temp = TempFiles::new();
@@ -493,9 +515,7 @@ pub fn fixup_commit(repo_path: &Path, source_sha: &str, target_sha: &str) -> Res
         git_exec::DEFAULT_TIMEOUT,
     )?;
     let stdout = output.stdout_str();
-    let (summary, body) = stdout
-        .split_once('\x1f')
-        .unwrap_or((stdout.as_ref(), ""));
+    let (summary, body) = stdout.split_once('\x1f').unwrap_or((stdout.as_ref(), ""));
     squash_commits(
         repo_path,
         target_sha,
@@ -611,6 +631,28 @@ pub fn discard_selected_lines(
 
 /// Discard ALL uncommitted changes (tracked + untracked) in the working tree.
 pub fn discard_all_changes(repo_path: &Path) -> Result<()> {
+    if !head_exists(repo_path)? {
+        let index_path = resolve_index_path(repo_path)?;
+        let saved_index = read_index_bytes(&index_path)?;
+        let result = (|| -> Result<()> {
+            if saved_index.is_some() {
+                git_exec::run_git(
+                    repo_path,
+                    &["read-tree", "--empty"],
+                    git_exec::DEFAULT_TIMEOUT,
+                )?;
+            }
+            let status = crate::status::read_status(repo_path)?;
+            discard_files(repo_path, &status.files, false)
+        })();
+        if result.is_err()
+            && let Err(restore_err) = restore_index_bytes(&index_path, saved_index.as_deref())
+        {
+            tracing::warn!(%restore_err, "failed to restore git index after failed discard");
+        }
+        return result;
+    }
+
     let status = crate::status::read_status(repo_path)?;
     let untracked: Vec<FileChange> = status
         .files
@@ -723,12 +765,9 @@ pub fn stash_all_changes(repo_path: &Path, branch_name: &str) -> Result<()> {
 pub fn restore_stash(repo_path: &Path, index: usize, drop_after: bool) -> Result<()> {
     let stash_ref = format!("stash@{{{index}}}");
     let action = if drop_after { "pop" } else { "apply" };
-    git_exec::run_git(
-        repo_path,
-        &["stash", action, &stash_ref],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
-    Ok(())
+    let args = ["stash", action, &stash_ref];
+    let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
+    ensure_success(repo_path, &args, output)
 }
 
 /// Discard (drop) a stash entry by index.
@@ -817,14 +856,57 @@ pub fn delete_tag(repo_path: &Path, name: &str, delete_remote: bool) -> Result<(
     Ok(())
 }
 
-fn save_index_tree(repo_path: &Path) -> Option<String> {
-    let output =
-        git_exec::run_git_allow_fail(repo_path, &["write-tree"], git_exec::DEFAULT_TIMEOUT).ok()?;
-    if output.exit_code != 0 {
-        return None;
+fn resolve_index_path(repo_path: &Path) -> Result<PathBuf> {
+    if let Ok(output) = git_exec::run_git_allow_fail(
+        repo_path,
+        &["rev-parse", "--git-path", "index"],
+        git_exec::DEFAULT_TIMEOUT,
+    ) && output.exit_code == 0
+    {
+        let stdout = output.stdout_str();
+        let trimmed = stdout.trim();
+        if !trimmed.is_empty() {
+            let path = Path::new(trimmed);
+            return Ok(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                repo_path.join(path)
+            });
+        }
     }
-    let tree = output.stdout_str().trim().to_string();
-    (!tree.is_empty()).then_some(tree)
+    Ok(git_exec::resolve_git_dir(repo_path)?.join("index"))
+}
+
+fn read_index_bytes(index_path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(index_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn restore_index_bytes(index_path: &Path, saved_index: Option<&[u8]>) -> std::io::Result<()> {
+    match saved_index {
+        Some(bytes) => {
+            let tmp_name = format!("index.graft-restore.{}.tmp", std::process::id());
+            let tmp_path = match index_path.parent() {
+                Some(parent) => parent.join(tmp_name),
+                None => PathBuf::from(tmp_name),
+            };
+            if let Err(err) = std::fs::write(&tmp_path, bytes)
+                .and_then(|()| std::fs::rename(&tmp_path, index_path))
+            {
+                drop(std::fs::remove_file(&tmp_path));
+                return Err(err);
+            }
+            Ok(())
+        }
+        None => match std::fs::remove_file(index_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
 }
 
 fn head_exists(repo_path: &Path) -> Result<bool> {
@@ -873,19 +955,22 @@ fn stage_file_paths(repo_path: &Path, file: &FileChange) -> Result<()> {
 }
 
 fn stage_file_lines(repo_path: &Path, file: &FileChange) -> Result<()> {
-    let old_path = match (file.status, file.old_path.as_deref()) {
-        (FileStatusKind::Renamed, Some(old_path)) => Some(old_path),
-        _ => None,
+    let (old_path, remove_old) = match (file.status, file.old_path.as_deref()) {
+        (FileStatusKind::Renamed, Some(old_path)) => (Some(old_path), true),
+        (FileStatusKind::Copied, Some(old_path)) => (Some(old_path), false),
+        _ => (None, false),
     };
-    // A rename has to be in the index before the diff is read, or git treats the
-    // new name as untracked and the diff loses the rename.
+    // A rename or copy has to be in the index before the diff is read, or git treats
+    // the new name as untracked and `git apply --cached` has no base blob to patch.
     if let Some(old_path) = old_path {
-        prepare_renamed_index_entry(repo_path, old_path, &file.path)?;
+        prepare_moved_index_entry(repo_path, old_path, &file.path, remove_old)?;
     }
     let file_diff = diff::read_working_tree_diff(repo_path, file, false, 3, true)?;
     let Some(patch) = diff::build_partial_patch(&file_diff, &file.selection, false) else {
         if let Some(old_path) = old_path {
-            unstage_path(repo_path, old_path)?;
+            if remove_old {
+                unstage_path(repo_path, old_path)?;
+            }
             unstage_path(repo_path, &file.path)?;
         }
         return Ok(());
@@ -907,14 +992,21 @@ fn stage_file_lines(repo_path: &Path, file: &FileChange) -> Result<()> {
     ensure_success(repo_path, &args, output)
 }
 
-/// Point the renamed path at the blob the old name had in HEAD so the partial
+/// Point the renamed or copied path at the blob the old name had in HEAD so the partial
 /// patch, which is written against the new name, applies on top of it.
-fn prepare_renamed_index_entry(repo_path: &Path, old_path: &str, new_path: &str) -> Result<()> {
-    git_exec::run_git(
-        repo_path,
-        &["rm", "--cached", "--ignore-unmatch", "--", old_path],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
+fn prepare_moved_index_entry(
+    repo_path: &Path,
+    old_path: &str,
+    new_path: &str,
+    remove_old: bool,
+) -> Result<()> {
+    if remove_old {
+        git_exec::run_git(
+            repo_path,
+            &["rm", "--cached", "--ignore-unmatch", "--", old_path],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+    }
     let output = git_exec::run_git(
         repo_path,
         &["ls-tree", "HEAD", "--", old_path],
@@ -923,8 +1015,9 @@ fn prepare_renamed_index_entry(repo_path: &Path, old_path: &str, new_path: &str)
     let stdout = output.stdout_str();
     let mut fields = stdout.split_whitespace();
     let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
+        let kind = if remove_old { "renamed" } else { "copied" };
         return Err(GitError::InvalidInput(format!(
-            "renamed file {new_path} has no {old_path} entry in HEAD"
+            "{kind} file {new_path} has no {old_path} entry in HEAD"
         )));
     };
     let cacheinfo = format!("{mode},{oid},{new_path}");
@@ -970,26 +1063,32 @@ fn resolve_commit(repo_path: &Path, sha: &str) -> Result<String> {
     Ok(output.stdout_str().trim().to_string())
 }
 
-/// Commits ordered by their position in `git rev-list --topo-order HEAD`, oldest
-/// first. Commits that are not reachable from HEAD keep their relative order at the end.
+/// Commits ordered by `git rev-list --topo-order --reverse` across the selected
+/// commits (oldest first, deduplicated), including commits not reachable from HEAD.
 fn sort_oldest_first(repo_path: &Path, commits: &[String]) -> Result<Vec<String>> {
-    let output = git_exec::run_git(
-        repo_path,
-        &["rev-list", "--topo-order", "HEAD"],
-        git_exec::DEFAULT_TIMEOUT,
-    )?;
-    let history = output.stdout_str();
-    let mut sorted = commits.to_vec();
-    // rev-list lists newest first, so a later position is an older commit. Commits
-    // that are not reachable from HEAD sort last in their relative order.
-    sorted.sort_by_key(|commit| {
-        let position = history
-            .lines()
-            .position(|line| line == commit.as_str())
-            .unwrap_or(0);
-        Reverse(position)
-    });
-    Ok(sorted)
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut resolved = Vec::with_capacity(commits.len());
+    let mut selected = HashSet::with_capacity(commits.len());
+    for commit in commits {
+        let sha = resolve_commit(repo_path, commit)?;
+        if selected.insert(sha.clone()) {
+            resolved.push(sha);
+        }
+    }
+    let mut args = Vec::with_capacity(resolved.len() + 4);
+    args.extend_from_slice(&["rev-list", "--topo-order", "--reverse"]);
+    args.extend(resolved.iter().map(String::as_str));
+    args.push("--");
+    let output = git_exec::run_git(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
+    let mut ordered = Vec::with_capacity(resolved.len());
+    for line in output.stdout_str().lines() {
+        if selected.remove(line) {
+            ordered.push(line.to_string());
+        }
+    }
+    Ok(ordered)
 }
 
 /// Parent of the oldest commit in `commits`, or `None` when it is a root commit.
@@ -1028,6 +1127,105 @@ fn rebase_base(repo_path: &Path, commits: &[String]) -> Result<Option<String>> {
     }
 }
 
+/// Guard holding a temporary `GIT_EDITOR` script that applies a pending squash/reword message.
+pub(crate) struct PendingMessageEditor {
+    _temp: TempFiles,
+    editor: String,
+}
+
+impl PendingMessageEditor {
+    pub(crate) fn env_value(&self) -> &str {
+        &self.editor
+    }
+}
+
+/// Build a temporary `GIT_EDITOR` script when a paused squash/reword left a saved message.
+pub(crate) fn pending_message_editor(repo_path: &Path) -> Result<Option<PendingMessageEditor>> {
+    let path = pending_message_path(repo_path)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut temp = TempFiles::new();
+    let editor = write_pending_message_editor(&mut temp, &path)?;
+    Ok(Some(PendingMessageEditor {
+        _temp: temp,
+        editor,
+    }))
+}
+
+/// Remove any saved pending squash/reword message from the repository's git directory.
+pub(crate) fn clear_pending_message(repo_path: &Path) {
+    if let Ok(path) = pending_message_path(repo_path) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "failed to remove pending rebase message"
+                );
+            }
+        }
+    }
+}
+
+fn pending_message_path(repo_path: &Path) -> Result<PathBuf> {
+    let git_dir = git_exec::resolve_git_dir(repo_path)?;
+    let git_dir = std::path::absolute(&git_dir)?;
+    Ok(git_dir.join(PENDING_MESSAGE_FILE))
+}
+
+fn write_pending_message_editor(temp: &mut TempFiles, message_path: &Path) -> Result<String> {
+    let quoted_msg = shell_quote(&shell_path(message_path));
+    let done_path = message_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("rebase-merge")
+        .join("done");
+    let quoted_done = shell_quote(&shell_path(&done_path));
+    // Only apply once and only on a reword/squash step (or when rebase-merge/done is absent)
+    // so an earlier or later conflicted pick preserves its own commit message.
+    let script = format!(
+        "#!/bin/sh\n\
+         set -e\n\
+         msg={quoted_msg}\n\
+         done_file={quoted_done}\n\
+         if [ -f \"$msg\" ]; then\n\
+         \tapply=0\n\
+         \tif [ ! -f \"$done_file\" ]; then\n\
+         \t\tapply=1\n\
+         \telse\n\
+         \t\tlast=\"$(awk 'NF {{ last = $0 }} END {{ print last }}' < \"$done_file\")\"\n\
+         \t\tcase \"$last\" in\n\
+         \t\t\t'reword '*|'r '*|'squash '*|'s '*) apply=1 ;;\n\
+         \t\tesac\n\
+         \tfi\n\
+         \tif [ \"$apply\" = 1 ]; then\n\
+         \t\tcat \"$msg\" > \"$1\"\n\
+         \t\trm -f \"$msg\"\n\
+         \tfi\n\
+         fi\n"
+    );
+    let editor_path = temp.write("message-editor.sh", &script, true)?;
+    Ok(shell_quote(&shell_path(&editor_path)))
+}
+
+fn run_rebase_with_pending_message(
+    repo_path: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    pending_path: &Path,
+    message: &str,
+) -> Result<()> {
+    std::fs::write(pending_path, message)?;
+    let result = run_rebase(repo_path, args, env);
+    if !matches!(result, Err(GitError::Conflict { .. })) {
+        clear_pending_message(repo_path);
+    }
+    result
+}
+
 fn run_rebase(repo_path: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
     match git_exec::run_git_with_stdin_env(repo_path, args, None, env, git_exec::DEFAULT_TIMEOUT) {
         Ok(output) => ensure_success(repo_path, args, output),
@@ -1048,9 +1246,9 @@ fn failure(repo_path: &Path, args: &[&str], code: i32, stderr: String) -> Result
     let conflicts = conflicted_files(repo_path)?;
     if conflicts.is_empty() {
         Err(GitError::CommandFailed {
-            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            args: git_exec::arg_list(args),
             code,
-            stderr,
+            stderr: git_exec::redact_text(&stderr).into_owned(),
         })
     } else {
         Err(GitError::Conflict {
@@ -1067,9 +1265,13 @@ fn conflicted_files(repo_path: &Path) -> Result<Vec<ConflictFile>> {
         git_exec::DEFAULT_TIMEOUT,
     )?;
     let mut conflicts = Vec::new();
-    for entry in output.stdout.split(|byte| *byte == 0) {
-        if entry.len() < 4 {
+    let mut entries = output.stdout.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
             continue;
+        }
+        if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
+            let _ = entries.next();
         }
         let our_status = entry[0] as char;
         let their_status = entry[1] as char;
@@ -1103,8 +1305,65 @@ fn unstage_path(repo_path: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate that `rel_path` is a non-empty relative path without `..`, root, or prefix
+/// components, returning its sequence of `Normal` segments.
+pub(crate) fn validate_relative_path(rel_path: &str) -> Result<PathBuf> {
+    if rel_path.is_empty() {
+        return Err(GitError::InvalidInput("path cannot be empty".into()));
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(rel_path).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                return Err(GitError::InvalidInput(format!(
+                    "invalid repository path: {rel_path}"
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(GitError::InvalidInput(format!(
+            "invalid repository path: {rel_path}"
+        )));
+    }
+    Ok(normalized)
+}
+
 fn remove_working_path(repo_path: &Path, rel_path: &str, permanently: bool) -> Result<()> {
-    let path = repo_path.join(rel_path);
+    let clean_rel = validate_relative_path(rel_path)?;
+    let canon_repo = std::fs::canonicalize(repo_path)?;
+    let check_path = canon_repo.join(&clean_rel);
+    // Verify the nearest existing ancestor (without following the final component, so
+    // discarding a symlink inside the repo removes the symlink itself).
+    let mut cursor = check_path.parent();
+    let canon_ancestor = loop {
+        let Some(dir) = cursor else {
+            return Err(GitError::InvalidInput(format!(
+                "path escapes repository: {rel_path}"
+            )));
+        };
+        match std::fs::canonicalize(dir) {
+            Ok(canon_dir) => break canon_dir,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    return Err(GitError::InvalidInput(format!(
+                        "path traverses dangling symlink: {rel_path}"
+                    )));
+                }
+                cursor = dir.parent();
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    if !canon_ancestor.starts_with(&canon_repo) {
+        return Err(GitError::InvalidInput(format!(
+            "path escapes repository: {rel_path}"
+        )));
+    }
+
+    let path = repo_path.join(&clean_rel);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1119,7 +1378,11 @@ fn remove_working_path(repo_path: &Path, rel_path: &str, permanently: bool) -> R
     #[cfg(target_os = "linux")]
     if !permanently && let Some(data_dir) = dirs::data_dir() {
         let trash_root = data_dir.join("Trash");
-        return move_to_trash(&path, &trash_root.join("files"), Some(&trash_root.join("info")));
+        return move_to_trash(
+            &path,
+            &trash_root.join("files"),
+            Some(&trash_root.join("info")),
+        );
     }
 
     #[cfg(target_os = "windows")]

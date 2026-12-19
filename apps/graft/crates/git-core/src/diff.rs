@@ -2,12 +2,16 @@
 //! and line/hunk-level partial patch generator for partial staging and discarding.
 
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 
 use similar::{ChangeTag, TextDiff};
 
-use crate::git_exec::{DEFAULT_TIMEOUT, run_git, run_git_allow_fail, run_git_with_stdin_env};
+use crate::git_exec::{
+    DEFAULT_TIMEOUT, arg_list, redact_text, run_git, run_git_allow_fail,
+    run_git_allow_fail_bounded, run_git_with_stdin_env,
+};
 use crate::model::{
     DiffHunk, DiffLine, DiffLineKind, FileChange, FileDiffData, FileDiffKind, FileStatusKind,
     GitError, ImageBlob, LineSelection, Result, SubmoduleDiff,
@@ -37,7 +41,8 @@ pub fn read_working_tree_diff(
         return read_untracked_diff(repo_path, file, hide_whitespace, context_lines, force_large);
     }
 
-    let raw_patch = match (file.status, file.old_path.as_deref()) {
+    let max_bytes = (!force_large).then_some(MAX_AUTO_DIFF_BYTES as usize);
+    let (raw_patch, truncated) = match (file.status, file.old_path.as_deref()) {
         // A renamed or copied file needs both names in the pathspec to produce its diff.
         (FileStatusKind::Renamed | FileStatusKind::Copied, Some(old_path)) => {
             read_working_tree_patch(
@@ -46,6 +51,7 @@ pub fn read_working_tree_diff(
                 true,
                 hide_whitespace,
                 context_lines,
+                max_bytes,
             )?
         }
         _ => read_working_tree_patch(
@@ -54,12 +60,21 @@ pub fn read_working_tree_diff(
             false,
             hide_whitespace,
             context_lines,
+            max_bytes,
         )?,
     };
+    if truncated {
+        return Ok(large_text_diff(file, MAX_AUTO_DIFF_BYTES.saturating_add(1)));
+    }
     let new_total_lines = (file.status != FileStatusKind::Deleted)
         .then(|| count_file_lines(&repo_path.join(&file.path)))
         .flatten();
-    Ok(build_text_diff(file, raw_patch, force_large, new_total_lines))
+    Ok(build_text_diff(
+        file,
+        raw_patch,
+        force_large,
+        new_total_lines,
+    ))
 }
 
 /// Load diff for a single file in a commit (or across a range of commits) in History tab.
@@ -225,10 +240,10 @@ pub fn parse_unified_diff_with_eof(
                         word_highlights: Vec::new(),
                         flat_index,
                     });
-                    old_line += 1;
-                    new_line += 1;
-                    consumed_old += 1;
-                    consumed_new += 1;
+                    old_line = old_line.saturating_add(1);
+                    new_line = new_line.saturating_add(1);
+                    consumed_old = consumed_old.saturating_add(1);
+                    consumed_new = consumed_new.saturating_add(1);
                 }
                 b'+' => {
                     hunk.lines.push(DiffLine {
@@ -240,9 +255,9 @@ pub fn parse_unified_diff_with_eof(
                         word_highlights: Vec::new(),
                         flat_index,
                     });
-                    new_line += 1;
-                    consumed_new += 1;
-                    additions += 1;
+                    new_line = new_line.saturating_add(1);
+                    consumed_new = consumed_new.saturating_add(1);
+                    additions = additions.saturating_add(1);
                 }
                 b'-' => {
                     hunk.lines.push(DiffLine {
@@ -254,9 +269,9 @@ pub fn parse_unified_diff_with_eof(
                         word_highlights: Vec::new(),
                         flat_index,
                     });
-                    old_line += 1;
-                    consumed_old += 1;
-                    deletions += 1;
+                    old_line = old_line.saturating_add(1);
+                    consumed_old = consumed_old.saturating_add(1);
+                    deletions = deletions.saturating_add(1);
                 }
                 b'\\' => {
                     mark_no_newline(
@@ -282,18 +297,27 @@ pub fn parse_unified_diff_with_eof(
             hunks[0].old_start > 1 || hunks[0].new_start > 1
         } else {
             let previous = &hunks[hunk_index - 1];
-            hunks[hunk_index].old_start > previous.old_start + previous.old_count
-                || hunks[hunk_index].new_start > previous.new_start + previous.new_count
+            hunks[hunk_index].old_start > previous.old_start.saturating_add(previous.old_count)
+                || hunks[hunk_index].new_start
+                    > previous.new_start.saturating_add(previous.new_count)
         };
         let can_expand_down = if hunk_index + 1 < hunks.len() {
             let next = &hunks[hunk_index + 1];
-            next.old_start > hunks[hunk_index].old_start + hunks[hunk_index].old_count
-                || next.new_start > hunks[hunk_index].new_start + hunks[hunk_index].new_count
+            next.old_start
+                > hunks[hunk_index]
+                    .old_start
+                    .saturating_add(hunks[hunk_index].old_count)
+                || next.new_start
+                    > hunks[hunk_index]
+                        .new_start
+                        .saturating_add(hunks[hunk_index].new_count)
         } else {
             match new_total_lines {
                 Some(total) => {
                     let hunk = &hunks[hunk_index];
-                    let hunk_end = hunk.new_start.saturating_add(hunk.new_count.saturating_sub(1));
+                    let hunk_end = hunk
+                        .new_start
+                        .saturating_add(hunk.new_count.saturating_sub(1));
                     hunk_end < total
                 }
                 None => false,
@@ -362,9 +386,12 @@ pub fn build_partial_patch(
     let old_name = diff.old_path.as_deref().unwrap_or(&diff.path);
     let new_name = &diff.path;
 
-    // A staged rename is prepared under its new name, so a forward patch has to
-    // target the new path on both sides.
-    let from_name = if !invert && diff.status == FileStatusKind::Renamed {
+    // Renamed and copied files are patched under their new path, both when
+    // staging against the prepared index entry and when discarding in the working tree.
+    let from_name = if matches!(
+        diff.status,
+        FileStatusKind::Renamed | FileStatusKind::Copied
+    ) {
         new_name
     } else {
         old_name
@@ -378,7 +405,10 @@ pub fn build_partial_patch(
 
     let mut patch = format!("diff --git {a_path} {b_path}\n");
     if is_new_file {
-        patch.push_str("new file mode 100644\n");
+        patch.push_str(&format!(
+            "new file mode {}\n",
+            new_file_mode(&diff.raw_patch)
+        ));
         patch.push_str("--- /dev/null\n");
         patch.push_str(&format!("+++ {b_path}\n"));
     } else if is_full_delete {
@@ -484,6 +514,20 @@ pub fn build_partial_patch(
         let last_old = body_lines.iter().rposition(|line| line.on_old);
         let last_new = body_lines.iter().rposition(|line| line.on_new);
         for (index, line) in body_lines.iter().enumerate() {
+            if line.no_newline
+                && line.prefix == ' '
+                && last_old == Some(index)
+                && last_new != Some(index)
+            {
+                // Preserve the old-side missing trailing newline when a demoted context
+                // line is followed by added lines on the new side.
+                patch.push('-');
+                patch.push_str(line.text);
+                patch.push_str("\n\\ No newline at end of file\n+");
+                patch.push_str(line.text);
+                patch.push('\n');
+                continue;
+            }
             patch.push(line.prefix);
             patch.push_str(line.text);
             patch.push('\n');
@@ -533,24 +577,39 @@ fn read_untracked_diff(
     context_lines: u32,
     force_large: bool,
 ) -> Result<FileDiffData> {
-    let bytes = match fs::read(repo_path.join(&file.path)) {
-        Ok(bytes) => bytes,
+    let full_path = repo_path.join(&file.path);
+    let metadata = match fs::symlink_metadata(&full_path) {
+        Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_diff(file)),
         Err(err) => return Err(err.into()),
     };
-    if is_binary_bytes(&bytes) {
-        return Ok(FileDiffData {
-            path: file.path.clone(),
-            old_path: file.old_path.clone(),
-            status: file.status,
-            additions: 0,
-            deletions: 0,
-            kind: FileDiffKind::Binary {
-                old_size: None,
-                new_size: Some(bytes.len() as u64),
-            },
-            raw_patch: String::new(),
-        });
+    if metadata.is_file() {
+        let handle = match fs::File::open(&full_path) {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_diff(file)),
+            Err(err) => return Err(err.into()),
+        };
+        let mut sample = Vec::new();
+        handle.take(8192).read_to_end(&mut sample)?;
+        if is_binary_bytes(&sample) {
+            return Ok(FileDiffData {
+                path: file.path.clone(),
+                old_path: file.old_path.clone(),
+                status: file.status,
+                additions: 0,
+                deletions: 0,
+                kind: FileDiffKind::Binary {
+                    old_size: None,
+                    new_size: Some(metadata.len()),
+                },
+                raw_patch: String::new(),
+            });
+        }
+        if !force_large && metadata.len() > MAX_AUTO_DIFF_BYTES {
+            return Ok(large_text_diff(file, metadata.len()));
+        }
+    } else if !metadata.file_type().is_symlink() {
+        return Ok(empty_diff(file));
     }
 
     // `git diff --no-index` exits 1 when the files differ, like `diff` does.
@@ -566,16 +625,54 @@ fn read_untracked_diff(
     args.push("/dev/null".to_string());
     args.push(file.path.clone());
 
-    let output = run_git_allow_fail(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
+    let refs = args_refs(&args);
+    let (output, truncated) = if force_large {
+        (
+            run_git_allow_fail(repo_path, &refs, DEFAULT_TIMEOUT)?,
+            false,
+        )
+    } else {
+        run_git_allow_fail_bounded(
+            repo_path,
+            &refs,
+            DEFAULT_TIMEOUT,
+            MAX_AUTO_DIFF_BYTES as usize,
+        )?
+    };
+    if truncated {
+        return Ok(large_text_diff(file, MAX_AUTO_DIFF_BYTES.saturating_add(1)));
+    }
     if output.exit_code != 0 && output.exit_code != 1 {
         return Err(GitError::CommandFailed {
-            args,
+            args: arg_list(&refs),
             code: output.exit_code,
-            stderr: output.stderr,
+            stderr: redact_text(&output.stderr).into_owned(),
         });
     }
-    let new_total_lines = count_bytes_lines(&bytes);
-    Ok(build_text_diff(file, output.stdout, force_large, new_total_lines))
+    Ok(build_text_diff(file, output.stdout, force_large, None))
+}
+
+fn run_git_patch(
+    repo_path: &Path,
+    args: &[&str],
+    max_stdout_bytes: Option<usize>,
+) -> Result<(Vec<u8>, bool)> {
+    let Some(limit) = max_stdout_bytes else {
+        let output = run_git(repo_path, args, DEFAULT_TIMEOUT)?;
+        return Ok((output.stdout, false));
+    };
+    let (output, truncated) = run_git_allow_fail_bounded(repo_path, args, DEFAULT_TIMEOUT, limit)?;
+    if truncated {
+        return Ok((output.stdout, true));
+    }
+    if output.exit_code != 0 {
+        return Err(GitError::CommandFailed {
+            args: arg_list(args),
+            code: output.exit_code,
+            stderr: redact_text(&output.stderr).into_owned(),
+        });
+    }
+    Ok((output.stdout, false))
 }
 
 fn read_working_tree_patch(
@@ -584,7 +681,8 @@ fn read_working_tree_patch(
     detect_renames: bool,
     hide_whitespace: bool,
     context_lines: u32,
-) -> Result<Vec<u8>> {
+    max_stdout_bytes: Option<usize>,
+) -> Result<(Vec<u8>, bool)> {
     let args = working_tree_diff_args(
         paths,
         Some("HEAD"),
@@ -593,8 +691,8 @@ fn read_working_tree_patch(
         hide_whitespace,
         context_lines,
     );
-    match run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT) {
-        Ok(output) => Ok(output.stdout),
+    match run_git_patch(repo_path, &args_refs(&args), max_stdout_bytes) {
+        Ok(result) => Ok(result),
         Err(err) => {
             let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
             if run_git(repo_path, &head, DEFAULT_TIMEOUT).is_ok() {
@@ -610,9 +708,10 @@ fn read_working_tree_patch(
                 hide_whitespace,
                 context_lines,
             );
-            let cached = run_git(repo_path, &args_refs(&cached_args), DEFAULT_TIMEOUT)?;
-            if !cached.stdout.is_empty() {
-                return Ok(cached.stdout);
+            let (cached, truncated) =
+                run_git_patch(repo_path, &args_refs(&cached_args), max_stdout_bytes)?;
+            if truncated || !cached.is_empty() {
+                return Ok((cached, truncated));
             }
 
             let unstaged_args = working_tree_diff_args(
@@ -623,8 +722,7 @@ fn read_working_tree_patch(
                 hide_whitespace,
                 context_lines,
             );
-            let unstaged = run_git(repo_path, &args_refs(&unstaged_args), DEFAULT_TIMEOUT)?;
-            Ok(unstaged.stdout)
+            run_git_patch(repo_path, &args_refs(&unstaged_args), max_stdout_bytes)
         }
     }
 }
@@ -779,15 +877,7 @@ fn build_text_diff(
 ) -> FileDiffData {
     let byte_len = raw_patch.len() as u64;
     if !force_large && byte_len > MAX_AUTO_DIFF_BYTES {
-        return FileDiffData {
-            path: file.path.clone(),
-            old_path: file.old_path.clone(),
-            status: file.status,
-            additions: file.additions,
-            deletions: file.deletions,
-            kind: FileDiffKind::LargeText { byte_len },
-            raw_patch: String::new(),
-        };
+        return large_text_diff(file, byte_len);
     }
 
     let raw_patch = String::from_utf8_lossy(&raw_patch).into_owned();
@@ -798,6 +888,18 @@ fn build_text_diff(
         file.status,
         new_total_lines,
     )
+}
+
+fn large_text_diff(file: &FileChange, byte_len: u64) -> FileDiffData {
+    FileDiffData {
+        path: file.path.clone(),
+        old_path: file.old_path.clone(),
+        status: file.status,
+        additions: file.additions,
+        deletions: file.deletions,
+        kind: FileDiffKind::LargeText { byte_len },
+        raw_patch: String::new(),
+    }
 }
 
 fn empty_diff(file: &FileChange) -> FileDiffData {
@@ -897,12 +999,13 @@ fn read_commit_image_diff(
 }
 
 fn read_working_tree_submodule_diff(repo_path: &Path, file: &FileChange) -> Result<FileDiffData> {
-    let raw_patch = read_working_tree_patch(
+    let (raw_patch, _) = read_working_tree_patch(
         repo_path,
         &[file.path.as_str()],
         false,
         false,
         DEFAULT_CONTEXT_LINES,
+        None,
     )?;
     let patch = String::from_utf8_lossy(&raw_patch).into_owned();
     let (mut old_oid, mut new_oid) = parse_subproject_oids(&patch);
@@ -1090,7 +1193,12 @@ fn read_stash_untracked_diff(
     let content = String::from_utf8_lossy(&bytes);
     let patch = build_all_added_patch(&file.path, &content);
     let total_lines = count_bytes_lines(&bytes);
-    Ok(build_text_diff(file, patch.into_bytes(), false, total_lines))
+    Ok(build_text_diff(
+        file,
+        patch.into_bytes(),
+        false,
+        total_lines,
+    ))
 }
 
 fn build_all_added_patch(path: &str, content: &str) -> String {
@@ -1122,9 +1230,9 @@ fn build_all_added_patch(path: &str, content: &str) -> String {
 /// Format an `a/<path>` or `b/<path>` header path, quoting when it contains
 /// whitespace, quotes, backslashes, control characters, or non-ASCII characters.
 fn format_patch_path(prefix: &str, path: &str) -> String {
-    let needs_quoting = path.chars().any(|c| {
-        !c.is_ascii() || c.is_ascii_control() || matches!(c, ' ' | '\t' | '"' | '\\')
-    });
+    let needs_quoting = path
+        .chars()
+        .any(|c| !c.is_ascii() || c.is_ascii_control() || matches!(c, ' ' | '\t' | '"' | '\\'));
     if !needs_quoting {
         return format!("{prefix}/{path}");
     }
@@ -1146,10 +1254,18 @@ fn format_patch_path(prefix: &str, path: &str) -> String {
     out
 }
 
+fn new_file_mode(raw_patch: &str) -> &str {
+    patch_file_mode(raw_patch, "new file mode ")
+}
+
 fn deleted_file_mode(raw_patch: &str) -> &str {
+    patch_file_mode(raw_patch, "deleted file mode ")
+}
+
+fn patch_file_mode<'a>(raw_patch: &'a str, prefix: &str) -> &'a str {
     raw_patch
         .lines()
-        .find_map(|line| line.strip_prefix("deleted file mode "))
+        .find_map(|line| line.strip_prefix(prefix))
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
         .unwrap_or("100644")
@@ -1250,6 +1366,9 @@ fn apply_word_highlights(hunks: &mut [DiffHunk]) {
 }
 
 fn word_highlights(old_text: &str, new_text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if old_text.len().saturating_add(new_text.len()) > 16 * 1024 {
+        return (Vec::new(), Vec::new());
+    }
     let diff = TextDiff::from_words(old_text, new_text);
     let mut old_ranges = Vec::new();
     let mut new_ranges = Vec::new();

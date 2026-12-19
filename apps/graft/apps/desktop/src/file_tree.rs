@@ -34,13 +34,21 @@ struct DirNode {
 
 impl DirNode {
     fn collect_indices(&self, out: &mut Vec<usize>) {
-        for (_, idx) in &self.files {
-            out.push(*idx);
-        }
-        for child in self.dirs.values() {
-            child.collect_indices(out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            out.extend(node.files.iter().map(|(_, idx)| *idx));
+            stack.extend(node.dirs.values());
         }
     }
+}
+
+enum FlattenWork<'a> {
+    Dir {
+        node: &'a DirNode,
+        prefix: String,
+        depth: usize,
+    },
+    Row(TreeRow),
 }
 
 /// Build a flattened list of visible folders and files for `visible_indices` into `files`.
@@ -50,82 +58,116 @@ pub fn build_tree_rows(
     collapsed: &BTreeSet<String>,
 ) -> Vec<TreeRow> {
     let mut root = DirNode::default();
+    let mut seen = BTreeSet::new();
     for &idx in visible_indices {
         let Some(file) = files.get(idx) else {
             continue;
         };
+        if !seen.insert(idx) {
+            continue;
+        }
+        let trailing_slash = file.path.ends_with('/');
         let mut parts = file.path.split('/').filter(|p| !p.is_empty()).peekable();
+        if parts.peek().is_none() {
+            root.files.push((file.path.clone(), idx));
+            continue;
+        }
         let mut cursor = &mut root;
         while let Some(part) = parts.next() {
             if parts.peek().is_none() {
-                cursor.files.push((part.to_string(), idx));
+                let name = if trailing_slash {
+                    format!("{part}/")
+                } else {
+                    part.to_string()
+                };
+                cursor.files.push((name, idx));
             } else {
                 cursor = cursor.dirs.entry(part.to_string()).or_default();
             }
         }
     }
-    let mut out = Vec::with_capacity(visible_indices.len() + 8);
-    flatten_dir(&root, "", 0, collapsed, &mut out);
+    let mut out = Vec::with_capacity(seen.len() + 8);
+    flatten_dir(&root, collapsed, &mut out);
     out
 }
 
-fn flatten_dir(
-    node: &DirNode,
-    prefix: &str,
-    depth: usize,
-    collapsed: &BTreeSet<String>,
-    out: &mut Vec<TreeRow>,
-) {
-    let mut dir_keys: Vec<&String> = node.dirs.keys().collect();
-    dir_keys.sort_by(|a, b| {
-        a.to_ascii_lowercase()
-            .cmp(&b.to_ascii_lowercase())
-            .then_with(|| a.cmp(b))
-    });
+fn flatten_dir(root: &DirNode, collapsed: &BTreeSet<String>, out: &mut Vec<TreeRow>) {
+    let mut stack = vec![FlattenWork::Dir {
+        node: root,
+        prefix: String::new(),
+        depth: 0,
+    }];
 
-    for key in dir_keys {
-        let mut display = key.clone();
-        let mut full_key = if prefix.is_empty() {
-            key.clone()
-        } else {
-            format!("{prefix}/{key}")
+    while let Some(work) = stack.pop() {
+        let (node, prefix, depth) = match work {
+            FlattenWork::Row(row) => {
+                out.push(row);
+                continue;
+            }
+            FlattenWork::Dir {
+                node,
+                prefix,
+                depth,
+            } => (node, prefix, depth),
         };
-        let mut current = &node.dirs[key];
-        while current.dirs.len() == 1 && current.files.is_empty() {
-            let (next_name, next_node) = current.dirs.iter().next().expect("len == 1");
-            display.push('/');
-            display.push_str(next_name);
-            full_key.push('/');
-            full_key.push_str(next_name);
-            current = next_node;
-        }
-        let mut file_indices = Vec::new();
-        current.collect_indices(&mut file_indices);
-        file_indices.sort_unstable();
-        let is_collapsed = collapsed.contains(&full_key);
-        out.push(TreeRow::Folder {
-            key: full_key.clone(),
-            display,
-            depth,
-            collapsed: is_collapsed,
-            file_indices,
-        });
-        if !is_collapsed {
-            flatten_dir(current, &full_key, depth + 1, collapsed, out);
-        }
-    }
 
-    let mut files = node.files.clone();
-    files.sort_by(|a, b| {
-        a.0.to_ascii_lowercase()
-            .cmp(&b.0.to_ascii_lowercase())
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    for (name, file_index) in files {
-        out.push(TreeRow::File {
-            file_index,
-            name,
-            depth,
+        // Push files first (reversed) so the LIFO stack emits sorted dirs before sorted files.
+        let mut files = node.files.clone();
+        files.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
         });
+        for (name, file_index) in files.into_iter().rev() {
+            stack.push(FlattenWork::Row(TreeRow::File {
+                file_index,
+                name,
+                depth,
+            }));
+        }
+
+        let mut dir_keys: Vec<&String> = node.dirs.keys().collect();
+        dir_keys.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+
+        for key in dir_keys.into_iter().rev() {
+            let mut display = key.clone();
+            let mut full_key = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}/{key}")
+            };
+            let mut current = &node.dirs[key];
+            while current.dirs.len() == 1 && current.files.is_empty() {
+                let (next_name, next_node) = current.dirs.iter().next().expect("len == 1");
+                display.push('/');
+                display.push_str(next_name);
+                full_key.push('/');
+                full_key.push_str(next_name);
+                current = next_node;
+            }
+            let mut file_indices = Vec::new();
+            current.collect_indices(&mut file_indices);
+            file_indices.sort_unstable();
+            file_indices.dedup();
+            let is_collapsed = collapsed.contains(&full_key);
+            if !is_collapsed {
+                stack.push(FlattenWork::Dir {
+                    node: current,
+                    prefix: full_key.clone(),
+                    depth: depth + 1,
+                });
+            }
+            stack.push(FlattenWork::Row(TreeRow::Folder {
+                key: full_key,
+                display,
+                depth,
+                collapsed: is_collapsed,
+                file_indices,
+            }));
+        }
     }
 }

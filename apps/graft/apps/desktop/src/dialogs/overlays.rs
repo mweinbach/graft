@@ -1,7 +1,9 @@
 //! Non-modal overlays: top status banners, context menu, and toast notification stack.
 
 use git_core::*;
-use rune::{Align, Color, Cursor, El, Icon, Side, Transition, col, el, icon, row, text};
+use rune::{
+    Align, Color, Cursor, El, Icon, ScrollSpec, Side, Transition, col, el, icon, row, text,
+};
 
 use super::h_divider_keyed;
 use crate::icons;
@@ -29,6 +31,7 @@ fn banner_button(
         .key(key)
         .h(24.0)
         .px(10.0)
+        .shrink_by(0.0)
         .center()
         .radius(RADIUS_SM)
         .fill(Color::TRANSPARENT)
@@ -53,6 +56,7 @@ fn banner_close_button(t: &GitTheme, key: &str) -> El {
         .role("button")
         .label("Dismiss")
         .size(24.0, 24.0)
+        .shrink_by(0.0)
         .center()
         .radius(RADIUS_SM)
         .cursor(Cursor::Pointer)
@@ -85,7 +89,7 @@ fn banner_row(key: &str, tone: BannerTone, glyph: &'static Icon, info: El, actio
         .center_y()
         .fill(tone.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], tone.border)
-        .child(icon(glyph, 16.0).color(tone.accent))
+        .child(icon(glyph, 16.0).color(tone.accent).shrink_by(0.0))
         .child(info)
         .child(actions)
 }
@@ -114,12 +118,13 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
                 banner_info(t, title.as_str(), Some(subtitle.as_str())),
                 row()
                     .gap(6.0)
+                    .flex_wrap()
                     .child(banner_button(
                         t,
                         "banner-resolve",
                         "Resolve Conflicts",
                         t.warning_border,
-                        true,
+                        *conflict_count > 0,
                         |s: &mut AppState, _| s.dialog = Dialog::MergeConflicts,
                     ))
                     .child(banner_button(
@@ -157,6 +162,15 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
         Banner::PushRejected { branch } => {
             let subtitle =
                 format!("The remote contains work on {branch} that you do not have locally.");
+            let remote = s
+                .status
+                .upstream
+                .as_deref()
+                .and_then(|u| u.split_once('/').map(|(r, _)| r))
+                .filter(|r| !r.is_empty())
+                .unwrap_or("origin");
+            let pull_label = format!("Pull {remote}");
+            let can_pull = s.active_repo_path().is_some() && s.progress.is_none();
             Some(banner_row(
                 "banner-push-rejected",
                 BannerTone {
@@ -168,19 +182,15 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
                 banner_info(t, "Push rejected", Some(subtitle.as_str())),
                 row()
                     .gap(6.0)
+                    .flex_wrap()
                     .child(banner_button(
                         t,
                         "banner-pull",
-                        "Pull origin",
+                        &pull_label,
                         t.warning_border,
-                        true,
+                        can_pull,
                         |s: &mut AppState, _| {
-                            if let Some(repo_path) = s.active_repo_path() {
-                                s.send_bg(BgCommand::Pull {
-                                    repo_path,
-                                    rebase: false,
-                                });
-                            }
+                            s.execute_context_action(ContextMenuAction::PullOrigin);
                         },
                     ))
                     .child(banner_close_button(t, "banner-push-close")),
@@ -215,9 +225,9 @@ pub fn banner_view(s: &AppState, t: &GitTheme) -> Option<El> {
 /// from a zero-size anchor at the pointer, so Rune flips it above the pointer near the window's
 /// bottom edge and keeps it inside the window on both axes.
 pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
-    let menu = s.context_menu.as_ref()?;
+    let menu = s.context_menu.as_ref().filter(|m| !m.items.is_empty())?;
     let anchor = "context-menu-anchor";
-    let mut panel = col()
+    let panel = col()
         .key("context-menu")
         .role("menu")
         .modal(true, |s: &mut AppState| s.context_menu = None)
@@ -225,6 +235,7 @@ pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
         .anchored_fit(anchor, Side::Bottom, Align::Start, 0.0)
         .min_w(220.0)
         .max_w(320.0)
+        .min_h(0.0)
         .padding(4.0)
         .fill(t.raised_bg)
         .radius(8.0)
@@ -232,11 +243,13 @@ pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
             Transition::offset(0.0, -3.0).combined(Transition::opacity()),
         ))
         .transition_motion(SPRING_POPOVER, SPRING_POPOVER);
-    panel = theme::floating(t, panel);
+    let mut items = col().w_full().min_h(0.0).shrink().scroll(ScrollSpec {
+        stick_bottom: false,
+    });
     for (index, item) in menu.items.iter().enumerate() {
         match item {
             ContextMenuItem::Separator => {
-                panel = panel.child(h_divider_keyed(t, &format!("context-separator-{index}")));
+                items = items.child(h_divider_keyed(t, &format!("context-separator-{index}")));
             }
             ContextMenuItem::Action {
                 label,
@@ -282,10 +295,11 @@ pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
                 } else {
                     entry = entry.opacity(0.45);
                 }
-                panel = panel.child(entry);
+                items = items.child(entry);
             }
         }
     }
+    let panel = theme::floating(t, panel).child(items);
     Some(
         el().key("context-menu-layer")
             .absolute(0.0, 0.0)

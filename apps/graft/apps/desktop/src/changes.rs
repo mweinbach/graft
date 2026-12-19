@@ -3,6 +3,7 @@
 //! banner) plus the right-pane No Local Changes view with its suggested next actions.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -73,6 +74,7 @@ struct Suggestion {
     shortcut: &'static [&'static str],
     button: String,
     primary: bool,
+    enabled: bool,
     action: Box<dyn Fn(&mut AppState)>,
 }
 
@@ -84,6 +86,8 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
     let branch = s.current_branch_name().to_string();
     let mac = theme::mac_keys();
     let file_manager = theme::os_file_manager_name();
+    let has_local_repo =
+        s.active_repo_path().is_some() && s.selected_repo().is_some_and(|r| !r.missing);
     let forge_name = s
         .selected_repo()
         .map(|r| r.forge_name())
@@ -102,6 +106,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             shortcut: if mac { &["⌘", "P"] } else { &["Ctrl", "P"] },
             button: "Push origin".into(),
             primary: true,
+            enabled: true,
             action: Box::new(|s: &mut AppState| {
                 if let Some(repo_path) = s.active_repo_path() {
                     let branch = s.current_branch_name().to_string();
@@ -127,6 +132,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             shortcut: &[],
             button: "View stash".into(),
             primary: ahead == 0,
+            enabled: true,
             action: Box::new(open_stash),
         });
     }
@@ -142,6 +148,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             shortcut: &[],
             button: "View Pull Request".into(),
             primary: false,
+            enabled: true,
             action: Box::new(move |_s: &mut AppState| open_external_url(&url)),
         });
     } else if create_pull_request_url(s).is_some() {
@@ -156,6 +163,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             shortcut: if mac { &["⌘", "R"] } else { &["Ctrl", "R"] },
             button: "Create Pull Request".into(),
             primary: false,
+            enabled: true,
             action: Box::new(|s: &mut AppState| {
                 s.execute_context_action(ContextMenuAction::OpenCreatePrDialog)
             }),
@@ -178,8 +186,11 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             .map(|name| format!("Open in {name}"))
             .unwrap_or_else(|| "Open in Editor".into()),
         primary: false,
+        enabled: has_local_repo,
         action: Box::new(|s: &mut AppState| {
-            if let Some(path) = s.active_repo_path() {
+            if s.selected_repo().is_some_and(|r| !r.missing)
+                && let Some(path) = s.active_repo_path()
+            {
                 s.open_path_in_editor(&path);
             }
         }),
@@ -194,8 +205,10 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
         shortcut: &[],
         button: format!("Show in {file_manager}"),
         primary: false,
+        enabled: has_local_repo,
         action: Box::new(|s: &mut AppState| {
-            if let Some(path) = s.active_repo_path()
+            if s.selected_repo().is_some_and(|r| !r.missing)
+                && let Some(path) = s.active_repo_path()
                 && let Err(err) = persist::reveal_in_file_manager(&path)
             {
                 s.push_toast(format!("Couldn't reveal the repository: {err}"), true);
@@ -220,6 +233,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             },
             button: format!("View on {forge_name}"),
             primary: false,
+            enabled: true,
             action: Box::new(|s: &mut AppState| {
                 s.execute_context_action(ContextMenuAction::ViewRepoOnGitHub)
             }),
@@ -235,13 +249,8 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
         shortcut: if mac { &["⌃", "`"] } else { &["Ctrl", "`"] },
         button: "Open in Terminal".into(),
         primary: false,
-        action: Box::new(|s: &mut AppState| {
-            if let (Some(path), Some(shell)) = (s.active_repo_path(), s.selected_shell().cloned())
-                && let Err(err) = persist::open_in_shell(&shell, &path)
-            {
-                s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
-            }
-        }),
+        enabled: has_local_repo,
+        action: Box::new(crate::toolbar::open_in_terminal),
     });
 
     let (primary, rest): (Vec<Suggestion>, Vec<Suggestion>) =
@@ -369,7 +378,7 @@ fn suggestion_row(t: &GitTheme, item: Suggestion, divider: bool) -> El {
             t,
             format!("{}-button", item.key),
             item.button,
-            true,
+            item.enabled,
             move |s: &mut AppState, _tx: &mut Tx| action(s),
         )
     } else {
@@ -377,7 +386,7 @@ fn suggestion_row(t: &GitTheme, item: Suggestion, divider: bool) -> El {
             t,
             format!("{}-button", item.key),
             item.button,
-            true,
+            item.enabled,
             move |s: &mut AppState, _tx: &mut Tx| action(s),
         )
     };
@@ -547,7 +556,7 @@ fn changed_files_version(s: &AppState) -> u64 {
     s.collapsed_changes_dirs.hash(&mut hasher);
     s.viewing_stash.hash(&mut hasher);
     s.active_change_path.hash(&mut hasher);
-    s.selected_change_paths.len().hash(&mut hasher);
+    s.selected_change_paths.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -571,7 +580,7 @@ fn changed_files_list(s: &AppState, t: &GitTheme) -> El {
                         .status
                         .files
                         .get(*file_index)
-                        .map(|f| format!("file:{}", f.path))
+                        .map(|f| format!("file:{file_index}:{}", f.path))
                         .unwrap_or_else(|| format!("file-idx:{file_index}")),
                 })
                 .collect(),
@@ -611,7 +620,7 @@ fn changed_files_list(s: &AppState, t: &GitTheme) -> El {
                     s.status
                         .files
                         .get(idx)
-                        .map(|f| f.path.clone())
+                        .map(|f| format!("file:{idx}:{}", f.path))
                         .unwrap_or_else(|| format!("file-idx:{idx}"))
                 })
                 .collect(),
@@ -656,6 +665,21 @@ fn filtered_file_indices(s: &AppState) -> Vec<usize> {
         .filter(|(_, file)| query.is_empty() || file.path.to_lowercase().contains(&query))
         .map(|(index, _)| index)
         .collect()
+}
+
+fn visible_file_indices(s: &AppState) -> Vec<usize> {
+    let indices = filtered_file_indices(s);
+    if s.store.prefs.changes_tree_view {
+        file_tree::build_tree_rows(&s.status.files, &indices, &s.collapsed_changes_dirs)
+            .into_iter()
+            .filter_map(|row| match row {
+                TreeRow::File { file_index, .. } => Some(file_index),
+                TreeRow::Folder { .. } => None,
+            })
+            .collect()
+    } else {
+        indices
+    }
 }
 
 /// The header checkbox selects the rows the filter shows; the rest keep their inclusion.
@@ -705,7 +729,7 @@ fn folder_row(
     let mixed = !all_checked && present.iter().any(|f| !f.selection.is_none());
     let check_paths: Vec<String> = present.iter().map(|f| f.path.clone()).collect();
     let toggle_key = folder_key.to_string();
-    let indent = SPACING + depth as f32 * 14.0;
+    let indent = SPACING + depth.min(12) as f32 * 14.0;
     let check_label = format!("Include folder {display}");
 
     row()
@@ -855,7 +879,7 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize, tree: Option<(&str, usiz
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
-            SPACING + depth as f32 * 14.0,
+            SPACING + depth.min(12) as f32 * 14.0,
         ),
         None => (
             theme::path_text(&file.path, dir_color, text_color, 530.0).grow(1.0),
@@ -913,7 +937,7 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize, tree: Option<(&str, usiz
     row_el
         .child(row_checkbox(
             t,
-            format!("change-check-{}", file.path),
+            format!("change-check-{index}-{}", file.path),
             check_label,
             checked,
             mixed,
@@ -924,38 +948,68 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize, tree: Option<(&str, usiz
         .child(icon(t.status_icon(file.status), 16.0).color(status_color))
 }
 
-/// A changed-file press: Shift extends the selection from the active file through the filtered
+/// A changed-file press: Shift extends the selection from the active file through the visible
 /// rows, Cmd toggles one path (never emptying the selection), a plain press selects it alone.
 fn press_change_row(s: &mut AppState, path: String, mods: Mods) {
-    s.viewing_stash = false;
-    if mods.shift
-        && let Some(clicked) = s.status.files.iter().position(|file| file.path == path)
-    {
-        let anchor = s
-            .active_change_path
-            .as_deref()
-            .and_then(|active| s.status.files.iter().position(|file| file.path == active))
-            .unwrap_or(clicked);
-        let (lo, hi) = if anchor <= clicked {
-            (anchor, clicked)
+    let was_stash = s.viewing_stash;
+    if was_stash {
+        s.viewing_stash = false;
+        s.active_stash_file = None;
+        s.active_diff = None;
+        s.diff_revision = s.diff_revision.wrapping_add(1);
+    }
+    if mods.shift {
+        let visible = visible_file_indices(s);
+        if let Some(clicked_pos) = visible
+            .iter()
+            .position(|&index| s.status.files.get(index).is_some_and(|f| f.path == path))
+        {
+            let anchor_pos = s
+                .active_change_path
+                .as_deref()
+                .and_then(|active| {
+                    visible.iter().position(|&index| {
+                        s.status.files.get(index).is_some_and(|f| f.path == active)
+                    })
+                })
+                .unwrap_or(clicked_pos);
+            let (lo, hi) = if anchor_pos <= clicked_pos {
+                (anchor_pos, clicked_pos)
+            } else {
+                (clicked_pos, anchor_pos)
+            };
+            s.selected_change_paths = visible[lo..=hi]
+                .iter()
+                .filter_map(|&index| s.status.files.get(index).map(|f| f.path.clone()))
+                .collect();
+            s.active_change_path = Some(path);
         } else {
-            (clicked, anchor)
-        };
-        s.selected_change_paths = filtered_file_indices(s)
-            .into_iter()
-            .filter(|index| (lo..=hi).contains(index))
-            .filter_map(|index| s.status.files.get(index).map(|f| f.path.clone()))
-            .collect();
-        s.active_change_path = Some(path);
+            s.select_change_file(path);
+            return;
+        }
     } else if mods.cmd || mods.ctrl {
         if s.selected_change_paths.contains(&path) {
             if s.selected_change_paths.len() > 1 {
                 s.selected_change_paths.remove(&path);
+                if s.active_change_path.as_deref() == Some(path.as_str()) {
+                    let next = s.selected_change_paths.first().cloned();
+                    if s.selected_change_paths.len() == 1
+                        && let Some(only) = next
+                    {
+                        // Leave `active_change_path` unchanged until `select_change_file` runs so
+                        // it treats the transition as a switch and clears the previous diff.
+                        s.select_change_file(only);
+                        return;
+                    }
+                    s.active_change_path = next;
+                }
+            } else {
+                s.active_change_path = Some(path);
             }
         } else {
             s.selected_change_paths.insert(path.clone());
+            s.active_change_path = Some(path);
         }
-        s.active_change_path = Some(path);
     } else {
         s.select_change_file(path);
         return;
@@ -1036,10 +1090,11 @@ fn bar_toggle(
     glyph: &'static Icon,
     label: &str,
     on: bool,
+    enabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let ink = if on { t.link } else { t.text_secondary };
-    row()
+    let mut btn = row()
         .key(key)
         .h(22.0)
         .px(6.0)
@@ -1051,17 +1106,23 @@ fn bar_toggle(
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(if on {
-            t.accent.alpha(0.2)
-        } else {
-            t.hover_overlay
-        })
-        .hover_motion(HOVER_IN, HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .press_scale(0.97)
-        .on_press(on_press)
         .child(icon(glyph, 14.0).color(ink))
-        .child(text(label.to_string()).font(FONT_SM_MEDIUM).color(ink))
+        .child(text(label.to_string()).font(FONT_SM_MEDIUM).color(ink));
+    if enabled {
+        btn = btn
+            .hover_fill(if on {
+                t.accent.alpha(0.2)
+            } else {
+                t.hover_overlay
+            })
+            .hover_motion(HOVER_IN, HOVER_OUT)
+            .cursor(Cursor::Pointer)
+            .press_scale(0.97)
+            .on_press(on_press);
+    } else {
+        btn = btn.opacity(0.45);
+    }
+    btn
 }
 
 /// Commit from the composer once it is ready (Enter in the Summary, Cmd/Ctrl+Enter anywhere).
@@ -1071,21 +1132,47 @@ fn submit_commit(s: &mut AppState) {
     }
 }
 
-/// Flip Amend, first filling an empty composer from the commit it will amend, and clearing
-/// the composer when toggled back off.
-fn toggle_amend(s: &mut AppState) {
-    s.amend_mode = !s.amend_mode;
+fn head_commit_for_amend(s: &AppState) -> Option<(String, String)> {
+    let head_sha = s.status.head_sha.as_deref()?;
+    if let Some(commit) = s.commits.iter().find(|c| c.sha == head_sha) {
+        return Some((commit.summary.clone(), commit.body.clone()));
+    }
+    s.undo_commit
+        .as_ref()
+        .filter(|u| u.sha == head_sha)
+        .map(|u| (u.summary.clone(), u.body.clone()))
+}
+
+fn disable_amend(s: &mut AppState) {
+    s.amend_mode = false;
     s.commit_error = None;
-    if s.amend_mode {
-        if s.commit_summary.text.trim().is_empty()
-            && let Some(last) = s.commits.first().cloned()
-        {
-            s.commit_summary.replace_text(last.summary);
-            s.commit_description.replace_text(last.body);
-        }
-    } else {
+    if let Some((summary, body)) = head_commit_for_amend(s)
+        && s.commit_summary.text == summary
+        && s.commit_description.text == body
+    {
         s.commit_summary.clear();
         s.commit_description.clear();
+    }
+}
+
+/// Flip Amend, first filling an empty composer from `HEAD`, and clearing the composer when
+/// toggled back off only if it still matches the prefilled `HEAD` commit message.
+pub(crate) fn toggle_amend(s: &mut AppState) {
+    if s.amend_mode {
+        disable_amend(s);
+        return;
+    }
+    if s.status.is_unborn || s.status.head_sha.is_none() {
+        return;
+    }
+    s.amend_mode = true;
+    s.commit_error = None;
+    if s.commit_summary.text.trim().is_empty()
+        && s.commit_description.text.trim().is_empty()
+        && let Some((summary, body)) = head_commit_for_amend(s)
+    {
+        s.commit_summary.replace_text(summary);
+        s.commit_description.replace_text(body);
     }
 }
 
@@ -1180,12 +1267,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
                         .font(FONT_SM_SEMIBOLD)
                         .color(t.link)
                         .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState| {
-                            s.amend_mode = false;
-                            s.commit_error = None;
-                            s.commit_summary.clear();
-                            s.commit_description.clear();
-                        }),
+                        .on_press(disable_amend),
                 ),
         );
     }
@@ -1307,6 +1389,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             .opacity(0.4)
             .child(icon(&icons::SPARKLE, 13.0).color(t.text_secondary))
     };
+    let can_amend = !s.status.is_unborn && s.status.head_sha.is_some();
     let action_bar = row()
         .w_full()
         .gap(2.0)
@@ -1317,6 +1400,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             &icons::PEOPLE,
             &co_label,
             s.show_co_authors,
+            true,
             |s: &mut AppState| s.show_co_authors = !s.show_co_authors,
         ))
         .child(el().w(1.0).h(14.0).mx(2.0).fill(t.border))
@@ -1326,6 +1410,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             &icons::HISTORY,
             "Amend",
             s.amend_mode,
+            can_amend,
             toggle_amend,
         ))
         .child(spacer())
@@ -1360,12 +1445,12 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             .transition_motion(SPRING_PANEL, SPRING_PANEL);
         if !s.co_authors.is_empty() {
             let mut chips = row().w_full().gap(4.0).flex_wrap();
-            for co_author in &s.co_authors {
-                chips = chips.child(co_author_chip(t, co_author));
+            for (idx, co_author) in s.co_authors.iter().enumerate() {
+                chips = chips.child(co_author_chip(t, idx, co_author));
             }
             panel = panel.child(chips);
         }
-        let can_add = !s.co_authors_input.text.trim().is_empty();
+        let can_add = normalize_co_author_username(&s.co_authors_input.text).is_some();
         let mut add = row()
             .key("co-author-add")
             .label("Add co-author")
@@ -1536,7 +1621,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
     )
 }
 
-fn co_author_chip(t: &GitTheme, co_author: &CoAuthor) -> El {
+fn co_author_chip(t: &GitTheme, idx: usize, co_author: &CoAuthor) -> El {
     let label = co_author
         .username
         .as_deref()
@@ -1547,7 +1632,7 @@ fn co_author_chip(t: &GitTheme, co_author: &CoAuthor) -> El {
     let email = co_author.email.clone();
 
     row()
-        .key(format!("co-author-{}", co_author.email))
+        .key(format!("co-author-{idx}-{}", co_author.email))
         .h(20.0)
         .pl(6.0)
         .pr(2.0)
@@ -1657,13 +1742,26 @@ fn header_menu(s: &AppState) -> Vec<ContextMenuItem> {
 }
 
 fn multi_file_menu(s: &AppState) -> Vec<ContextMenuItem> {
-    let paths: Vec<String> = s.selected_change_paths.iter().cloned().collect();
+    let visible: BTreeSet<&str> = filtered_file_indices(s)
+        .into_iter()
+        .filter_map(|i| s.status.files.get(i).map(|f| f.path.as_str()))
+        .collect();
+    let paths: Vec<String> = s
+        .selected_change_paths
+        .iter()
+        .filter(|path| visible.contains(path.as_str()))
+        .cloned()
+        .collect();
     let count = paths.len();
+    let enabled = !paths.is_empty();
     vec![
         menu_item(
-            &format!("Discard {count} selected files…"),
+            &format!(
+                "Discard {count} selected file{}…",
+                if count == 1 { "" } else { "s" }
+            ),
             true,
-            true,
+            enabled,
             ContextMenuAction::DiscardFiles(paths),
         ),
         ContextMenuItem::Separator,
@@ -1861,17 +1959,26 @@ fn co_author_suggestions(s: &AppState) -> Vec<&AutocompleteItem> {
         .collect()
 }
 
-fn add_co_author_username(s: &mut AppState, raw: &str) {
-    let username = raw.trim().trim_start_matches('@').trim().to_string();
-    if username.is_empty() {
-        return;
+fn normalize_co_author_username(raw: &str) -> Option<&str> {
+    let username = raw.trim().trim_start_matches('@').trim();
+    if username.is_empty() || username.chars().any(char::is_whitespace) {
+        None
+    } else {
+        Some(username)
     }
-    if !s
-        .co_authors
-        .iter()
-        .any(|c| c.username.as_deref() == Some(username.as_str()))
-    {
+}
+
+fn add_co_author_username(s: &mut AppState, raw: &str) {
+    let Some(username) = normalize_co_author_username(raw) else {
+        return;
+    };
+    if !s.co_authors.iter().any(|c| {
+        c.username
+            .as_deref()
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(username))
+    }) {
         // Collaborators carry no public email, so the trailer uses GitHub's noreply address.
+        let username = username.to_string();
         s.co_authors.push(CoAuthor {
             name: username.clone(),
             email: format!("{username}@users.noreply.github.com"),
@@ -1887,10 +1994,10 @@ fn add_co_author(s: &mut AppState) {
 }
 
 fn open_stash(s: &mut AppState) {
-    s.viewing_stash = true;
     let Some(stash) = crate::diff_view::viewed_stash(s).cloned() else {
         return;
     };
+    s.viewing_stash = true;
     if let Some(pos) = s
         .status
         .stashes

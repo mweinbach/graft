@@ -123,8 +123,7 @@ pub fn is_origin_endpoint(endpoint: &str) -> bool {
     if git_exec::is_origin_host(host) || host.eq_ignore_ascii_case("api2.cursor.sh") {
         return true;
     }
-    host.eq_ignore_ascii_case("api.cursor.com")
-        && path.to_ascii_lowercase().contains("/v1/origin")
+    host.eq_ignore_ascii_case("api.cursor.com") && path.to_ascii_lowercase().contains("/v1/origin")
 }
 
 /// Extract the Origin forge hostname from an API endpoint, defaulting to `origin.cursor.com`.
@@ -157,8 +156,16 @@ fn normalize_origin_endpoint(endpoint: &str) -> String {
     if trimmed.is_empty() {
         return DEFAULT_ORIGIN_ENDPOINT.to_string();
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        trimmed.to_string()
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        format!("https://{}", &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        format!("http://{}", &trimmed[7..])
     } else {
         format!("https://{trimmed}")
     }
@@ -174,10 +181,16 @@ pub fn discover_origin_cli_account() -> Option<GitAccount> {
     if !status.authenticated || !status.token_valid {
         return None;
     }
+    let endpoint = status
+        .endpoint
+        .as_deref()
+        .map(normalize_origin_endpoint)
+        .filter(|ep| is_origin_endpoint(ep))
+        .unwrap_or_else(|| DEFAULT_ORIGIN_ENDPOINT.to_string());
     let namespace = default_namespace_slug(None);
     Some(account_from_status(
         status,
-        DEFAULT_ORIGIN_ENDPOINT.to_string(),
+        endpoint,
         String::new(),
         namespace,
     ))
@@ -211,10 +224,10 @@ pub fn authenticate_token(endpoint: &str, token: &str) -> Result<GitAccount> {
     }
     let status: AuthStatusResponse = serde_json::from_str(&output.stdout)?;
     if !status.authenticated || !status.token_valid {
-        return Err(GitError::GitHubApi {
-            status: 401,
-            message: "Origin authentication failed or token is invalid".to_string(),
-        });
+        return Err(origin_error(
+            401,
+            "Origin authentication failed or token is invalid",
+        ));
     }
     let namespace = default_namespace_slug(Some(&probe));
     Ok(account_from_status(status, endpoint, token, namespace))
@@ -254,9 +267,11 @@ pub fn login_browser(hostname: Option<&str>) -> Result<GitAccount> {
         return authenticate_token(&format!("https://{host}"), "");
     }
 
-    discover_origin_cli_account().ok_or_else(|| GitError::GitHubApi {
-        status: 401,
-        message: "Origin login completed, but no authenticated session was reported by `origin auth status`".to_string(),
+    discover_origin_cli_account().ok_or_else(|| {
+        origin_error(
+            401,
+            "Origin login completed, but no authenticated session was reported by `origin auth status`",
+        )
     })
 }
 
@@ -400,24 +415,25 @@ pub fn publish_repository(
         .unwrap_or_else(|| origin_web_repo_url(&owner, &opts.name));
 
     if let Err(err) = crate::remote_ops::set_origin_url(repo_path, &clone_url) {
-        return Err(GitError::GitHubApi {
-            status: 0,
-            message: format!(
-                "repository was created at {web_url} but setting origin remote failed: {err}"
-            ),
-        });
+        return Err(origin_error(
+            0,
+            format!("repository was created at {web_url} but setting origin remote failed: {err}"),
+        ));
     }
 
     // Only installation access tokens (`oit_...`) work as HTTP Basic passwords for Origin git.
     // Stored CLI logins and personal `CURSOR_API_KEY`s must rely on `origin credential-helper`.
-    let token = account.token.starts_with("oit_").then_some(account.token.as_str());
+    let token = account
+        .token
+        .starts_with("oit_")
+        .then_some(account.token.as_str());
     if let Err(err) =
         crate::remote_ops::push_with_token(repo_path, "origin", &branch, true, false, token)
     {
-        return Err(GitError::GitHubApi {
-            status: 0,
-            message: format!("repository was created at {web_url} but initial push failed: {err}"),
-        });
+        return Err(origin_error(
+            0,
+            format!("repository was created at {web_url} but initial push failed: {err}"),
+        ));
     }
 
     Ok(web_url)
@@ -429,9 +445,8 @@ pub fn list_pull_requests(
     owner: &str,
     repo: &str,
 ) -> Result<Vec<PullRequest>> {
-    let path = format!(
-        "/repos/{owner}/{repo}/pulls?state=open&pageSize=50&sortBy=updated&direction=desc"
-    );
+    let path =
+        format!("/repos/{owner}/{repo}/pulls?state=open&pageSize=50&sortBy=updated&direction=desc");
     let output = run_origin(
         Some(account),
         None,
@@ -712,7 +727,11 @@ fn extract_author_name(author: Option<&OriginAuthor>) -> String {
     };
     if let Some(user) = &author.user {
         for candidate in [&user.handle, &user.display_name, &user.email] {
-            if let Some(value) = candidate.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(value) = candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 return value.to_string();
             }
         }
@@ -819,7 +838,9 @@ fn first_writable_namespace(account: Option<&GitAccount>) -> Option<String> {
     let namespaces = fetch_namespaces(account)?;
     let writable = namespaces
         .iter()
-        .find(|entry| entry.viewer_can_create_repositories && !entry.namespace.slug.trim().is_empty())
+        .find(|entry| {
+            entry.viewer_can_create_repositories && !entry.namespace.slug.trim().is_empty()
+        })
         .map(|entry| entry.namespace.slug.clone());
     writable.or_else(|| {
         namespaces
@@ -908,18 +929,30 @@ fn account_from_status(
     }
 }
 
+fn origin_error(status: u16, message: impl Into<String>) -> GitError {
+    let message = message.into();
+    if status == 0 {
+        GitError::Origin(message)
+    } else {
+        GitError::Origin(format!("HTTP {status}: {message}"))
+    }
+}
+
 fn cli_error(action: &str, output: &OriginOutput) -> GitError {
     let stderr = output.stderr.trim();
     let stdout = output.stdout.trim();
     let detail = if !stderr.is_empty() { stderr } else { stdout };
-    GitError::GitHubApi {
-        status: 0,
-        message: if detail.is_empty() {
+    origin_error(
+        0,
+        if detail.is_empty() {
             format!("origin {action} failed (exit {})", output.exit_code)
         } else {
-            format!("origin {action} failed (exit {}): {detail}", output.exit_code)
+            format!(
+                "origin {action} failed (exit {}): {detail}",
+                output.exit_code
+            )
         },
-    }
+    )
 }
 
 fn should_log_origin_command(args: &[&str], exit_code: i32) -> bool {
@@ -957,10 +990,15 @@ fn run_origin(
                 cmd.env("CURSOR_API_KEY", token);
                 cmd.env_remove("CURSOR_AUTH_TOKEN");
             }
+        } else {
+            cmd.env_remove("CURSOR_API_KEY");
+            cmd.env_remove("CURSOR_AUTH_TOKEN");
         }
         let host = origin_host_from_endpoint(&acct.endpoint);
         if !host.eq_ignore_ascii_case(DEFAULT_ORIGIN_HOST) && git_exec::is_origin_host(&host) {
             cmd.env("CURSOR_ORIGIN_ENDPOINT", acct.endpoint.trim());
+        } else {
+            cmd.env_remove("CURSOR_ORIGIN_ENDPOINT");
         }
     }
     if stdin_bytes.is_some() {
@@ -982,15 +1020,10 @@ fn run_origin(
     let status = match wait_for_child(&mut child, timeout, args) {
         Ok(status) => status,
         Err(err) => {
-            if let Some(handle) = stdout_handle {
-                drop(handle.join());
-            }
-            if let Some(handle) = stderr_handle {
-                drop(handle.join());
-            }
-            if let Some(handle) = stdin_handle {
-                drop(handle.join());
-            }
+            // Detach pipe threads so a lingering grandchild holding stdout/stderr open cannot hang.
+            drop(stdout_handle);
+            drop(stderr_handle);
+            drop(stdin_handle);
             return Err(err);
         }
     };
@@ -1035,12 +1068,18 @@ fn run_origin(
 fn wait_for_child(child: &mut Child, timeout: Duration, args: &[&str]) -> Result<ExitStatus> {
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(err.into());
+            }
         }
         if start.elapsed() >= timeout {
-            child.kill()?;
-            child.wait()?;
+            drop(child.kill());
+            drop(child.wait());
             let cmd = format!("origin {}", git_exec::arg_list(args).join(" "));
             return Err(GitError::Timeout {
                 cmd,
@@ -1097,6 +1136,8 @@ where
 struct AuthStatusResponse {
     #[serde(default)]
     authenticated: bool,
+    #[serde(default)]
+    endpoint: Option<String>,
     #[serde(default)]
     token_valid: bool,
     account: Option<AuthAccountInfo>,

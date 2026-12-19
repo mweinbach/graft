@@ -90,6 +90,9 @@ impl SyncAction {
         if repo.remote_url.is_none() {
             return Self::PublishRepository;
         }
+        if s.status.is_detached || s.status.current_branch.is_none() {
+            return Self::Fetch;
+        }
         if s.status.upstream.is_none() {
             return Self::PublishBranch;
         }
@@ -151,14 +154,11 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
         .map(|sz| sz[0])
         .unwrap_or(1280.0);
     let compact = window_w < 1100.0;
+    let repo_w = repo_button_width(s, 0.0);
+    let shrink_repo = compact || repo_w + 720.0 > window_w;
 
-    let mut repo_button = toolbar_button(
-        t,
-        "toolbar-repository",
-        repo_button_width(s, 0.0),
-        repo_active,
-    );
-    repo_button = if compact {
+    let mut repo_button = toolbar_button(t, "toolbar-repository", repo_w, repo_active);
+    repo_button = if shrink_repo {
         repo_button.min_w(160.0).shrink()
     } else {
         repo_button.shrink_by(0.0)
@@ -210,7 +210,11 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
         .child(toolbar_text(
             t,
             "Current Branch",
-            s.current_branch_name(),
+            if repo.is_some() {
+                s.current_branch_name()
+            } else {
+                ""
+            },
             branch_active,
         ));
     if let Some(pr) = s.active_pr() {
@@ -236,7 +240,7 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
     }
     bar.child(branch_button)
         .child(sync_button(s, t))
-        .child(sync_arrow(t, cx))
+        .child(sync_arrow(s, t, cx))
         .child(
             row()
                 .key("toolbar-drag-spacer")
@@ -245,7 +249,7 @@ pub fn view(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
                 .min_w(0.0)
                 .window_drag(),
         )
-        .child(right_actions(t, compact))
+        .child(right_actions(s, t, compact))
         .pr(8.0)
 }
 
@@ -319,19 +323,21 @@ fn sync_button(s: &AppState, t: &GitTheme) -> El {
                 .fill(t.accent)
                 .motion(crate::theme::SPRING_PANEL),
         );
-    } else if s.selected_repo().is_some() {
+    } else if s.selected_repo().is_some_and(|r| !r.missing) {
         button = button
             .cursor(Cursor::Pointer)
             .hover_fill(t.toolbar_hover_bg)
             .press_fill(t.toolbar_hover_bg.mix(t.toolbar_text, 0.08))
             .on_press(move |s: &mut AppState| perform(s, action));
+    } else {
+        button = button.opacity(0.45);
     }
     button
 }
 
-fn sync_arrow(t: &GitTheme, cx: &Cx<AppState>) -> El {
+fn sync_arrow(s: &AppState, t: &GitTheme, cx: &Cx<AppState>) -> El {
     let anchor = cx.layout("toolbar-sync-menu");
-    row()
+    let mut button = row()
         .key("toolbar-sync-menu")
         .role("button")
         .label("Sync options")
@@ -341,23 +347,29 @@ fn sync_arrow(t: &GitTheme, cx: &Cx<AppState>) -> El {
         .center()
         .border_sides([0.0, 1.0, 0.0, 0.0], t.toolbar_border)
         .fill(t.toolbar_bg)
-        .hover_fill(t.toolbar_hover_bg)
-        .press_fill(t.toolbar_hover_bg.mix(t.toolbar_text, 0.08))
         .hover_motion(HOVER_IN, HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            let (x, y) = if let Some(r) = anchor {
-                ((r[0] + r[2] - 200.0).max(8.0), r[1] + r[3] + 2.0)
-            } else if let Some(point) = tx.press_point() {
-                (point.window_x, point.window_y)
-            } else {
-                return;
-            };
-            let menu = sync_menu(s, x, y);
-            s.foldout = Foldout::None;
-            s.context_menu = Some(menu);
-        })
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.toolbar_secondary))
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.toolbar_secondary));
+    if s.selected_repo().is_some() {
+        button = button
+            .hover_fill(t.toolbar_hover_bg)
+            .press_fill(t.toolbar_hover_bg.mix(t.toolbar_text, 0.08))
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let (x, y) = if let Some(r) = anchor {
+                    ((r[0] + r[2] - 200.0).max(8.0), r[1] + r[3] + 2.0)
+                } else if let Some(point) = tx.press_point() {
+                    (point.window_x, point.window_y)
+                } else {
+                    return;
+                };
+                let menu = sync_menu(s, x, y);
+                s.foldout = Foldout::None;
+                s.context_menu = Some(menu);
+            });
+    } else {
+        button = button.opacity(0.45);
+    }
+    button
 }
 
 fn command_palette_pill(t: &GitTheme) -> El {
@@ -395,7 +407,10 @@ fn command_palette_pill(t: &GitTheme) -> El {
         .child(keycap)
 }
 
-fn right_actions(t: &GitTheme, compact: bool) -> El {
+fn right_actions(s: &AppState, t: &GitTheme, compact: bool) -> El {
+    let has_present_repo = s.selected_repo().is_some_and(|r| !r.missing);
+    let can_open_editor = has_present_repo && s.selected_editor().is_some();
+    let can_open_terminal = has_present_repo && s.selected_shell().is_some();
     let palette_trigger = if compact {
         quick_action(
             t,
@@ -406,6 +421,44 @@ fn right_actions(t: &GitTheme, compact: bool) -> El {
         .on_press(|s: &mut AppState| s.toggle_command_palette())
     } else {
         command_palette_pill(t)
+    };
+    let open_editor = if can_open_editor {
+        quick_action(
+            t,
+            "toolbar-open-editor",
+            "Open in External Editor",
+            &icons::CODE,
+        )
+        .on_press(|s: &mut AppState| {
+            if s.selected_repo().is_some_and(|r| !r.missing)
+                && let Some(path) = s.active_repo_path()
+            {
+                s.open_path_in_editor(&path);
+            }
+        })
+    } else {
+        quick_action_disabled(
+            t,
+            "toolbar-open-editor",
+            "Open in External Editor",
+            &icons::CODE,
+        )
+    };
+    let open_terminal = if can_open_terminal {
+        quick_action(
+            t,
+            "toolbar-open-terminal",
+            "Open in Terminal",
+            &icons::TERMINAL,
+        )
+        .on_press(|s: &mut AppState| open_in_terminal(s))
+    } else {
+        quick_action_disabled(
+            t,
+            "toolbar-open-terminal",
+            "Open in Terminal",
+            &icons::TERMINAL,
+        )
     };
     row()
         .key("toolbar-right-actions")
@@ -421,42 +474,12 @@ fn right_actions(t: &GitTheme, compact: bool) -> El {
                 },
             ),
         )
-        .child(
-            quick_action(
-                t,
-                "toolbar-open-editor",
-                "Open in External Editor",
-                &icons::CODE,
-            )
-            .on_press(|s: &mut AppState| {
-                if let Some(path) = s.active_repo_path() {
-                    s.open_path_in_editor(&path);
-                }
-            }),
-        )
-        .child(
-            quick_action(
-                t,
-                "toolbar-open-terminal",
-                "Open in Terminal",
-                &icons::TERMINAL,
-            )
-            .on_press(|s: &mut AppState| {
-                if let (Some(path), Some(shell)) =
-                    (s.active_repo_path(), s.selected_shell().cloned())
-                    && let Err(err) = persist::open_in_shell(&shell, &path)
-                {
-                    s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
-                }
-            }),
-        )
+        .child(open_editor)
+        .child(open_terminal)
         .child(
             quick_action(t, "toolbar-settings", "Preferences", &icons::GEAR).on_press(
                 |s: &mut AppState| {
-                    s.foldout = Foldout::None;
-                    s.dialog = Dialog::Preferences {
-                        tab: SettingsTab::Accounts,
-                    };
+                    s.open_preferences(SettingsTab::Accounts);
                 },
             ),
         )
@@ -551,6 +574,17 @@ fn quick_action(t: &GitTheme, key: &str, label: &str, glyph: &'static Icon) -> E
         .hover_group()
 }
 
+fn quick_action_disabled(t: &GitTheme, key: &str, label: &str, glyph: &'static Icon) -> El {
+    el().key(key)
+        .role("button")
+        .label(label.to_string())
+        .size(ICON_BUTTON_SIZE, ICON_BUTTON_SIZE)
+        .center()
+        .radius(RADIUS)
+        .opacity(0.45)
+        .child(icon(glyph, 16.0).color(t.toolbar_secondary))
+}
+
 /// GitHub Desktop's PR badge: #number with the combined CI status, opening the checks popover.
 fn pr_pill(t: &GitTheme, number: u64, status: Option<CheckStatus>, active: bool) -> El {
     let pill_bg = if active {
@@ -564,6 +598,7 @@ fn pr_pill(t: &GitTheme, number: u64, status: Option<CheckStatus>, active: bool)
         .role("button")
         .label(format!("Pull Request #{number}"))
         .h(20.0)
+        .shrink_by(0.0)
         .px(6.0)
         .gap(4.0)
         .center_y()
@@ -645,15 +680,59 @@ pub fn open_publish_repository(s: &mut AppState) {
     };
 }
 
+/// Whether creating a pull request is available for the currently selected repository and branch.
+pub(crate) fn can_create_pr(s: &AppState) -> bool {
+    s.selected_repo().is_some_and(|r| {
+        !r.missing
+            && r.github_owner_repo().is_some()
+            && !s.status.is_detached
+            && s.status
+                .current_branch
+                .as_deref()
+                .is_some_and(|b| b != r.default_branch)
+    })
+}
+
+/// Opens the active repository in the configured external shell, showing a toast if none is set.
+pub(crate) fn open_in_terminal(s: &mut AppState) {
+    if s.selected_repo().is_none_or(|r| r.missing) {
+        return;
+    }
+    let Some(path) = s.active_repo_path() else {
+        return;
+    };
+    let Some(shell) = s.selected_shell().cloned() else {
+        s.push_toast(
+            "No shell configured. Choose one in Preferences → Integrations.",
+            true,
+        );
+        return;
+    };
+    if let Err(err) = persist::open_in_shell(&shell, &path) {
+        s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
+    }
+}
+
 /// Repository › Push (⌘P): publishes a repository without a remote, sets the upstream of a
 /// branch without one, and pushes otherwise.
 pub fn push_or_publish(s: &mut AppState) {
-    if s.selected_repo().is_some_and(|r| r.remote_url.is_none()) {
+    let Some(repo) = s.selected_repo() else {
+        return;
+    };
+    if repo.missing {
+        return;
+    }
+    if repo.remote_url.is_none() {
         open_publish_repository(s);
         return;
     }
+    if s.status.is_detached {
+        return;
+    }
+    let Some(branch) = s.status.current_branch.clone() else {
+        return;
+    };
     if let Some(repo_path) = s.active_repo_path() {
-        let branch = s.current_branch_name().to_string();
         let set_upstream = s.status.upstream.is_none();
         s.progress = Some(git_core::GitProgress {
             title: if set_upstream {
@@ -674,11 +753,19 @@ pub fn push_or_publish(s: &mut AppState) {
 }
 
 fn perform(s: &mut AppState, action: SyncAction) {
+    if s.selected_repo().is_none_or(|r| r.missing) {
+        return;
+    }
     match action {
         SyncAction::PublishRepository => open_publish_repository(s),
         SyncAction::PublishBranch | SyncAction::Push => {
+            if s.status.is_detached {
+                return;
+            }
+            let Some(branch) = s.status.current_branch.clone() else {
+                return;
+            };
             if let Some(repo_path) = s.active_repo_path() {
-                let branch = s.current_branch_name().to_string();
                 let publish = matches!(action, SyncAction::PublishBranch);
                 s.progress = Some(git_core::GitProgress {
                     title: if publish {
@@ -837,36 +924,36 @@ fn sync_menu(s: &AppState, x: f32, y: f32) -> ContextMenuState {
     let is_origin = repo.is_some_and(|r| r.is_origin());
     let is_inbound_mirror = repo.is_some_and(|r| r.is_origin_inbound_mirror());
     let missing = repo.is_some_and(|r| r.missing);
-    let can_create_pr = repo.is_some_and(|r| {
-        r.github_owner_repo().is_some()
-            && s.status
-                .current_branch
-                .as_deref()
-                .is_some_and(|b| b != r.default_branch)
-    });
+    let idle = s.progress.is_none();
+    let can_sync_remote = has_remote && idle && !missing;
+    let can_force_push = can_sync_remote
+        && s.status.upstream.is_some()
+        && s.status.current_branch.is_some()
+        && !s.status.is_detached;
+    let can_create_pr = self::can_create_pr(s);
 
     let mut items = vec![
         menu_item(
             "Fetch origin",
-            has_remote,
+            can_sync_remote,
             false,
             ContextMenuAction::FetchOrigin,
         ),
         menu_item(
             "Pull origin",
-            has_remote,
+            can_sync_remote,
             false,
             ContextMenuAction::PullOrigin,
         ),
         menu_item(
             "Pull origin with rebase",
-            has_remote,
+            can_sync_remote,
             false,
             ContextMenuAction::PullRebaseOrigin,
         ),
         menu_item(
             "Force push origin",
-            has_remote,
+            can_force_push,
             false,
             ContextMenuAction::ForcePushOrigin,
         ),

@@ -8,7 +8,7 @@ use super::{
     hint_text,
 };
 use crate::icons;
-use crate::state::{AppState, BgCommand, ContextMenuAction, Dialog};
+use crate::state::{AppState, BgCommand, ContextMenuAction};
 use crate::theme::{
     self, FONT_MONO_SM, FONT_SM, FONT_SM_NUM, FONT_SM_SEMIBOLD, FONT_UI, GitTheme, HOVER_IN,
     HOVER_OUT, RADIUS_SM,
@@ -42,17 +42,14 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
     let conflicts = operation_conflicts(s);
     let op = s.status.operation.clone();
     let has_op = !matches!(op, RepoOperationState::None);
-    let all_resolved = conflicts.is_empty() || conflicts.iter().all(|f| f.conflict_markers == 0);
+    let all_resolved = conflicts.is_empty();
     let has_zero_marker = conflicts.iter().any(|f| f.conflict_markers == 0);
-    let subtitle = if conflicts.is_empty() {
+    let subtitle = if all_resolved {
         if has_op {
             "All conflicts are resolved — ready to continue.".to_string()
         } else {
             "All conflicts are resolved.".to_string()
         }
-    } else if all_resolved {
-        "No conflict markers remain. Verify any binary or delete/modify conflicts before continuing."
-            .to_string()
     } else {
         format!(
             "Resolve {} conflicted file{} before continuing.",
@@ -139,8 +136,8 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             row()
                                 .gap(4.0)
                                 .center_y()
-                                .child(icon(&icons::CHECK, 12.0).color(t.success))
-                                .child(text("0 markers").font(FONT_SM_SEMIBOLD).color(t.success))
+                                .child(icon(&icons::ALERT, 12.0).color(t.warning))
+                                .child(text("Unresolved").font(FONT_SM_SEMIBOLD).color(t.warning))
                         } else {
                             text(format!(
                                 "{} marker{}",
@@ -289,7 +286,9 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             op: abort_op.clone(),
                         });
                     }
-                    s.dialog = Dialog::None;
+                    s.conflict_preview_path = None;
+                    s.conflict_preview_text.clear();
+                    dismiss_dialog(s);
                 },
             ))
             .child(theme::primary_button(
@@ -304,7 +303,9 @@ pub(super) fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                             op: continue_op.clone(),
                         });
                     }
-                    s.dialog = Dialog::None;
+                    s.conflict_preview_path = None;
+                    s.conflict_preview_text.clear();
+                    dismiss_dialog(s);
                 },
             ))
     } else if conflicts.is_empty() {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ impl TempRepo {
         let path =
             std::env::temp_dir().join(format!("graft-test-{name}-{}-{id}", std::process::id()));
         if path.exists() {
-            let _ = fs::remove_dir_all(&path);
+            drop(fs::remove_dir_all(&path));
         }
         fs::create_dir_all(&path).expect("create temp repo dir");
         let repo = Self {
@@ -80,11 +81,11 @@ impl Drop for TempRepo {
     fn drop(&mut self) {
         for extra in &self.extras {
             if extra.exists() {
-                let _ = fs::remove_dir_all(extra);
+                drop(fs::remove_dir_all(extra));
             }
         }
         if self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
+            drop(fs::remove_dir_all(&self.path));
         }
     }
 }
@@ -956,7 +957,8 @@ fn opencode_parse_models_json_filters_dedups_and_sorts() {
             { "id": "img-1", "providerID": "opencode", "type": "image", "name": "Image Model", "enabled": true },
             { "id": "off-1", "providerID": "opencode", "type": "chat", "name": "Disabled", "enabled": false },
             { "id": "alpha", "providerID": "opencode", "type": "chat", "name": "Alpha", "enabled": true },
-            { "id": "deepseek-v4.1-flash-ultra-fast", "providerID": "opencode", "type": "chat", "name": "DeepSeek V4.1 Flash", "enabled": true, "variants": [{ "id": "low" }, { "id": "high" }] },
+            { "id": "deepseek-v4.1-flash-free", "providerID": "opencode", "type": "chat", "name": "DeepSeek V4.1 Flash Free", "enabled": true },
+            { "id": "deepseek-v4.1-flash-ultra-fast", "providerID": "opencode", "type": "chat", "name": "DeepSeek V4.1 Flash Ultra Fast", "enabled": true, "variants": [{ "id": "low" }, { "id": "high" }] },
             { "id": "deepseek-v4.1-flash-ultra-fast", "providerID": "opencode", "type": "chat", "name": "Duplicate", "enabled": true },
             { "id": "go-other", "providerID": "opencode-go", "type": "chat", "name": "Go Other", "enabled": true },
             { "id": "go-deepseek", "providerID": "opencode-go", "type": "chat", "name": "Go DeepSeek", "enabled": true }
@@ -969,6 +971,7 @@ fn opencode_parse_models_json_filters_dedups_and_sorts() {
         keys,
         vec![
             "opencode/deepseek-v4.1-flash-ultra-fast",
+            "opencode/deepseek-v4.1-flash-free",
             "opencode/alpha",
             "opencode-go/go-deepseek",
             "opencode-go/go-other",
@@ -997,6 +1000,242 @@ fn opencode_is_lockfile_detection() {
 fn opencode_prefs_default_model() {
     let prefs = AppPrefs::default();
     assert_eq!(prefs.opencode_model, DEFAULT_OPENCODE_MODEL);
+}
+
+#[test]
+fn validate_ref_name_rejects_component_dot_lock_and_space() {
+    let invalid = [
+        "a/.hidden/b",
+        "a/foo.lock/b",
+        "refs/.foo",
+        "has space",
+        "a\tb",
+        "a/b.lock/c",
+    ];
+    for name in invalid {
+        assert!(
+            git_exec::validate_ref_name(name).is_err(),
+            "expected invalid ref name: {name:?}"
+        );
+    }
+    assert!(
+        git_exec::validate_ref_name("feat/a.b-c_1").is_ok(),
+        "expected valid ref name"
+    );
+}
+
+#[test]
+fn redact_text_and_arg_list_scrub_secrets() {
+    let clean = git_exec::redact_text("plain git output without secrets");
+    assert!(matches!(
+        clean,
+        Cow::Borrowed("plain git output without secrets")
+    ));
+
+    assert_eq!(
+        git_exec::redact_text("https://alice:s3cr3t@github.com/org/repo.git"),
+        "https://<redacted>@github.com/org/repo.git"
+    );
+    assert_eq!(
+        git_exec::redact_text("http://token@example.com/org/repo.git"),
+        "http://<redacted>@example.com/org/repo.git"
+    );
+    assert_eq!(
+        git_exec::redact_text("ssh://git@example.com/org/repo.git"),
+        "ssh://<redacted>@example.com/org/repo.git"
+    );
+
+    assert_eq!(
+        git_exec::redact_text("Authorization: Basic dXNlcjpwYXNz"),
+        "Authorization: <redacted>"
+    );
+    assert_eq!(
+        git_exec::redact_text("Authorization: Bearer tok_header_123\ndone"),
+        "Authorization: <redacted>\ndone"
+    );
+    assert_eq!(
+        git_exec::redact_text("rejected Bearer tok_inline_456; retry"),
+        "rejected Bearer <redacted>; retry"
+    );
+
+    assert_eq!(
+        git_exec::arg_list(&[
+            "-c",
+            "http.extraHeader",
+            "Authorization: Basic xyz",
+            "fetch"
+        ]),
+        ["-c", "<redacted>", "<redacted>", "fetch"]
+    );
+    assert_eq!(
+        git_exec::arg_list(&["fetch", "--token", "ghp_secret123", "origin"]),
+        ["fetch", "<redacted>", "<redacted>", "origin"]
+    );
+}
+
+#[test]
+fn github_links_normalize_enterprise_host_and_encode_segments() {
+    assert_eq!(
+        github_links::web_repo_url(
+            "my org",
+            "repo%1?a#b",
+            Some("  HTTPS://http://ghe.example.com/// "),
+        ),
+        "https://ghe.example.com/my%20org/repo%251%3Fa%23b"
+    );
+    assert_eq!(
+        github_links::web_repo_url("acme", "widget", Some("HTTP://HTTPS://")),
+        "https://github.com/acme/widget"
+    );
+    assert_eq!(
+        github_links::web_compare_url(
+            "acme",
+            "widget",
+            "feat/a b?c#d%e",
+            Some("release/1.0 #2"),
+            Some("HTTPS://ghe.example.com/"),
+        ),
+        "https://ghe.example.com/acme/widget/compare/release/1.0%20%232...feat/a%20b%3Fc%23d%25e"
+    );
+    assert_eq!(
+        github_links::web_new_issue_url("acme", "my repo", Some("http://HTTP://ghe.example.com/")),
+        "https://ghe.example.com/acme/my%20repo/issues/new"
+    );
+    assert_eq!(
+        github_links::origin_web_compare_url("acme", "widget", "feat/a b?c#d%e", Some("main/1 2")),
+        "https://cursor.com/codebase/acme/widget/compare/main/1%202...feat/a%20b%3Fc%23d%25e"
+    );
+    assert_eq!(
+        github_links::origin_web_compare_url("acme", "widget", "feat/x y", None),
+        "https://cursor.com/codebase/acme/widget/compare/feat/x%20y"
+    );
+    assert_eq!(
+        github_links::origin_web_compare_url("acme", "widget", "", None),
+        "https://cursor.com/codebase/acme/widget"
+    );
+}
+
+#[test]
+fn line_selection_normalize_drops_stale_indices() {
+    let all = [2, 5];
+    assert_eq!(
+        LineSelection::normalize(BTreeSet::from([0, 1, 9]), &all),
+        LineSelection::None
+    );
+    assert_eq!(
+        LineSelection::normalize(BTreeSet::from([1, 2, 99]), &all),
+        LineSelection::Partial(BTreeSet::from([2]))
+    );
+    assert_eq!(
+        LineSelection::normalize(BTreeSet::from([2, 5, 10]), &all),
+        LineSelection::All
+    );
+    assert_eq!(
+        LineSelection::normalize(BTreeSet::from([0, 2]), &[]),
+        LineSelection::None
+    );
+}
+
+#[test]
+fn build_partial_patch_new_mode_copied_and_eof_demotion() {
+    let new_raw = "\
+diff --git a/run.sh b/run.sh
+new file mode 100755
+--- /dev/null
++++ b/run.sh
+@@ -0,0 +1,2 @@
++#!/bin/sh
++echo hi
+";
+    let new_diff = diff::parse_unified_diff(new_raw, "run.sh", None, FileStatusKind::New);
+    let new_patch =
+        diff::build_partial_patch(&new_diff, &LineSelection::All, false).expect("new file patch");
+    assert!(new_patch.contains("new file mode 100755\n"));
+    assert!(new_patch.contains("--- /dev/null\n"));
+    assert!(new_patch.contains("+++ b/run.sh\n"));
+    assert!(new_patch.contains("@@ -0,0 +1,2 @@\n"));
+
+    let copy_raw = "\
+diff --git a/src.txt b/dst.txt
+similarity index 90%
+copy from src.txt
+copy to dst.txt
+--- a/src.txt
++++ b/dst.txt
+@@ -1,2 +1,3 @@
+ same
++extra
+ end
+";
+    let copy_diff = diff::parse_unified_diff(
+        copy_raw,
+        "dst.txt",
+        Some("src.txt".to_string()),
+        FileStatusKind::Copied,
+    );
+    for invert in [false, true] {
+        let patch = diff::build_partial_patch(&copy_diff, &LineSelection::All, invert)
+            .expect("copied file patch");
+        assert!(patch.starts_with("diff --git a/dst.txt b/dst.txt\n"));
+        assert!(patch.contains("--- a/dst.txt\n"));
+        assert!(patch.contains("+++ b/dst.txt\n"));
+        assert!(!patch.contains("src.txt"));
+    }
+
+    let eof_raw = "\
+diff --git a/eof.txt b/eof.txt
+--- a/eof.txt
++++ b/eof.txt
+@@ -1,1 +1,1 @@
+-old
+\\ No newline at end of file
++new
+";
+    let eof_diff = diff::parse_unified_diff(eof_raw, "eof.txt", None, FileStatusKind::Modified);
+    // flat_index 0 is "-old" (no_newline), flat_index 1 is "+new".
+    let eof_patch = diff::build_partial_patch(
+        &eof_diff,
+        &LineSelection::Partial(BTreeSet::from([1])),
+        false,
+    )
+    .expect("eof demotion patch");
+    assert!(
+        eof_patch.contains("@@ -1,1 +1,2 @@\n-old\n\\ No newline at end of file\n+old\n+new\n"),
+        "unexpected eof demotion patch:\n{eof_patch}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opencode_parse_commit_message_multibyte_prefixes() {
+    use crate::opencode::parse_commit_message;
+
+    let cases = [
+        ("İ: fix bug\n\nBody", "İ: fix bug", "Body"),
+        ("ßummary: test", "ßummary: test", ""),
+        ("Title\n\nİdescription: body", "Title", "İdescription: body"),
+        ("Title\n\n日本語 body", "Title", "日本語 body"),
+    ];
+    for (raw, expected_summary, expected_description) in cases {
+        let parsed = parse_commit_message(raw).expect("multibyte commit message should parse");
+        assert_eq!(parsed.summary, expected_summary);
+        assert_eq!(parsed.description, expected_description);
+    }
+}
+
+#[test]
+fn validate_relative_path_normalizes_and_rejects_escapes() {
+    assert_eq!(
+        commit_ops::validate_relative_path("./sub/file.txt").expect("valid relative path"),
+        PathBuf::from("sub/file.txt")
+    );
+    for invalid in ["", ".", "..", "../outside", "a/../b", "/etc/passwd"] {
+        let res = commit_ops::validate_relative_path(invalid);
+        assert!(
+            matches!(res, Err(GitError::InvalidInput(_))),
+            "expected InvalidInput for {invalid:?}, got {res:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,4 +1679,376 @@ diff --git a/target.txt b/target.txt
         }
         other => panic!("unexpected error variant: {other:?}"),
     }
+}
+
+fn make_file_change(path: &str, status: FileStatusKind) -> FileChange {
+    FileChange {
+        path: path.to_string(),
+        old_path: None,
+        status,
+        staged_status: None,
+        unstaged_status: None,
+        is_submodule: false,
+        conflict_markers: 0,
+        additions: 0,
+        deletions: 0,
+        selection: LineSelection::All,
+    }
+}
+
+#[test]
+fn discard_files_rejects_escape_and_removes_only_symlink() {
+    let mut repo = TempRepo::new("discard-escape");
+    let outside_dir = repo.sibling_path("discard-outside");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("escape.txt");
+    fs::write(&outside_file, "keep me").expect("write outside file");
+
+    let outside_dir_name = outside_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf8 outside dir name")
+        .to_string();
+    let rel_escape = format!("../{outside_dir_name}/escape.txt");
+    let abs_escape = outside_file.to_string_lossy().into_owned();
+
+    for bad_path in ["../escape.txt", rel_escape.as_str(), abs_escape.as_str()] {
+        let res = commit_ops::discard_files(
+            repo.path(),
+            &[make_file_change(bad_path, FileStatusKind::Untracked)],
+            true,
+        );
+        assert!(
+            matches!(res, Err(GitError::InvalidInput(_))),
+            "expected InvalidInput for {bad_path:?}, got {res:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read outside file"),
+        "keep me"
+    );
+
+    #[cfg(unix)]
+    {
+        let missing_target = outside_dir.join("does-not-exist");
+        let dangling = repo.path().join("dangling");
+        std::os::unix::fs::symlink(&missing_target, &dangling).expect("create dangling symlink");
+        let err = commit_ops::discard_files(
+            repo.path(),
+            &[make_file_change(
+                "dangling/child.txt",
+                FileStatusKind::Untracked,
+            )],
+            true,
+        )
+        .expect_err("dangling symlink ancestor must be rejected");
+        assert!(matches!(err, GitError::InvalidInput(_)), "got {err:?}");
+
+        let link_path = repo.path().join("link-to-outside.txt");
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+        commit_ops::discard_files(
+            repo.path(),
+            &[make_file_change(
+                "link-to-outside.txt",
+                FileStatusKind::Untracked,
+            )],
+            true,
+        )
+        .expect("discard untracked symlink");
+        assert!(
+            fs::symlink_metadata(&link_path).is_err(),
+            "symlink inside repo should be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).expect("read outside target"),
+            "keep me"
+        );
+    }
+}
+
+#[test]
+fn resolve_conflict_both_rejects_traversal_and_symlink() {
+    let mut repo = TempRepo::new("resolve-conflict-escape");
+    let outside_dir = repo.sibling_path("resolve-outside");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("outside.txt");
+    let original = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n";
+    fs::write(&outside_file, original).expect("write outside file");
+
+    let outside_dir_name = outside_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf8 outside dir name")
+        .to_string();
+    let rel_escape = format!("../{outside_dir_name}/outside.txt");
+
+    for bad_path in ["../outside.txt", rel_escape.as_str()] {
+        let res =
+            branch_ops::resolve_conflict_with(repo.path(), bad_path, ConflictResolution::Both);
+        assert!(
+            matches!(res, Err(GitError::InvalidInput(_))),
+            "expected InvalidInput for {bad_path:?}, got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let link_path = repo.path().join("conflict-link.txt");
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+        let err = branch_ops::resolve_conflict_with(
+            repo.path(),
+            "conflict-link.txt",
+            ConflictResolution::Both,
+        )
+        .expect_err("symlink conflict resolution must be rejected");
+        assert!(matches!(err, GitError::InvalidInput(_)), "got {err:?}");
+    }
+
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read outside file"),
+        original
+    );
+}
+
+#[test]
+fn rename_worktree_rejects_invalid_names() {
+    let mut repo = TempRepo::new("rename-wt-invalid");
+    let old_path = repo.sibling_path("wt-old");
+    for name in ["", ".", "..", "a/b", "a\\b", "-bad"] {
+        let res = branch_ops::rename_worktree(repo.path(), &old_path, name);
+        assert!(
+            matches!(res, Err(GitError::InvalidInput(_))),
+            "expected InvalidInput for worktree name {name:?}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn conflict_preview_rejects_escape_symlink_and_caps_size() {
+    let mut repo = TempRepo::new("conflict-preview-escape");
+    let outside_dir = repo.sibling_path("conflict-preview-outside");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("outside.txt");
+    fs::write(&outside_file, "secret outside\n").expect("write outside file");
+
+    let outside_dir_name = outside_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("utf8 outside dir name")
+        .to_string();
+    let rel_escape = format!("../{outside_dir_name}/outside.txt");
+
+    for bad_path in ["", "/etc/hosts", "../outside.txt", rel_escape.as_str()] {
+        let res = history::read_conflict_preview(repo.path(), bad_path, 20);
+        assert!(
+            matches!(res, Err(GitError::InvalidInput(_))),
+            "expected InvalidInput for {bad_path:?}, got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let link_path = repo.path().join("link.txt");
+        std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+        let err = history::read_conflict_preview(repo.path(), "link.txt", 20)
+            .expect_err("symlink preview must be rejected");
+        assert!(matches!(err, GitError::InvalidInput(_)), "got {err:?}");
+    }
+
+    let mut large = String::from("<<<<<<< HEAD\nours line\n=======\ntheirs line\n>>>>>>> branch\n");
+    for _ in 0..5000 {
+        large.push_str("padding-line-0123456789abcdef-0123456789abcdef-0123456789abcde!\n");
+    }
+    large.push_str("TAIL_SENTINEL_PAST_256KIB\n");
+    assert!(large.len() > 256 * 1024);
+    repo.write("huge.txt", &large);
+
+    let short_preview = history::read_conflict_preview(repo.path(), "huge.txt", 10)
+        .expect("read large conflict preview");
+    assert!(short_preview.contains("<<<<<<< HEAD"));
+    assert!(short_preview.contains("theirs line"));
+    assert!(short_preview.lines().count() <= 10);
+    assert!(short_preview.len() <= 256 * 1024);
+
+    let capped_preview = history::read_conflict_preview(repo.path(), "huge.txt", 10_000)
+        .expect("read capped conflict preview");
+    assert!(capped_preview.contains("<<<<<<< HEAD"));
+    assert!(capped_preview.len() <= 256 * 1024);
+    assert!(!capped_preview.contains("TAIL_SENTINEL_PAST_256KIB"));
+}
+
+#[test]
+fn run_git_allow_fail_bounded_truncates_and_preserves_small() {
+    let repo = TempRepo::new("bounded-git-output");
+    let big = vec![b'a'; 4096];
+    fs::write(repo.path().join("big.bin"), &big).expect("write big blob");
+    fs::write(repo.path().join("small.bin"), b"hello").expect("write small blob");
+    repo.git(&["add", "big.bin", "small.bin"]);
+    repo.git(&["commit", "-m", "add blobs"]);
+
+    let (big_out, big_truncated) = git_exec::run_git_allow_fail_bounded(
+        repo.path(),
+        &["cat-file", "blob", "HEAD:big.bin"],
+        DEFAULT_TIMEOUT,
+        64,
+    )
+    .expect("run bounded git on big blob");
+    assert!(big_truncated);
+    assert_eq!(big_out.stdout.len(), 64);
+    assert_eq!(big_out.stdout.as_slice(), &big[..64]);
+
+    let (small_out, small_truncated) = git_exec::run_git_allow_fail_bounded(
+        repo.path(),
+        &["cat-file", "blob", "HEAD:small.bin"],
+        DEFAULT_TIMEOUT,
+        64,
+    )
+    .expect("run bounded git on small blob");
+    assert!(!small_truncated);
+    assert_eq!(small_out.exit_code, 0);
+    assert_eq!(small_out.stdout.as_slice(), b"hello".as_slice());
+}
+
+#[test]
+fn create_commit_rejects_conflicts_and_restores_unborn_index() {
+    let conflict_repo = TempRepo::new("commit-rejects-conflict");
+    conflict_repo.write("shared.txt", "base\n");
+    conflict_repo.git(&["add", "shared.txt"]);
+    conflict_repo.git(&["commit", "-m", "base"]);
+
+    branch_ops::create_branch(conflict_repo.path(), "side", None).expect("create side");
+    conflict_repo.write("shared.txt", "from side\n");
+    conflict_repo.git(&["add", "shared.txt"]);
+    conflict_repo.git(&["commit", "-m", "side"]);
+
+    branch_ops::switch_branch(conflict_repo.path(), "main", false, false).expect("switch main");
+    conflict_repo.write("shared.txt", "from main\n");
+    conflict_repo.git(&["add", "shared.txt"]);
+    conflict_repo.git(&["commit", "-m", "main"]);
+
+    let merge_err = branch_ops::merge_branch(conflict_repo.path(), "side", false)
+        .expect_err("expected merge conflict");
+    assert!(
+        matches!(merge_err, GitError::Conflict { count: 1, .. }),
+        "got {merge_err:?}"
+    );
+
+    let commit_err = commit_ops::create_commit(
+        conflict_repo.path(),
+        &CommitRequest {
+            summary: "should fail".to_string(),
+            description: String::new(),
+            co_authors: Vec::new(),
+            amend: false,
+            files: Vec::new(),
+        },
+    )
+    .expect_err("commit during conflict must fail");
+    assert!(
+        matches!(commit_err, GitError::Conflict { count: 1, .. }),
+        "expected Conflict(1), got {commit_err:?}"
+    );
+
+    let unborn = TempRepo::new("commit-unborn-restore");
+    unborn.write("staged.txt", "keep staged\n");
+    unborn.git(&["add", "staged.txt"]);
+    unborn.write("other.txt", "other\n");
+
+    let err = commit_ops::create_commit(
+        unborn.path(),
+        &CommitRequest {
+            summary: "   ".to_string(),
+            description: String::new(),
+            co_authors: Vec::new(),
+            amend: false,
+            files: vec![make_file_change("other.txt", FileStatusKind::Untracked)],
+        },
+    )
+    .expect_err("blank summary commit must fail");
+    assert!(
+        matches!(err, GitError::CommandFailed { .. }),
+        "expected CommandFailed, got {err:?}"
+    );
+
+    assert_eq!(
+        unborn.git(&["diff", "--cached", "--name-only"]),
+        "staged.txt"
+    );
+    let st = status::read_status(unborn.path()).expect("read status after failed unborn commit");
+    assert!(st.is_unborn);
+    let staged = st
+        .files
+        .iter()
+        .find(|f| f.path == "staged.txt")
+        .expect("staged.txt present");
+    assert_eq!(staged.staged_status, Some('A'));
+}
+
+#[test]
+fn history_short_sha_search_respects_branch_scope_and_origin_url_trims() {
+    let repo = TempRepo::new("history-sha-scope");
+    repo.write("base.txt", "base\n");
+    repo.git(&["add", "base.txt"]);
+    repo.git(&["commit", "-m", "base commit"]);
+
+    branch_ops::create_branch(repo.path(), "other", None).expect("create other branch");
+    repo.write("other.txt", "only on other\n");
+    repo.git(&["add", "other.txt"]);
+    repo.git(&["commit", "-m", "other branch commit"]);
+    let other_sha = repo.git(&["rev-parse", "HEAD"]);
+    let short_sha = repo.git(&["rev-parse", "--short", "HEAD"]);
+
+    branch_ops::switch_branch(repo.path(), "main", false, false).expect("switch back to main");
+
+    let on_main = history::read_commits_with_options(
+        repo.path(),
+        None,
+        0,
+        10,
+        Some(short_sha.as_str()),
+        false,
+    )
+    .expect("search short sha on main");
+    assert!(
+        on_main.is_empty(),
+        "expected empty on main, got {on_main:?}"
+    );
+
+    let on_other = history::read_commits_with_options(
+        repo.path(),
+        Some("other"),
+        0,
+        10,
+        Some(short_sha.as_str()),
+        false,
+    )
+    .expect("search short sha on other");
+    assert_eq!(on_other.len(), 1);
+    assert_eq!(on_other[0].sha, other_sha);
+
+    let on_all = history::read_commits_with_options(
+        repo.path(),
+        None,
+        0,
+        10,
+        Some(short_sha.as_str()),
+        true,
+    )
+    .expect("search short sha across all branches");
+    assert_eq!(on_all.len(), 1);
+    assert_eq!(on_all[0].sha, other_sha);
+
+    remote_ops::set_origin_url(repo.path(), "  https://github.com/org/first.git \t\n")
+        .expect("set initial origin url");
+    assert_eq!(
+        remote_ops::get_origin_url(repo.path()).as_deref(),
+        Some("https://github.com/org/first.git")
+    );
+
+    remote_ops::set_origin_url(repo.path(), "\n  https://github.com/org/second.git  ")
+        .expect("update origin url");
+    assert_eq!(
+        remote_ops::get_origin_url(repo.path()).as_deref(),
+        Some("https://github.com/org/second.git")
+    );
 }

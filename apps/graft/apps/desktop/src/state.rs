@@ -46,11 +46,29 @@ pub fn copy_to_clipboard(text: &str) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_external_url(url: &str) {
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(url).spawn();
+    let url = url.trim();
+    let has_http_scheme = url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+    if url.is_empty() || url.chars().any(char::is_control) || !has_http_scheme {
+        return;
+    }
     #[cfg(target_os = "windows")]
-    let res = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    if url.contains('"') || url.chars().any(char::is_whitespace) {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open")
+        .arg("--")
+        .arg(url)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let res = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
         .spawn();
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let res = std::process::Command::new("xdg-open").arg(url).spawn();
@@ -984,6 +1002,7 @@ pub struct AppState {
     pub diff_revision: u64,
     pub force_large_paths: BTreeSet<String>,
     pub diff_options_open: bool,
+    pub commit_in_flight: bool,
     pub undo_in_flight: bool,
     pub stash_in_flight: bool,
     pub history_search_active: Option<String>,
@@ -1044,6 +1063,7 @@ pub struct AppState {
     pub repo_gitignore_cache: String,
     pub repo_user_name_cache: String,
     pub repo_user_email_cache: String,
+    pub repo_settings_loaded: bool,
 
     // Background worker channels
     pub bg_tx: Option<Sender<BgRequest>>,
@@ -1057,6 +1077,15 @@ pub struct AppState {
     pub pending_working_diff_seq: Cell<u64>,
     pub pending_commit_diff_seq: Cell<u64>,
     pub pending_stash_diff_seq: Cell<u64>,
+    pub pending_conflict_preview_seq: Cell<u64>,
+    pub pending_search_seq: Cell<u64>,
+    pub pending_more_commits_seq: Cell<u64>,
+    pub pending_compare_seq: Cell<u64>,
+    pub pending_merge_preview_seq: Cell<u64>,
+    pub pending_commit_details_seq: Cell<u64>,
+    pub pending_undo_seq: Cell<u64>,
+    pub pending_stash_seq: Cell<u64>,
+    pub pending_commit_msg_seq: Cell<u64>,
     pub status_revision: u64,
     pub history_revision: u64,
 
@@ -1094,6 +1123,7 @@ pub struct AppState {
     pub opencode_models_error: Option<String>,
     pub model_filter: TextEdit,
     pub generating_commit_message: bool,
+    pub commit_msg_snapshot: Option<(String, String)>,
 }
 
 impl Default for AppState {
@@ -1136,6 +1166,7 @@ impl AppState {
             diff_revision: 1,
             force_large_paths: BTreeSet::new(),
             diff_options_open: false,
+            commit_in_flight: false,
             undo_in_flight: false,
             stash_in_flight: false,
             history_search_active: None,
@@ -1188,6 +1219,7 @@ impl AppState {
             repo_gitignore_cache: String::new(),
             repo_user_name_cache: String::new(),
             repo_user_email_cache: String::new(),
+            repo_settings_loaded: false,
             bg_tx: None,
             bg_rx: None,
             fixture_mode: false,
@@ -1197,6 +1229,15 @@ impl AppState {
             pending_working_diff_seq: Cell::new(0),
             pending_commit_diff_seq: Cell::new(0),
             pending_stash_diff_seq: Cell::new(0),
+            pending_conflict_preview_seq: Cell::new(0),
+            pending_search_seq: Cell::new(0),
+            pending_more_commits_seq: Cell::new(0),
+            pending_compare_seq: Cell::new(0),
+            pending_merge_preview_seq: Cell::new(0),
+            pending_commit_details_seq: Cell::new(0),
+            pending_undo_seq: Cell::new(0),
+            pending_stash_seq: Cell::new(0),
+            pending_commit_msg_seq: Cell::new(0),
             status_revision: 1,
             history_revision: 1,
             remotes: Vec::new(),
@@ -1230,6 +1271,7 @@ impl AppState {
             opencode_models_error: None,
             model_filter: TextEdit::new(""),
             generating_commit_message: false,
+            commit_msg_snapshot: None,
         }
     }
 
@@ -1304,24 +1346,55 @@ impl AppState {
     }
 
     pub fn send_bg(&self, cmd: BgCommand) {
-        let _ = self.send_bg_tracked(cmd);
+        let _ = self.try_send_bg(cmd);
     }
 
     /// Send a command tagged with the current `repo_generation` and a fresh monotonic sequence id.
+    /// Returns `0` when the worker channel is absent or closed (preserving the `u64` return type
+    /// for existing callers that assign directly into `pending_*_diff_seq`).
     pub fn send_bg_tracked(&self, cmd: BgCommand) -> u64 {
+        self.try_send_bg(cmd).unwrap_or(0)
+    }
+
+    /// Send a command tagged with the current `repo_generation` and a fresh monotonic sequence id,
+    /// returning `Some(seq)` only when queued successfully and storing `seq` for commands whose
+    /// replies are checked for staleness.
+    pub fn try_send_bg(&self, cmd: BgCommand) -> Option<u64> {
+        let tx = self.bg_tx.as_ref()?;
         let seq = self.next_request_seq.get();
         self.next_request_seq.set(seq.wrapping_add(1).max(1));
-        if let Some(tx) = &self.bg_tx {
-            let req = BgRequest {
-                generation: self.repo_generation,
-                seq,
-                cmd,
-            };
-            if let Err(err) = tx.send(req) {
-                tracing::warn!(%err, "worker channel closed");
+        let tracked_slot = match &cmd {
+            BgCommand::LoadWorkingDiff { .. } => Some(&self.pending_working_diff_seq),
+            BgCommand::LoadCommitFileDiff { .. } => Some(&self.pending_commit_diff_seq),
+            BgCommand::LoadStashFileDiff { .. } => Some(&self.pending_stash_diff_seq),
+            BgCommand::LoadConflictPreview { .. } => Some(&self.pending_conflict_preview_seq),
+            BgCommand::SearchCommits { .. } => Some(&self.pending_search_seq),
+            BgCommand::LoadMoreCommits { .. } => Some(&self.pending_more_commits_seq),
+            BgCommand::CompareBranch { .. } => Some(&self.pending_compare_seq),
+            BgCommand::PreviewMerge { .. } | BgCommand::PreviewRebase { .. } => {
+                Some(&self.pending_merge_preview_seq)
             }
+            BgCommand::LoadCommitDetails { .. } => Some(&self.pending_commit_details_seq),
+            BgCommand::UndoLastCommit { .. } => Some(&self.pending_undo_seq),
+            BgCommand::StashAll { .. }
+            | BgCommand::RestoreStash { .. }
+            | BgCommand::DropStash { .. } => Some(&self.pending_stash_seq),
+            BgCommand::GenerateCommitMessage { .. } => Some(&self.pending_commit_msg_seq),
+            _ => None,
+        };
+        let req = BgRequest {
+            generation: self.repo_generation,
+            seq,
+            cmd,
+        };
+        if let Err(err) = tx.send(req) {
+            tracing::warn!(%err, "worker channel closed");
+            return None;
         }
-        seq
+        if let Some(slot) = tracked_slot {
+            slot.set(seq);
+        }
+        Some(seq)
     }
 
     /// Queue `text` for Rune's native non-blocking clipboard (`tx.copy`) on the next poll
@@ -1337,6 +1410,10 @@ impl AppState {
     /// Open a target file or repository using the selected editor (and shell for TUI editors).
     pub fn open_path_in_editor(&mut self, target: &std::path::Path) {
         let Some(editor) = self.selected_editor().cloned() else {
+            self.push_toast(
+                "No external editor configured. Choose one in Preferences → Integrations.",
+                true,
+            );
             return;
         };
         let shell = self.selected_shell().cloned();
@@ -1386,6 +1463,7 @@ impl AppState {
 
     pub fn save_prefs(&self) {
         if !self.fixture_mode
+            && self.bootstrapped
             && let Err(err) = persist::save_store(&self.store)
         {
             tracing::warn!(%err, "failed to save store");
@@ -1424,24 +1502,40 @@ impl AppState {
             self.context_menu = None;
             return true;
         }
-        if self.diff_options_open {
-            self.diff_options_open = false;
-            return true;
-        }
-        if self.diff_search_open && self.dialog == Dialog::None {
-            self.diff_search_open = false;
-            return true;
-        }
         if self.dialog != Dialog::None {
-            self.dialog = Dialog::None;
+            let prev = std::mem::replace(&mut self.dialog, Dialog::None);
             self.merge_preview = None;
+            self.pending_discard_selection = None;
+            self.conflict_preview_path = None;
+            self.conflict_preview_text.clear();
+            if matches!(prev, Dialog::Preferences { .. }) {
+                self.modal_textarea.clear();
+                self.modal_field_3.clear();
+            }
             return true;
         }
         if self.foldout != Foldout::None {
             self.foldout = Foldout::None;
             return true;
         }
+        if self.diff_options_open {
+            self.diff_options_open = false;
+            return true;
+        }
+        if self.diff_search_open {
+            self.diff_search_open = false;
+            return true;
+        }
         false
+    }
+
+    pub fn open_preferences(&mut self, tab: SettingsTab) {
+        self.foldout = Foldout::None;
+        if tab == SettingsTab::Accounts {
+            self.modal_field_3.clear();
+            self.modal_textarea.clear();
+        }
+        self.dialog = Dialog::Preferences { tab };
     }
 
     pub fn select_repository(&mut self, repo_id: RepoId) {
@@ -1462,6 +1556,10 @@ impl AppState {
     pub fn reset_repo_scoped_state(&mut self) {
         self.repo_generation = self.repo_generation.wrapping_add(1);
         self.foldout = Foldout::None;
+        self.dialog = Dialog::None;
+        self.context_menu = None;
+        self.drag = DragState::None;
+        self.progress = None;
         self.status = WorkingTreeStatus::default();
         self.branches.clear();
         self.worktrees.clear();
@@ -1471,6 +1569,7 @@ impl AppState {
         self.active_change_path = None;
         self.active_diff = None;
         self.diff_context_lines = 3;
+        self.diff_options_open = false;
         self.diff_revision = self.diff_revision.wrapping_add(1);
         self.force_large_paths.clear();
         self.selected_commit_shas.clear();
@@ -1479,7 +1578,11 @@ impl AppState {
         self.commit_file_diff = None;
         self.viewing_stash = false;
         self.active_stash_file = None;
+        self.commit_summary.clear();
+        self.commit_description.clear();
+        self.co_authors.clear();
         self.undo_commit = None;
+        self.commit_in_flight = false;
         self.undo_in_flight = false;
         self.stash_in_flight = false;
         self.amend_mode = false;
@@ -1491,6 +1594,19 @@ impl AppState {
         self.history_search_active = None;
         self.banner = Banner::None;
         self.last_auto_fetch_secs = self.clock_secs;
+        self.repo_gitignore_cache.clear();
+        self.repo_user_name_cache.clear();
+        self.repo_user_email_cache.clear();
+        self.repo_settings_loaded = false;
+        self.pending_conflict_preview_seq.set(0);
+        self.pending_search_seq.set(0);
+        self.pending_more_commits_seq.set(0);
+        self.pending_compare_seq.set(0);
+        self.pending_merge_preview_seq.set(0);
+        self.pending_commit_details_seq.set(0);
+        self.pending_undo_seq.set(0);
+        self.pending_stash_seq.set(0);
+        self.pending_commit_msg_seq.set(0);
         self.remotes.clear();
         self.commit_graph.clear();
         self.has_more_commits = false;
@@ -1502,9 +1618,11 @@ impl AppState {
         self.conflict_preview_text.clear();
         self.commit_error = None;
         self.generating_commit_message = false;
+        self.commit_msg_snapshot = None;
         self.active_stash_index = 0;
         self.diff_context_by_file.clear();
         self.diff_search_open = false;
+        self.diff_search.clear();
         self.diff_search_match_index = 0;
         self.collapsed_changes_dirs.clear();
         self.collapsed_history_dirs.clear();
@@ -1563,29 +1681,26 @@ impl AppState {
 
     /// Find an authenticated Origin account whose endpoint matches `host` (never returns GitHub).
     pub fn account_for_origin(&self, host: &str) -> Option<&GitAccount> {
-        let h_low = host.to_ascii_lowercase();
-        self.store
-            .accounts
-            .iter()
-            .find(|a| a.is_origin() && a.endpoint.to_ascii_lowercase().contains(&h_low))
-            .or_else(|| self.store.accounts.iter().find(|a| a.is_origin()))
+        let target = extract_host(host)?;
+        self.store.accounts.iter().find(|a| {
+            a.is_origin() && extract_host(&a.endpoint).as_deref() == Some(target.as_str())
+        })
     }
 
     /// Find an authenticated GitHub account whose endpoint matches `enterprise_host` (or GitHub.com).
     pub fn account_for_host(&self, enterprise_host: Option<&str>) -> Option<&GitAccount> {
         if let Some(h) = enterprise_host {
-            let h_low = h.to_ascii_lowercase();
+            let target = extract_host(h)?;
             self.store.accounts.iter().find(|a| {
                 !a.is_origin()
                     && a.is_enterprise
-                    && a.endpoint.to_ascii_lowercase().contains(&h_low)
+                    && extract_host(&a.endpoint).as_deref() == Some(target.as_str())
             })
         } else {
             self.store
                 .accounts
                 .iter()
                 .find(|a| !a.is_origin() && !a.is_enterprise)
-                .or_else(|| self.store.accounts.iter().find(|a| !a.is_origin()))
         }
     }
 
@@ -1597,6 +1712,8 @@ impl AppState {
     }
 
     pub fn select_change_file(&mut self, path: String) {
+        let switched =
+            self.viewing_stash || self.active_change_path.as_deref() != Some(path.as_str());
         self.viewing_stash = false;
         self.active_change_path = Some(path.clone());
         self.selected_change_paths.clear();
@@ -1605,6 +1722,11 @@ impl AppState {
         self.diff_search_match_index = 0;
         if self.fixture_mode {
             return;
+        }
+        if switched {
+            self.active_stash_file = None;
+            self.active_diff = None;
+            self.diff_revision = self.diff_revision.wrapping_add(1);
         }
         if let (Some(repo_path), Some(file)) = (
             self.active_repo_path(),
@@ -1623,6 +1745,7 @@ impl AppState {
     }
 
     pub fn select_commit(&mut self, sha: String, additive: bool, range_extend: bool) {
+        let prev = self.selected_commit_shas.clone();
         if range_extend && !self.selected_commit_shas.is_empty() {
             if let (Some(first), Some(target)) = (
                 self.commits
@@ -1653,6 +1776,11 @@ impl AppState {
         }
         if self.fixture_mode {
             return;
+        }
+        if self.selected_commit_shas != prev {
+            self.commit_details = None;
+            self.active_commit_file = None;
+            self.commit_file_diff = None;
         }
         if let Some(repo_path) = self.active_repo_path() {
             let selected: Vec<Commit> = self
@@ -1685,7 +1813,7 @@ impl AppState {
     }
 
     pub fn trigger_commit(&mut self) {
-        if !self.can_commit() {
+        if self.commit_in_flight || !self.can_commit() {
             return;
         }
         let Some(repo_path) = self.active_repo_path() else {
@@ -1709,12 +1837,18 @@ impl AppState {
             });
             self.commit_summary.clear();
             self.commit_description.clear();
+            self.co_authors.clear();
             self.amend_mode = false;
             self.push_toast("Committed changes", false);
             return;
         }
         self.commit_error = None;
-        self.send_bg(BgCommand::CreateCommit { repo_path, req });
+        if self
+            .try_send_bg(BgCommand::CreateCommit { repo_path, req })
+            .is_some()
+        {
+            self.commit_in_flight = true;
+        }
     }
 
     pub fn execute_context_action(&mut self, action: ContextMenuAction) {
@@ -1792,27 +1926,36 @@ impl AppState {
                 self.status_revision = self.status_revision.wrapping_add(1);
             }
             ContextMenuAction::AmendCommit => {
-                if let Some(first) = self.commits.first().cloned() {
+                let head_msg = self.status.head_sha.as_deref().and_then(|head| {
+                    self.commits
+                        .iter()
+                        .find(|c| c.sha == head)
+                        .map(|c| (c.summary.clone(), c.body.clone()))
+                        .or_else(|| {
+                            self.undo_commit
+                                .as_ref()
+                                .filter(|u| u.sha == head)
+                                .map(|u| (u.summary.clone(), u.body.clone()))
+                        })
+                });
+                if let Some((summary, body)) = head_msg {
                     self.set_tab(SidebarTab::Changes);
                     self.amend_mode = true;
-                    self.commit_summary.replace_text(first.summary);
-                    self.commit_description.replace_text(first.body);
+                    self.commit_error = None;
+                    self.commit_summary.replace_text(summary);
+                    self.commit_description.replace_text(body);
                 }
             }
             ContextMenuAction::UndoCommit => {
                 if self.undo_in_flight || self.progress.is_some() {
                     return;
                 }
-                if let Some(p) = repo_path {
+                if let Some(p) = repo_path
+                    && self
+                        .try_send_bg(BgCommand::UndoLastCommit { repo_path: p })
+                        .is_some()
+                {
                     self.undo_in_flight = true;
-                    if let Some(info) = self.undo_commit.take()
-                        && self.commit_summary.text.trim().is_empty()
-                    {
-                        self.commit_summary.replace_text(info.summary);
-                        self.commit_description.replace_text(info.body);
-                        self.co_authors = info.co_authors;
-                    }
-                    self.send_bg(BgCommand::UndoLastCommit { repo_path: p });
                 }
             }
             ContextMenuAction::RevertCommit(sha) => {
@@ -1843,13 +1986,15 @@ impl AppState {
             }
             ContextMenuAction::SquashSelectedCommits => {
                 if self.selected_commit_shas.len() >= 2 {
-                    let target = self
-                        .selected_commit_shas
-                        .last()
-                        .cloned()
-                        .unwrap_or_default();
-                    let sources =
-                        self.selected_commit_shas[..self.selected_commit_shas.len() - 1].to_vec();
+                    let mut ordered = self.selected_commit_shas.clone();
+                    ordered.sort_by_key(|sha| {
+                        self.commits
+                            .iter()
+                            .position(|c| &c.sha == sha)
+                            .unwrap_or(usize::MAX)
+                    });
+                    let target = ordered.last().cloned().unwrap_or_default();
+                    let sources = ordered[..ordered.len() - 1].to_vec();
                     let combined = self
                         .commits
                         .iter()
@@ -2040,16 +2185,24 @@ impl AppState {
                         return;
                     }
                     self.store.repositories.retain(|r| r.id != id);
-                    if self.store.selected_repo_id.as_ref() == Some(&id) {
+                    let removed_selected = self.store.selected_repo_id.as_ref() == Some(&id);
+                    if removed_selected {
                         self.store.selected_repo_id =
                             self.store.repositories.first().map(|r| r.id.clone());
+                        self.active_worktree_path = None;
                         self.reset_repo_scoped_state();
                     }
                     self.save_prefs();
-                    self.request_refresh();
+                    if removed_selected {
+                        self.request_refresh();
+                        self.request_github_metadata();
+                    }
                 }
             }
             ContextMenuAction::DiscardSelectedLines => {
+                if self.viewing_stash {
+                    return;
+                }
                 if let (Some(p), Some(path)) = (repo_path, self.active_change_path.clone())
                     && let Some(file) = self.status.files.iter().find(|f| f.path == path).cloned()
                 {
@@ -2062,6 +2215,7 @@ impl AppState {
                         LineSelection::All => self
                             .active_diff
                             .as_ref()
+                            .filter(|d| d.path == path)
                             .map(|d| d.diffable_line_indices().len())
                             .unwrap_or(1),
                         LineSelection::None => 0,
@@ -2131,43 +2285,67 @@ impl AppState {
                 };
             }
             ContextMenuAction::FetchOrigin => {
-                if let Some(p) = repo_path {
+                if self.progress.is_some() {
+                    return;
+                }
+                if let Some(p) = repo_path
+                    && self
+                        .try_send_bg(BgCommand::Fetch { repo_path: p })
+                        .is_some()
+                {
                     self.progress = Some(GitProgress {
                         title: "Fetching origin…".into(),
                         description: String::new(),
                         fraction: None,
                     });
-                    self.send_bg(BgCommand::Fetch { repo_path: p });
                 }
             }
             ContextMenuAction::PullOrigin => {
-                if let Some(p) = repo_path {
+                if self.progress.is_some() {
+                    return;
+                }
+                if let Some(p) = repo_path
+                    && self
+                        .try_send_bg(BgCommand::Pull {
+                            repo_path: p,
+                            rebase: false,
+                        })
+                        .is_some()
+                {
                     self.progress = Some(GitProgress {
                         title: "Pulling origin…".into(),
                         description: String::new(),
                         fraction: None,
                     });
-                    self.send_bg(BgCommand::Pull {
-                        repo_path: p,
-                        rebase: false,
-                    });
                 }
             }
             ContextMenuAction::PullRebaseOrigin => {
-                if let Some(p) = repo_path {
+                if self.progress.is_some() {
+                    return;
+                }
+                if let Some(p) = repo_path
+                    && self
+                        .try_send_bg(BgCommand::Pull {
+                            repo_path: p,
+                            rebase: true,
+                        })
+                        .is_some()
+                {
                     self.progress = Some(GitProgress {
                         title: "Pulling (rebase)…".into(),
                         description: String::new(),
                         fraction: None,
                     });
-                    self.send_bg(BgCommand::Pull {
-                        repo_path: p,
-                        rebase: true,
-                    });
                 }
             }
             ContextMenuAction::ForcePushOrigin => {
-                let b = self.current_branch_name().to_string();
+                let Some(b) = (!self.status.is_detached)
+                    .then(|| self.status.current_branch.clone())
+                    .flatten()
+                else {
+                    self.push_toast("Cannot force push from a detached HEAD.", true);
+                    return;
+                };
                 self.dialog = Dialog::ForcePushConfirm { branch: b };
             }
             ContextMenuAction::ViewRepoOnGitHub => {
@@ -2389,11 +2567,17 @@ impl AppState {
         if self.fixture_mode || self.loading_opencode_models {
             return;
         }
-        self.loading_opencode_models = true;
         self.opencode_models_error = None;
-        self.send_bg(BgCommand::FetchOpenCodeModels {
-            repo_path: self.active_repo_path(),
-        });
+        if self
+            .try_send_bg(BgCommand::FetchOpenCodeModels {
+                repo_path: self.active_repo_path(),
+            })
+            .is_some()
+        {
+            self.loading_opencode_models = true;
+        } else {
+            self.push_toast("Background worker is unavailable.", true);
+        }
     }
 
     /// Request a stateless, read-only commit message from OpenCode for the currently selected files/lines.
@@ -2419,13 +2603,24 @@ impl AppState {
         } else {
             self.store.prefs.opencode_model.clone()
         };
-        self.generating_commit_message = true;
-        self.send_bg(BgCommand::GenerateCommitMessage {
-            repo_path,
-            files: self.status.files.clone(),
-            branch: self.current_branch_name().to_string(),
-            model,
-        });
+        let snapshot = (
+            self.commit_summary.text.clone(),
+            self.commit_description.text.clone(),
+        );
+        if self
+            .try_send_bg(BgCommand::GenerateCommitMessage {
+                repo_path,
+                files: self.status.files.clone(),
+                branch: self.current_branch_name().to_string(),
+                model,
+            })
+            .is_some()
+        {
+            self.commit_msg_snapshot = Some(snapshot);
+            self.generating_commit_message = true;
+        } else {
+            self.push_toast("Background worker is unavailable.", true);
+        }
     }
 
     /// Open the global `⌘K` Command Palette (or toggle it closed if already open).
@@ -2455,6 +2650,7 @@ impl AppState {
         self.store.prefs.git_user_email = "alex@example.com".into();
         self.repo_user_name_cache = "Alex Chen".into();
         self.repo_user_email_cache = "alex@example.com".into();
+        self.repo_settings_loaded = true;
         self.store.accounts = vec![
             GitAccount {
                 id: "1".into(),
@@ -3148,4 +3344,29 @@ so modified tokens highlight smoothly inside syntax-colored lines."
         self.commit_summary
             .replace_text("Wire interactive partial line staging in gutter");
     }
+}
+
+/// Extract a lowercase hostname from a URL or bare host (stripping scheme, userinfo,
+/// path/query/fragment, and optional `:port`), returning `None` if empty.
+fn extract_host(url_or_host: &str) -> Option<String> {
+    let trimmed = url_or_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = match trimmed.split_once("://") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host.trim();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }

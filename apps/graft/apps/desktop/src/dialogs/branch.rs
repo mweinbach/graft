@@ -7,7 +7,7 @@ use rune::{Color, Cursor, El, ScrollSpec, col, el, icon, row, text};
 
 use super::{
     cancel_button, checkbox_row, commit_label, dialog_body, dialog_card, dialog_footer,
-    dialog_subtitle, form_field, hint_text, path_field, radio_row, search_box,
+    dialog_subtitle, dismiss_dialog, form_field, hint_text, path_field, radio_row, search_box,
 };
 use crate::icons;
 use crate::state::{AppState, BgCommand, Dialog, MergeDialogMode};
@@ -45,7 +45,23 @@ pub(super) fn create_branch(
         .map(|r| r.default_branch.clone())
         .unwrap_or_else(|| s.store.prefs.default_branch_name.clone());
     let current = s.current_branch_name().to_string();
+    let raw = s.modal_field_1.text.trim();
     let preview = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
+    let validation_error = if raw.is_empty() {
+        None
+    } else if preview.is_empty() {
+        Some("Branch name cannot be empty.".to_string())
+    } else if let Err(err) = git_exec::validate_ref_name(&preview) {
+        Some(err.to_string())
+    } else if s
+        .branches
+        .iter()
+        .any(|b| b.kind == BranchKind::Local && b.name == preview)
+    {
+        Some(format!("A branch named '{preview}' already exists."))
+    } else {
+        None
+    };
 
     let start_point = from_commit.map(str::to_string).or_else(|| {
         let branch = if use_default_branch {
@@ -57,10 +73,11 @@ pub(super) fn create_branch(
             .branches
             .iter()
             .any(|b| b.kind == BranchKind::Local && &b.name == branch);
-        (!s.status.is_detached && !s.status.is_unborn && exists).then(|| branch.clone())
+        (!s.status.is_unborn && exists && (use_default_branch || !s.status.is_detached))
+            .then(|| branch.clone())
     });
     let submit_start_point = start_point.clone();
-    let enabled = !preview.is_empty();
+    let enabled = !preview.is_empty() && validation_error.is_none();
 
     let mut body = dialog_body().child(form_field(
         t,
@@ -73,7 +90,12 @@ pub(super) fn create_branch(
             |s: &mut AppState| &mut s.modal_field_1,
             move |s: &mut AppState| {
                 let name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
-                if name.is_empty() {
+                if name.is_empty()
+                    || git_exec::validate_ref_name(&name).is_err()
+                    || s.branches
+                        .iter()
+                        .any(|b| b.kind == BranchKind::Local && b.name == name)
+                {
                     return;
                 }
                 let Some(repo_path) = s.active_repo_path() else {
@@ -88,12 +110,16 @@ pub(super) fn create_branch(
             },
         ),
     ));
-    if !s.modal_field_1.text.trim().is_empty() {
-        body = body.child(
-            text(preview.clone())
-                .font(FONT_MONO_SM)
-                .color(t.text_secondary),
-        );
+    if !raw.is_empty() {
+        if let Some(err) = &validation_error {
+            body = body.child(text(err.clone()).font(FONT_SM).color(t.danger).wrap());
+        } else {
+            body = body.child(
+                text(preview.clone())
+                    .font(FONT_MONO_SM)
+                    .color(t.text_secondary),
+            );
+        }
     }
     body = body.child(text("Branch from").font(FONT_UI_SEMIBOLD).color(t.text));
     if let Some(sha) = from_commit {
@@ -155,7 +181,12 @@ pub(super) fn create_branch(
                     enabled,
                     move |s: &mut AppState, _| {
                         let name = branch_ops::sanitize_branch_name(&s.modal_field_1.text);
-                        if name.is_empty() {
+                        if name.is_empty()
+                            || git_exec::validate_ref_name(&name).is_err()
+                            || s.branches
+                                .iter()
+                                .any(|b| b.kind == BranchKind::Local && b.name == name)
+                        {
                             return;
                         }
                         let Some(repo_path) = s.active_repo_path() else {
@@ -284,20 +315,8 @@ pub(super) fn delete_branch(
 ) -> El {
     let subtitle = format!("The branch {branch_name} will be deleted.");
     let remote_name = upstream_remote_name(s, branch_name);
-    let remote_toggle = move |s: &mut AppState| {
-        if let Dialog::DeleteBranch {
-            branch_name,
-            delete_remote,
-            force,
-        } = s.dialog.clone()
-        {
-            s.dialog = Dialog::DeleteBranch {
-                branch_name,
-                delete_remote: !delete_remote,
-                force,
-            };
-        }
-    };
+    let can_delete_remote = remote_name.is_some();
+    let effective_delete_remote = delete_remote && can_delete_remote;
     let force_toggle = move |s: &mut AppState| {
         if let Dialog::DeleteBranch {
             branch_name,
@@ -312,25 +331,37 @@ pub(super) fn delete_branch(
             };
         }
     };
-    let mut body = dialog_body()
-        .child(dialog_subtitle(t, subtitle.as_str()))
-        .child(checkbox_row(
+    let mut body = dialog_body().child(dialog_subtitle(t, subtitle.as_str()));
+    if let Some(remote) = &remote_name {
+        let remote_toggle = move |s: &mut AppState| {
+            if let Dialog::DeleteBranch {
+                branch_name,
+                delete_remote,
+                force,
+            } = s.dialog.clone()
+            {
+                s.dialog = Dialog::DeleteBranch {
+                    branch_name,
+                    delete_remote: !delete_remote,
+                    force,
+                };
+            }
+        };
+        body = body.child(checkbox_row(
             t,
             "delete-branch-remote",
-            match &remote_name {
-                Some(remote) => format!("Delete this branch from {remote} as well"),
-                None => "Delete this branch from the remote as well".to_string(),
-            },
-            delete_remote,
+            format!("Delete this branch from {remote} as well"),
+            effective_delete_remote,
             remote_toggle,
-        ))
-        .child(checkbox_row(
-            t,
-            "delete-branch-force",
-            "Force delete (even if unmerged commits would be lost)",
-            force,
-            force_toggle,
         ));
+    }
+    body = body.child(checkbox_row(
+        t,
+        "delete-branch-force",
+        "Force delete (even if unmerged commits would be lost)",
+        force,
+        force_toggle,
+    ));
     if force {
         body = body.child(
             text("Unmerged commits on this branch may become unreachable.")
@@ -357,7 +388,7 @@ pub(super) fn delete_branch(
                                 repo_path,
                                 name: branch.clone(),
                                 force,
-                                delete_remote,
+                                delete_remote: effective_delete_remote,
                             });
                         }
                         s.dialog = Dialog::None;
@@ -476,7 +507,10 @@ pub(super) fn merge_or_rebase(
         let is_remote = branch.kind == BranchKind::Remote;
         let on = selected_branch == Some(name.as_str());
         let mut item = row()
-            .key(format!("merge-branch-{name}"))
+            .key(format!(
+                "merge-branch-{}-{name}",
+                if is_remote { "remote" } else { "local" }
+            ))
             .w_full()
             .h(30.0)
             .px(8.0)
@@ -851,10 +885,14 @@ pub(super) fn cherry_pick(
     shas: &[String],
     target_branch: Option<&str>,
 ) -> El {
-    let current = s.current_branch_name().to_string();
     let selected = target_branch
         .map(str::to_string)
-        .unwrap_or_else(|| current.clone());
+        .or_else(|| s.status.current_branch.clone())
+        .unwrap_or_default();
+    let can_pick = !shas.is_empty()
+        && s.branches
+            .iter()
+            .any(|b| b.kind == BranchKind::Local && b.name == selected);
     let mut commits = col()
         .w_full()
         .max_h(150.0)
@@ -969,8 +1007,11 @@ pub(super) fn cherry_pick(
                     t,
                     "cherry-confirm",
                     "Cherry-Pick",
-                    true,
+                    can_pick,
                     move |s: &mut AppState, _| {
+                        if !can_pick {
+                            return;
+                        }
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
@@ -1007,6 +1048,7 @@ pub(super) fn create_worktree(
             create_new_branch,
         } = s.dialog.clone()
         {
+            s.modal_field_2.clear();
             s.dialog = Dialog::CreateWorktree {
                 repo_id,
                 create_new_branch: !create_new_branch,
@@ -1019,7 +1061,15 @@ pub(super) fn create_worktree(
     } else {
         s.modal_field_2.text.trim().to_string()
     };
-    let folder = branch_ops::sanitize_branch_name(&branch_name);
+    let branch_error = if branch_name.is_empty() {
+        None
+    } else {
+        git_exec::validate_ref_name(&branch_name)
+            .err()
+            .map(|err| err.to_string())
+    };
+    let can_create = !branch_name.is_empty() && branch_error.is_none();
+    let folder = branch_ops::sanitize_branch_name(&branch_name).replace('/', "-");
     let path_placeholder = repo_path
         .as_ref()
         .and_then(|p| {
@@ -1048,41 +1098,46 @@ pub(super) fn create_worktree(
             new_toggle,
         ));
     if create_new_branch {
-        body = body
-            .child(form_field(
+        body = body.child(form_field(
+            t,
+            "Branch name",
+            theme::input_box(
                 t,
-                "Branch name",
-                theme::input_box(
-                    t,
-                    "worktree-branch",
-                    &s.modal_field_1,
-                    "branch-name",
-                    |s: &mut AppState| &mut s.modal_field_1,
-                ),
-            ))
-            .child(form_field(
+                "worktree-new-branch-name",
+                &s.modal_field_1,
+                "branch-name",
+                |s: &mut AppState| &mut s.modal_field_1,
+            ),
+        ));
+        if let Some(err) = &branch_error {
+            body = body.child(text(err.clone()).font(FONT_SM).color(t.danger).wrap());
+        }
+        body = body.child(form_field(
+            t,
+            "Start point",
+            theme::input_box(
                 t,
-                "Start point",
-                theme::input_box(
-                    t,
-                    "worktree-start",
-                    &s.modal_field_2,
-                    if selected_repo { current.as_str() } else { "" },
-                    |s: &mut AppState| &mut s.modal_field_2,
-                ),
-            ));
+                "worktree-start",
+                &s.modal_field_2,
+                if selected_repo { current.as_str() } else { "" },
+                |s: &mut AppState| &mut s.modal_field_2,
+            ),
+        ));
     } else {
         body = body.child(form_field(
             t,
             "Branch",
             theme::input_box(
                 t,
-                "worktree-branch",
+                "worktree-existing-branch",
                 &s.modal_field_2,
                 "branch",
                 |s: &mut AppState| &mut s.modal_field_2,
             ),
         ));
+        if let Some(err) = &branch_error {
+            body = body.child(text(err.clone()).font(FONT_SM).color(t.danger).wrap());
+        }
     }
     body = body.child(path_field(
         t,
@@ -1103,7 +1158,7 @@ pub(super) fn create_worktree(
                     t,
                     "worktree-confirm",
                     "Create Worktree",
-                    !branch_name.is_empty(),
+                    can_create,
                     move |s: &mut AppState, _| {
                         let Some(repo_path) = repo_path.clone() else {
                             return;
@@ -1113,7 +1168,7 @@ pub(super) fn create_worktree(
                         } else {
                             s.modal_field_2.text.trim().to_string()
                         };
-                        if branch.is_empty() {
+                        if branch.is_empty() || git_exec::validate_ref_name(&branch).is_err() {
                             return;
                         }
                         let parent = repo_path
@@ -1122,7 +1177,8 @@ pub(super) fn create_worktree(
                             .unwrap_or_else(|| repo_path.clone());
                         let explicit = s.modal_field_3.text.trim();
                         let target_path = if explicit.is_empty() {
-                            let derived = branch_ops::sanitize_branch_name(&branch);
+                            let derived =
+                                branch_ops::sanitize_branch_name(&branch).replace('/', "-");
                             parent.join(format!("{repo_name}-{derived}"))
                         } else {
                             let candidate = PathBuf::from(explicit);
@@ -1159,13 +1215,18 @@ pub(super) fn create_worktree(
 
 pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_name: &str) -> El {
     let name = s.modal_field_1.text.trim().to_string();
-    let invalid_name =
-        !name.is_empty() && (name.contains('/') || name.contains('\\') || name.contains(".."));
+    let invalid_name = !name.is_empty()
+        && (name == "."
+            || name.starts_with('-')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(".."));
     let can_rename = !name.is_empty() && !invalid_name && name != old_name;
     let path_label = old_path.to_string_lossy().to_string();
     let path = old_path.to_path_buf();
     let submit_path = path.clone();
-    let submit_old = old_name.to_string();
+    let old = old_name.to_string();
+    let submit_old = old.clone();
     let mut body = dialog_body()
         .child(dialog_subtitle(t, path_label.as_str()))
         .child(form_field(
@@ -1181,6 +1242,8 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
                     let new_name = s.modal_field_1.text.trim().to_string();
                     if new_name.is_empty()
                         || new_name == submit_old
+                        || new_name == "."
+                        || new_name.starts_with('-')
                         || new_name.contains('/')
                         || new_name.contains('\\')
                         || new_name.contains("..")
@@ -1200,7 +1263,7 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
         ));
     if invalid_name {
         body = body.child(
-            text("Worktree name cannot contain '/', '\\', or '..'.")
+            text("Worktree name cannot be '.', start with '-', or contain '/', '\\', or '..'.")
                 .font(FONT_SM)
                 .color(t.danger)
                 .wrap(),
@@ -1220,6 +1283,9 @@ pub(super) fn rename_worktree(s: &AppState, t: &GitTheme, old_path: &Path, old_n
                     move |s: &mut AppState, _| {
                         let new_name = s.modal_field_1.text.trim().to_string();
                         if new_name.is_empty()
+                            || new_name == old
+                            || new_name == "."
+                            || new_name.starts_with('-')
                             || new_name.contains('/')
                             || new_name.contains('\\')
                             || new_name.contains("..")
@@ -1546,6 +1612,10 @@ pub(super) fn discard_changes(
                                 .filter(|f| target_paths.contains(&f.path))
                                 .cloned()
                                 .collect();
+                            if files.is_empty() {
+                                dismiss_dialog(s);
+                                return;
+                            }
                             s.send_bg(BgCommand::DiscardFiles {
                                 repo_path,
                                 files,
@@ -1596,8 +1666,11 @@ pub(super) fn confirm_discard_stash(t: &GitTheme, index: usize, branch: &str) ->
                         let Some(repo_path) = s.active_repo_path() else {
                             return;
                         };
-                        s.stash_in_flight = true;
-                        s.send_bg(BgCommand::DropStash { repo_path, index });
+                        if s.try_send_bg(BgCommand::DropStash { repo_path, index })
+                            .is_some()
+                        {
+                            s.stash_in_flight = true;
+                        }
                         s.dialog = Dialog::None;
                     },
                 )),

@@ -100,7 +100,15 @@ pub(super) fn pr_checks(s: &AppState, t: &GitTheme, pr_number: u64) -> El {
                     .color(t.text_muted),
             );
         }
-        if let Some(url) = check.details_url.clone() {
+        if let Some(url) = check.details_url.as_deref().map(str::trim)
+            && (url
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                || url
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
+        {
+            let url = url.to_string();
             info_row = info_row
                 .role("button")
                 .label(format!("Open {}", check.name))

@@ -31,9 +31,20 @@ pub(super) const DIALOG_HEADER_HEIGHT: f32 = 50.0;
 /// Rune's large radius for modal cards.
 pub(super) const DIALOG_RADIUS: f32 = 10.0;
 
+thread_local! {
+    static DIALOG_IS_TOP_MODAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 pub(super) fn dismiss_dialog(s: &mut AppState) {
+    if matches!(s.dialog, Dialog::Preferences { .. }) {
+        s.modal_textarea.clear();
+        s.modal_field_3.clear();
+    }
     s.dialog = Dialog::None;
     s.merge_preview = None;
+    s.pending_discard_selection = None;
+    s.conflict_preview_path = None;
+    s.conflict_preview_text.clear();
 }
 
 pub(super) fn dialog_scrim(t: &GitTheme, card: El) -> El {
@@ -92,11 +103,10 @@ pub(super) fn dialog_card(t: &GitTheme, key: &str, title: &str, width: f32) -> E
                 .on_press(dismiss_dialog)
                 .child(icon(&icons::X, 16.0).color(t.text_secondary)),
         );
-    let card = col()
+    let mut card = col()
         .key(key)
         .role("dialog")
         .label(title)
-        .modal(true, dismiss_dialog)
         .w(width)
         .max_w_full()
         .max_h_full()
@@ -109,6 +119,11 @@ pub(super) fn dialog_card(t: &GitTheme, key: &str, title: &str, width: f32) -> E
         ))
         .transition_motion(SPRING_POPOVER, SPRING_POPOVER)
         .child(header);
+    if DIALOG_IS_TOP_MODAL.get() {
+        card = card
+            .modal(true, dismiss_dialog)
+            .on_escape(|s: &mut AppState, _| dismiss_dialog(s));
+    }
     theme::overlay(t, card)
 }
 
@@ -164,6 +179,59 @@ pub(super) fn form_field(t: &GitTheme, label: &str, control: El) -> El {
         .child(control)
 }
 
+/// Return the first existing directory along `path`'s ancestors so native folder pickers don't
+/// receive a nonexistent initial URL.
+pub(super) fn existing_directory(path: &std::path::Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    path.ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(PathBuf::from)
+}
+
+pub(super) fn choose_folder_button(
+    t: &GitTheme,
+    key: &str,
+    start: PathBuf,
+    access: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    theme::secondary_button(
+        t,
+        format!("{key}-choose"),
+        "Choose…",
+        true,
+        move |s: &mut AppState, tx: &mut rune::Tx| {
+            let opened_dialog = s.dialog.clone();
+            let typed = access(s).text.trim().to_string();
+            let candidate = if typed.is_empty() {
+                start.clone()
+            } else {
+                PathBuf::from(typed)
+            };
+            tx.open_folder(
+                FileDialogOptions {
+                    directory: existing_directory(&candidate),
+                    ..Default::default()
+                },
+                move |s: &mut AppState, result, _| match result {
+                    Ok(Some(path)) => {
+                        if s.dialog != opened_dialog {
+                            return;
+                        }
+                        access(s).replace_text(path.to_string_lossy().to_string());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to choose folder");
+                        s.push_toast(format!("Couldn't open folder picker: {err}"), true);
+                    }
+                },
+            );
+        },
+    )
+}
+
 /// A path field with GitHub Desktop's Choose… button beside it, which fills the field from the
 /// native folder picker.
 pub(super) fn path_field(
@@ -187,33 +255,7 @@ pub(super) fn path_field(
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(theme::secondary_button(
-                t,
-                format!("{key}-choose"),
-                "Choose…",
-                true,
-                move |s: &mut AppState, tx: &mut rune::Tx| {
-                    let typed = access(s).text.trim().to_string();
-                    let directory = if typed.is_empty() {
-                        start.clone()
-                    } else {
-                        PathBuf::from(typed)
-                    };
-                    tx.open_folder(
-                        FileDialogOptions {
-                            directory: Some(directory),
-                            ..Default::default()
-                        },
-                        move |s: &mut AppState, result, _| match result {
-                            Ok(Some(path)) => {
-                                access(s).replace_text(path.to_string_lossy().to_string())
-                            }
-                            Ok(None) => {}
-                            Err(err) => tracing::warn!(%err, "failed to choose folder"),
-                        },
-                    );
-                },
-            )),
+            .child(choose_folder_button(t, key, start, access)),
     )
 }
 
@@ -396,6 +438,7 @@ pub(super) fn checkbox_row(
     let row_toggle = on_toggle.clone();
     row()
         .key(key)
+        .w_full()
         .gap(8.0)
         .center_y()
         .cursor(Cursor::Pointer)
@@ -408,9 +451,17 @@ pub(super) fn checkbox_row(
                 false,
                 move |s: &mut AppState, _| on_toggle(s),
             )
+            .shrink_by(0.0)
             .label(label.clone()),
         )
-        .child(text(label).font(FONT_UI).color(t.text).wrap())
+        .child(
+            text(label)
+                .font(FONT_UI)
+                .color(t.text)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 pub(super) fn template_list(
@@ -475,6 +526,7 @@ pub(super) fn commit_label(s: &AppState, sha: &str) -> String {
 
 /// The active modal, dimmed behind a full-window scrim.
 pub fn dialog_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
+    DIALOG_IS_TOP_MODAL.set(s.context_menu.is_none());
     let card = match &s.dialog {
         Dialog::None => return None,
         Dialog::CloneRepository { tab, selected_url } => {

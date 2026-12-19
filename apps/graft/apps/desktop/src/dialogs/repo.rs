@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use git_core::*;
-use rune::{Color, Cursor, El, FileDialogOptions, ScrollSpec, TextEdit, col, icon, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, TextEdit, col, icon, row, text};
 
 use super::{
     cancel_button, checkbox_row, dialog_body, dialog_card, dialog_footer, dialog_subtitle,
@@ -39,6 +39,7 @@ fn clone_url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn path_field_submit(
     t: &GitTheme,
     label: &str,
@@ -61,38 +62,16 @@ fn path_field_submit(
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(theme::secondary_button(
-                t,
-                format!("{key}-choose"),
-                "Choose…",
-                true,
-                move |s: &mut AppState, tx: &mut rune::Tx| {
-                    let typed = access(s).text.trim().to_string();
-                    let directory = if typed.is_empty() {
-                        start.clone()
-                    } else {
-                        PathBuf::from(typed)
-                    };
-                    tx.open_folder(
-                        FileDialogOptions {
-                            directory: Some(directory),
-                            ..Default::default()
-                        },
-                        move |s: &mut AppState, result, _| match result {
-                            Ok(Some(path)) => {
-                                access(s).replace_text(path.to_string_lossy().to_string())
-                            }
-                            Ok(None) => {}
-                            Err(err) => tracing::warn!(%err, "failed to choose folder"),
-                        },
-                    );
-                },
-            )),
+            .child(super::choose_folder_button(t, key, start, access)),
     )
 }
 
 fn is_valid_repo_name(name: &str) -> bool {
-    !name.contains('/') && !name.contains('\\') && !name.contains("..")
+    name != "."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -115,9 +94,7 @@ pub(super) fn clone_repository(
     tab: CloneTab,
     selected_url: Option<&str>,
 ) -> El {
-    let selected_owned = selected_url.map(str::to_string);
     let clone_tab = |target: CloneTab, label: &str| -> El {
-        let url = selected_owned.clone();
         let key = match target {
             CloneTab::GitHubCom => "clone-tab-github",
             CloneTab::Origin => "clone-tab-origin",
@@ -125,9 +102,16 @@ pub(super) fn clone_repository(
             CloneTab::Url => "clone-tab-url",
         };
         dialog_tab(t, key, label, tab == target).on_press(move |s: &mut AppState| {
+            if target == tab {
+                return;
+            }
+            if target == CloneTab::Url {
+                s.modal_field_2
+                    .replace_text(s.store.prefs.clone_base_dir.to_string_lossy().to_string());
+            }
             s.dialog = Dialog::CloneRepository {
                 tab: target,
-                selected_url: url.clone(),
+                selected_url: None,
             };
         })
     };
@@ -242,7 +226,7 @@ pub(super) fn clone_repository(
                 &icons::REPO
             };
             let mut repo_row = row()
-                .key(format!("clone-repo-{full_name}"))
+                .key(format!("clone-repo-{}-{full_name}", repo.account_id))
                 .w_full()
                 .h(32.0)
                 .px(8.0)
@@ -262,6 +246,12 @@ pub(super) fn clone_repository(
                 .hover_motion(HOVER_IN, HOVER_OUT)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let destination = git_core::remote_ops::resolve_clone_destination(
+                        &s.store.prefs.clone_base_dir,
+                        &name,
+                    );
+                    #[cfg(target_arch = "wasm32")]
                     let destination = s.store.prefs.clone_base_dir.join(&name);
                     s.modal_field_1.replace_text(clone_url.clone());
                     s.modal_field_2
@@ -338,8 +328,8 @@ pub(super) fn clone_repository(
                         if same_dir(&destination, &s.store.prefs.clone_base_dir) {
                             destination = destination.join(repo_name_from_url(&url));
                         }
-                        let is_origin_url = clone_url_host(&url)
-                            .is_some_and(|h| h.to_ascii_lowercase().contains("origin.cursor.com"));
+                        let is_origin_url =
+                            clone_url_host(&url).is_some_and(git_core::git_exec::is_origin_host);
                         let enterprise_host = clone_url_host(&url).filter(|host| {
                             !host.eq_ignore_ascii_case("github.com")
                                 && !host.eq_ignore_ascii_case("www.github.com")
@@ -367,8 +357,8 @@ pub(super) fn clone_repository(
                         let token = matched_account_id
                             .and_then(|id| s.store.accounts.iter().find(|a| a.id == id))
                             .or_else(|| {
-                                if tab == CloneTab::Origin || is_origin_url {
-                                    s.store.accounts.iter().find(|a| a.is_origin())
+                                if is_origin_url {
+                                    clone_url_host(&url).and_then(|h| s.account_for_origin(h))
                                 } else {
                                     s.account_for_host(enterprise_host)
                                 }
@@ -479,10 +469,12 @@ pub(super) fn create_repository(
         ));
     if invalid_name {
         body = body.child(
-            text("Repository name cannot contain '/', '\\', or '..'.")
-                .font(FONT_SM)
-                .color(t.danger)
-                .wrap(),
+            text(
+                "Repository name cannot be '.' or contain '/', '\\', '..', or control characters.",
+            )
+            .font(FONT_SM)
+            .color(t.danger)
+            .wrap(),
         );
     }
     let body = body

@@ -1,13 +1,14 @@
 //! Bounded Git subprocess runner with timeout, progress parsing, and safe environment.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,102 @@ pub fn run_git_allow_fail(repo_path: &Path, args: &[&str], timeout: Duration) ->
     exec_git(repo_path, args, None, &[], timeout)
 }
 
+/// Run a git command allowing non-zero exit codes while capping stdout at `max_stdout_bytes`.
+/// Returns `(output, truncated)`. When stdout exceeds `max_stdout_bytes`, the child is
+/// terminated cleanly and `truncated` is `true`.
+pub(crate) fn run_git_allow_fail_bounded(
+    repo_path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<(GitOutput, bool)> {
+    let started_at = Instant::now();
+    let mut cmd = git_command(args, &[]);
+    cmd.current_dir(repo_path);
+    let mut child = cmd.spawn()?;
+
+    let limit_hit = Arc::new(AtomicBool::new(false));
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_bounded_reader(pipe, max_stdout_bytes, Arc::clone(&limit_hit)));
+    let stderr = child.stderr.take().map(spawn_reader);
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_and_reap(&mut child);
+                drop(stdout);
+                drop(stderr);
+                return Err(err.into());
+            }
+        }
+        if limit_hit.load(Ordering::Acquire) {
+            kill_and_reap(&mut child);
+            break None;
+        }
+        if start.elapsed() >= timeout {
+            kill_and_reap(&mut child);
+            drop(stdout);
+            drop(stderr);
+            return Err(GitError::Timeout {
+                cmd: command_label(args),
+                secs: timeout.as_secs(),
+            });
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+
+    let Some(status) = status else {
+        drop(stderr);
+        let mut stdout = stdout
+            .and_then(|handle| handle.join().ok())
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default();
+        stdout.truncate(max_stdout_bytes);
+        return Ok((
+            GitOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 0,
+            },
+            true,
+        ));
+    };
+
+    let mut stdout = match stdout {
+        Some(handle) => join_thread(handle)?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr {
+        Some(handle) => join_thread(handle)?,
+        None => Vec::new(),
+    };
+    let truncated = stdout.len() > max_stdout_bytes;
+    if truncated {
+        stdout.truncate(max_stdout_bytes);
+    }
+    let output = GitOutput {
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        exit_code: status.code().unwrap_or(-1),
+    };
+    if !truncated {
+        record_command_log(
+            Some(repo_path),
+            args,
+            output.exit_code,
+            started_at.elapsed().as_millis() as u64,
+            &output.stderr,
+            &output.stdout,
+        );
+    }
+    Ok((output, truncated))
+}
+
 /// Run a git command piping `stdin_bytes` to stdin and optional extra env vars.
 pub fn run_git_with_stdin_env(
     repo_path: &Path,
@@ -68,12 +165,13 @@ pub fn run_git_with_stdin_env(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<GitOutput> {
-    let output = run_git_with_stdin_env_allow_fail(repo_path, args, stdin_bytes, extra_env, timeout)?;
+    let output =
+        run_git_with_stdin_env_allow_fail(repo_path, args, stdin_bytes, extra_env, timeout)?;
     if output.exit_code != 0 {
         return Err(GitError::CommandFailed {
             args: arg_list(args),
             code: output.exit_code,
-            stderr: output.stderr,
+            stderr: redact_text(&output.stderr).into_owned(),
         });
     }
     Ok(output)
@@ -173,6 +271,7 @@ pub fn get_config(repo_path: Option<&Path>, key: &str) -> Option<String> {
         args.push("--global");
     }
     args.push("--get");
+    args.push("--");
     args.push(key);
 
     let dir = repo_path.unwrap_or(Path::new("."));
@@ -189,6 +288,7 @@ pub fn set_config(repo_path: Option<&Path>, key: &str, value: &str) -> Result<()
     if repo_path.is_none() {
         args.push("--global");
     }
+    args.push("--");
     args.push(key);
     args.push(value);
 
@@ -205,6 +305,7 @@ pub fn unset_config(repo_path: Option<&Path>, key: &str) -> Result<()> {
         args.push("--global");
     }
     args.push("--unset-all");
+    args.push("--");
     args.push(key);
 
     let dir = repo_path.unwrap_or(Path::new("."));
@@ -218,12 +319,12 @@ pub fn unset_config(repo_path: Option<&Path>, key: &str) -> Result<()> {
 /// Validate a Git ref or branch name to reject flag injection and illegal ref syntax.
 pub fn validate_ref_name(name: &str) -> Result<()> {
     if name.is_empty() || name.trim().is_empty() {
-        return Err(GitError::InvalidInput("ref name cannot be empty".to_string()));
+        return Err(GitError::InvalidInput(
+            "ref name cannot be empty".to_string(),
+        ));
     }
     if name == "@" {
-        return Err(GitError::InvalidInput(
-            "ref name cannot be '@'".to_string(),
-        ));
+        return Err(GitError::InvalidInput("ref name cannot be '@'".to_string()));
     }
     if name.starts_with('-') {
         return Err(GitError::InvalidInput(format!(
@@ -245,13 +346,21 @@ pub fn validate_ref_name(name: &str) -> Result<()> {
             "ref name cannot end with '.lock': {name}"
         )));
     }
+    if name
+        .split('/')
+        .any(|comp| comp.starts_with('.') || comp.ends_with(".lock"))
+    {
+        return Err(GitError::InvalidInput(format!(
+            "ref name contains invalid path component: {name}"
+        )));
+    }
     if name.contains("..") || name.contains("@{") || name.contains("//") {
         return Err(GitError::InvalidInput(format!(
             "ref name contains invalid sequence: {name}"
         )));
     }
     if name.bytes().any(|b| {
-        b < 0x20 || b == 0x7f || matches!(b, b'\\' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
+        b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
     }) {
         return Err(GitError::InvalidInput(format!(
             "ref name contains invalid character: {name}"
@@ -304,14 +413,16 @@ pub fn record_external_command_log(
     stdout: &str,
     stderr: &str,
 ) {
+    let stderr = redact_text(stderr);
+    let stdout = redact_text(stdout);
     let entry = GitCommandLog {
         id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
-        command: command.to_string(),
+        command: redact_text(command).into_owned(),
         repo_name: repo_name.to_string(),
         exit_code,
         duration_ms,
-        stderr: truncate_chars(stderr, MAX_LOG_STDERR_CHARS),
-        stdout_preview: truncate_chars(stdout, MAX_LOG_STDOUT_CHARS),
+        stderr: truncate_chars(&stderr, MAX_LOG_STDERR_CHARS),
+        stdout_preview: truncate_chars(&stdout, MAX_LOG_STDOUT_CHARS),
         timestamp_epoch: jiff::Timestamp::now().as_second(),
     };
     push_command_log(entry);
@@ -344,14 +455,16 @@ fn record_command_log(
         .unwrap_or_default();
     let preview_bytes = &stdout[..stdout.len().min(MAX_LOG_STDOUT_CHARS * 4)];
     let stdout_text = String::from_utf8_lossy(preview_bytes);
+    let stderr = redact_text(stderr);
+    let stdout_redacted = redact_text(&stdout_text);
     let entry = GitCommandLog {
         id: NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed),
         command: command_label(args),
         repo_name,
         exit_code,
         duration_ms,
-        stderr: truncate_chars(stderr, MAX_LOG_STDERR_CHARS),
-        stdout_preview: truncate_chars(&stdout_text, MAX_LOG_STDOUT_CHARS),
+        stderr: truncate_chars(&stderr, MAX_LOG_STDERR_CHARS),
+        stdout_preview: truncate_chars(&stdout_redacted, MAX_LOG_STDOUT_CHARS),
         timestamp_epoch: jiff::Timestamp::now().as_second(),
     };
     push_command_log(entry);
@@ -489,15 +602,10 @@ fn exec_git(
     let status = match wait_for_child(&mut child, timeout, args) {
         Ok(status) => status,
         Err(err) => {
-            if let Some(handle) = stdout {
-                drop(handle.join());
-            }
-            if let Some(handle) = stderr {
-                drop(handle.join());
-            }
-            if let Some(handle) = stdin {
-                drop(handle.join());
-            }
+            // Do not join: a descendant process may still hold the pipe open.
+            drop(stdout);
+            drop(stderr);
+            drop(stdin);
             return Err(err);
         }
     };
@@ -530,16 +638,26 @@ fn exec_git(
     Ok(output)
 }
 
+/// Terminate a child process and reap its exit status so it cannot leak as a zombie.
+fn kill_and_reap(child: &mut Child) {
+    drop(child.kill());
+    drop(child.wait());
+}
+
 /// Poll until the child exits, killing and reaping it once `timeout` elapses.
 fn wait_for_child(child: &mut Child, timeout: Duration, args: &[&str]) -> Result<ExitStatus> {
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_and_reap(child);
+                return Err(err.into());
+            }
         }
         if start.elapsed() >= timeout {
-            child.kill()?;
-            child.wait()?;
+            kill_and_reap(child);
             return Err(GitError::Timeout {
                 cmd: command_label(args),
                 secs: timeout.as_secs(),
@@ -559,12 +677,16 @@ fn wait_with_progress(
 ) -> Result<ExitStatus> {
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(err) => {
+                kill_and_reap(child);
+                return Err(err.into());
+            }
         }
         if start.elapsed() >= timeout {
-            child.kill()?;
-            child.wait()?;
+            kill_and_reap(child);
             return Err(GitError::Timeout {
                 cmd: command_label(args),
                 secs: timeout.as_secs(),
@@ -576,6 +698,26 @@ fn wait_with_progress(
             Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(POLL_INTERVAL),
         }
     }
+}
+
+/// Read up to `max_bytes + 1` bytes from a child pipe, closing the pipe and signaling
+/// `truncated` immediately if the output exceeds `max_bytes`.
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: R,
+    max_bytes: usize,
+    truncated: Arc<AtomicBool>,
+) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    let limit = max_bytes.saturating_add(1) as u64;
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut limited = pipe.take(limit);
+        limited.read_to_end(&mut output)?;
+        drop(limited.into_inner());
+        if output.len() > max_bytes {
+            truncated.store(true, Ordering::Release);
+        }
+        Ok(output)
+    })
 }
 
 /// Read a child pipe to EOF on its own thread so large output cannot fill the OS pipe buffer.
@@ -673,43 +815,63 @@ fn join_thread<T>(handle: JoinHandle<std::io::Result<T>>) -> Result<T> {
 /// Map a failed command to a specific error, falling back to `CommandFailed`.
 fn classify_failure(args: &[&str], output: &GitOutput) -> GitError {
     let lower = output.stderr.to_lowercase();
-    if args.first().copied() == Some("push") {
-        let rejected = lower.contains("non-fast-forward")
-            || lower.contains("fetch first")
-            || lower.contains("failed to push")
-            || lower.contains("rejected")
-            || lower.contains("stale info");
-        if rejected {
-            return GitError::PushRejectedNeedsPull {
-                stderr: output.stderr.clone(),
-            };
-        }
-    }
     if lower.contains("authentication failed") || lower.contains("could not read username") {
         return GitError::AuthRequired {
             host: auth_host(&output.stderr),
         };
     }
+    if args.first().copied() == Some("push") {
+        let rejected = lower.contains("non-fast-forward")
+            || lower.contains("fetch first")
+            || lower.contains("rejected")
+            || lower.contains("stale info");
+        if rejected {
+            return GitError::PushRejectedNeedsPull {
+                stderr: redact_text(&output.stderr).into_owned(),
+            };
+        }
+    }
     GitError::CommandFailed {
         args: arg_list(args),
         code: output.exit_code,
-        stderr: output.stderr.clone(),
+        stderr: redact_text(&output.stderr).into_owned(),
     }
 }
 
 /// Host named in a Git authentication error, for `GitError::AuthRequired`.
 fn auth_host(stderr: &str) -> String {
-    let remainder = ["https://", "http://", "ssh://", "git@"]
+    let bytes = stderr.as_bytes();
+    let matched = ["https://", "http://", "ssh://", "git@"]
         .iter()
-        .find_map(|marker| stderr.split_once(*marker).map(|(_, rest)| rest));
-    let Some(remainder) = remainder else {
+        .find_map(|&marker| {
+            let pos = find_ascii_case_insensitive(bytes, marker.as_bytes(), 0)?;
+            Some((marker, &stderr[pos + marker.len()..]))
+        });
+    let Some((marker, remainder)) = matched else {
         return "remote".to_string();
     };
-    let authority = remainder
-        .split(['/', '\'', ':'])
-        .next()
-        .unwrap_or(remainder);
-    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if marker == "git@" {
+        let token = remainder
+            .split(['/', '\'', '"', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or(remainder);
+        if let Some(end) = token.strip_prefix('[').and_then(|s| s.find(']')) {
+            &token[..=end + 1]
+        } else {
+            token.split(':').next().unwrap_or(token)
+        }
+    } else {
+        let authority = remainder
+            .split(['/', '\'', '"', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or(remainder);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        if let Some(end) = host_port.strip_prefix('[').and_then(|s| s.find(']')) {
+            &host_port[..=end + 1]
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        }
+    };
     if host.is_empty() {
         "remote".to_string()
     } else {
@@ -759,25 +921,266 @@ fn command_label(args: &[&str]) -> String {
     if args.is_empty() {
         "git".to_string()
     } else {
-        let args: Vec<&str> = args.iter().map(|arg| redact_arg(arg)).collect();
-        format!("git {}", args.join(" "))
+        format!("git {}", redact_args(args).join(" "))
     }
 }
 
 /// Argument list for error messages, with secrets redacted.
 pub(crate) fn arg_list(args: &[&str]) -> Vec<String> {
-    args.iter().map(|arg| redact_arg(arg).to_string()).collect()
+    redact_args(args).into_iter().map(Cow::into_owned).collect()
 }
 
-/// Replace an argument carrying an auth token, header, or credential with a placeholder.
-fn redact_arg(arg: &str) -> &str {
-    let lower = arg.to_ascii_lowercase();
-    if SENSITIVE_ARG_MARKERS
+fn redact_args<'a>(args: &[&'a str]) -> Vec<Cow<'a, str>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut prev_was_config_flag = false;
+    let mut redact_next = false;
+    for &arg in args {
+        if redact_next {
+            out.push(Cow::Borrowed("<redacted>"));
+            redact_next = false;
+            prev_was_config_flag = false;
+            continue;
+        }
+        if prev_was_config_flag {
+            prev_was_config_flag = false;
+            if has_sensitive_marker(arg) {
+                out.push(Cow::Borrowed("<redacted>"));
+                if !arg.contains('=') {
+                    redact_next = true;
+                }
+                continue;
+            }
+        }
+        if arg == "-c" {
+            out.push(Cow::Borrowed(arg));
+            prev_was_config_flag = true;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.contains('=') && has_sensitive_marker(arg) {
+            out.push(Cow::Borrowed("<redacted>"));
+            redact_next = true;
+            continue;
+        }
+        out.push(redact_arg(arg));
+    }
+    out
+}
+
+/// Replace an argument carrying an auth token, header, credential, or URL userinfo with a placeholder.
+fn redact_arg(arg: &str) -> Cow<'_, str> {
+    if has_sensitive_marker(arg) {
+        return Cow::Borrowed("<redacted>");
+    }
+    redact_text(arg)
+}
+
+fn has_sensitive_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SENSITIVE_ARG_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
-    {
-        "<redacted>"
-    } else {
-        arg
+}
+
+/// Scrub URL userinfo (`https://`, `http://`, `ssh://`), `Authorization:` values,
+/// and `Bearer` tokens from `text`. Returns `Cow::Borrowed` when nothing needs redaction.
+pub(crate) fn redact_text(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let has_url_at = text.contains("://") && text.contains('@');
+    let has_auth = find_ascii_case_insensitive(bytes, b"authorization:", 0).is_some();
+    let has_bearer = find_ascii_case_insensitive(bytes, b"bearer ", 0).is_some()
+        || find_ascii_case_insensitive(bytes, b"bearer\t", 0).is_some();
+    if !has_url_at && !has_auth && !has_bearer {
+        return Cow::Borrowed(text);
     }
+
+    let mut current = if has_url_at {
+        redact_url_userinfo(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if has_auth {
+        let next = match redact_authorization_headers(&current) {
+            Cow::Owned(redacted) => Some(redacted),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(redacted) = next {
+            current = Cow::Owned(redacted);
+        }
+    }
+    if has_bearer {
+        let next = match redact_bearer_tokens(&current) {
+            Cow::Owned(redacted) => Some(redacted),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(redacted) = next {
+            current = Cow::Owned(redacted);
+        }
+    }
+    current
+}
+
+fn redact_url_userinfo(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+
+    for (idx, _) in text.match_indices("://") {
+        if idx < cursor {
+            continue;
+        }
+        let before = &bytes[..idx];
+        let has_scheme = ["https", "http", "ssh"].iter().any(|scheme| {
+            let len = scheme.len();
+            before.len() >= len
+                && before[before.len() - len..].eq_ignore_ascii_case(scheme.as_bytes())
+                && (before.len() == len || !before[before.len() - len - 1].is_ascii_alphanumeric())
+        });
+        if !has_scheme {
+            continue;
+        }
+        let after_scheme = idx + 3;
+        let mut auth_end = after_scheme;
+        while auth_end < bytes.len()
+            && !bytes[auth_end].is_ascii_control()
+            && !matches!(
+                bytes[auth_end],
+                b'/' | b'?' | b'#' | b' ' | b'\'' | b'"' | b'<' | b'>'
+            )
+        {
+            auth_end += 1;
+        }
+        let authority = &bytes[after_scheme..auth_end];
+        let Some(at_rel) = authority.iter().rposition(|&b| b == b'@') else {
+            continue;
+        };
+        if at_rel == 0 {
+            continue;
+        }
+        let userinfo_end = after_scheme + at_rel;
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..after_scheme]);
+        buf.push_str("<redacted>");
+        cursor = userinfo_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_authorization_headers(text: &str) -> Cow<'_, str> {
+    const NEEDLE: &[u8] = b"authorization:";
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(pos) = find_ascii_case_insensitive(bytes, NEEDLE, search_from) {
+        let after_colon = pos + NEEDLE.len();
+        if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+            search_from = after_colon;
+            continue;
+        }
+        let mut val_start = after_colon;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        let mut val_end = val_start;
+        while val_end < bytes.len()
+            && !bytes[val_end].is_ascii_control()
+            && !matches!(bytes[val_end], b'\'' | b'"')
+        {
+            val_end += 1;
+        }
+        let val_bytes = &bytes[val_start..val_end];
+        if val_bytes.is_empty() || val_bytes == b"<redacted>" {
+            search_from = val_end;
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..val_start]);
+        buf.push_str("<redacted>");
+        cursor = val_end;
+        search_from = val_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_bearer_tokens(text: &str) -> Cow<'_, str> {
+    const NEEDLE: &[u8] = b"bearer";
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(pos) = find_ascii_case_insensitive(bytes, NEEDLE, search_from) {
+        let after_word = pos + NEEDLE.len();
+        if !matches!(bytes.get(after_word), Some(b' ' | b'\t')) {
+            search_from = after_word;
+            continue;
+        }
+        let after_prefix = after_word + 1;
+        if pos > 0 && bytes[pos - 1].is_ascii_alphanumeric() {
+            search_from = after_prefix;
+            continue;
+        }
+        let mut tok_start = after_prefix;
+        while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+            tok_start += 1;
+        }
+        let mut tok_end = tok_start;
+        while tok_end < bytes.len()
+            && !bytes[tok_end].is_ascii_control()
+            && !matches!(
+                bytes[tok_end],
+                b' ' | b'\'' | b'"' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>'
+            )
+        {
+            tok_end += 1;
+        }
+        if tok_end == tok_start || bytes[tok_start..].starts_with(b"<redacted>") {
+            search_from = tok_end.max(after_prefix);
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..tok_start]);
+        buf.push_str("<redacted>");
+        cursor = tok_end;
+        search_from = tok_end;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[cursor..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+    let first = *needle_lower.first()?;
+    let first_upper = first.to_ascii_uppercase();
+    let slice = haystack.get(from..)?;
+    let end = slice.len().checked_sub(needle_lower.len())?;
+    for offset in 0..=end {
+        let byte = slice[offset];
+        if (byte == first || byte == first_upper)
+            && slice[offset..offset + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(from + offset);
+        }
+    }
+    None
 }

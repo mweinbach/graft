@@ -289,6 +289,48 @@ pub(super) fn repository_settings(
         }
     };
 
+    let settings_ready = s.repo_settings_loaded || s.fixture_mode;
+    let mut footer = dialog_footer(t);
+    if !settings_ready {
+        footer = footer.child(
+            hint_text(t, "Loading repository settings…")
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    }
+    footer = footer.child(cancel_button(t)).child(theme::primary_button(
+        t,
+        "repo-settings-save",
+        "Save",
+        settings_ready,
+        move |s: &mut AppState, _| {
+            if !(s.repo_settings_loaded || s.fixture_mode) {
+                return;
+            }
+            let Some(repo_path) = s.active_repo_path() else {
+                return;
+            };
+            let remote_url = s.modal_field_1.text.trim().to_string();
+            let user_name = s.modal_field_2.text.trim().to_string();
+            let user_email = s.modal_field_3.text.trim().to_string();
+            let gitignore = s.modal_textarea.text.clone();
+            if let Some(id) = &save_repo_id
+                && let Some(repo) = s.store.repositories.iter_mut().find(|r| &r.id == id)
+            {
+                repo.fork_behavior = draft_fork_behavior;
+            }
+            s.save_prefs();
+            s.send_bg(BgCommand::SaveRepoSettings {
+                repo_path,
+                remote_url,
+                gitignore,
+                user_name,
+                user_email,
+            });
+            s.dialog = Dialog::None;
+        },
+    ));
+
     dialog_card(t, "dialog-repo-settings", "Repository settings", 600.0)
         .child(
             dialog_body()
@@ -301,7 +343,7 @@ pub(super) fn repository_settings(
                         .child(
                             col()
                                 .w(140.0)
-                                .shrink()
+                                .shrink_by(0.0)
                                 .gap(2.0)
                                 .child(nav(RepoSettingsTab::Remote, "Remote"))
                                 .child(nav(RepoSettingsTab::IgnoredFiles, "Ignored Files"))
@@ -312,6 +354,7 @@ pub(super) fn repository_settings(
                             col()
                                 .grow(1.0)
                                 .min_w(0.0)
+                                .min_h(0.0)
                                 .h_full()
                                 .scroll(ScrollSpec {
                                     stick_bottom: false,
@@ -320,40 +363,7 @@ pub(super) fn repository_settings(
                         ),
                 ),
         )
-        .child(
-            dialog_footer(t)
-                .child(cancel_button(t))
-                .child(theme::primary_button(
-                    t,
-                    "repo-settings-save",
-                    "Save",
-                    true,
-                    move |s: &mut AppState, _| {
-                        let Some(repo_path) = s.active_repo_path() else {
-                            return;
-                        };
-                        let remote_url = s.modal_field_1.text.trim().to_string();
-                        let user_name = s.modal_field_2.text.trim().to_string();
-                        let user_email = s.modal_field_3.text.trim().to_string();
-                        let gitignore = s.modal_textarea.text.clone();
-                        if let Some(id) = &save_repo_id
-                            && let Some(repo) =
-                                s.store.repositories.iter_mut().find(|r| &r.id == id)
-                        {
-                            repo.fork_behavior = draft_fork_behavior;
-                        }
-                        s.save_prefs();
-                        s.send_bg(BgCommand::SaveRepoSettings {
-                            repo_path,
-                            remote_url,
-                            gitignore,
-                            user_name,
-                            user_email,
-                        });
-                        s.dialog = Dialog::None;
-                    },
-                )),
-        )
+        .child(footer)
 }
 
 pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
@@ -374,6 +384,10 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
             glyph,
             tab == target,
             move |s: &mut AppState| {
+                if tab == SettingsTab::Accounts && target != SettingsTab::Accounts {
+                    s.modal_textarea.clear();
+                    s.modal_field_3.clear();
+                }
                 if target == SettingsTab::Git && tab != SettingsTab::Git {
                     s.modal_field_1
                         .replace_text(s.store.prefs.git_user_name.clone());
@@ -388,8 +402,9 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                     if s.opencode_models.is_empty() && !s.loading_opencode_models {
                         s.request_opencode_models();
                     }
-                } else if target == SettingsTab::Accounts && tab == SettingsTab::Git {
+                } else if target == SettingsTab::Accounts && tab != SettingsTab::Accounts {
                     s.modal_field_3.clear();
+                    s.modal_textarea.clear();
                 }
                 s.dialog = Dialog::Preferences { tab: target };
             },
@@ -521,7 +536,7 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                                 } else {
                                     typed.trim_end_matches('/').to_string()
                                 };
-                                let is_enterprise = endpoint != GITHUB_API;
+                                let is_enterprise = !endpoint.eq_ignore_ascii_case(GITHUB_API);
                                 s.send_bg(BgCommand::AuthenticateAccount {
                                     endpoint,
                                     token,
@@ -603,44 +618,62 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
             }
             column
         }
-        SettingsTab::Git => col()
-            .w_full()
-            .gap(12.0)
-            .child(text("Git").font(FONT_UI_SEMIBOLD).color(t.text))
-            .child(form_field(
-                t,
-                "Name",
-                theme::input_box(
+        SettingsTab::Git => {
+            let branch = s.modal_field_3.text.trim();
+            let clone_dir = s.remote_url_input.text.trim();
+            let branch_error = if branch.is_empty() {
+                Some("Default branch cannot be empty.".to_string())
+            } else {
+                git_exec::validate_ref_name(branch)
+                    .err()
+                    .map(|err| err.to_string())
+            };
+            let clone_dir_error = clone_dir
+                .is_empty()
+                .then_some("Clone directory cannot be empty.");
+            let git_valid = branch_error.is_none() && clone_dir_error.is_none();
+
+            let mut column = col()
+                .w_full()
+                .gap(12.0)
+                .child(text("Git").font(FONT_UI_SEMIBOLD).color(t.text))
+                .child(form_field(
                     t,
-                    "prefs-git-name",
-                    &s.modal_field_1,
-                    "(unset)",
-                    |s: &mut AppState| &mut s.modal_field_1,
-                ),
-            ))
-            .child(form_field(
-                t,
-                "Email",
-                theme::input_box(
+                    "Name",
+                    theme::input_box(
+                        t,
+                        "prefs-git-name",
+                        &s.modal_field_1,
+                        "(unset)",
+                        |s: &mut AppState| &mut s.modal_field_1,
+                    ),
+                ))
+                .child(form_field(
                     t,
-                    "prefs-git-email",
-                    &s.modal_field_2,
-                    "(unset)",
-                    |s: &mut AppState| &mut s.modal_field_2,
-                ),
-            ))
-            .child(form_field(
-                t,
-                "Default branch",
-                theme::input_box(
+                    "Email",
+                    theme::input_box(
+                        t,
+                        "prefs-git-email",
+                        &s.modal_field_2,
+                        "(unset)",
+                        |s: &mut AppState| &mut s.modal_field_2,
+                    ),
+                ))
+                .child(form_field(
                     t,
-                    "prefs-default-branch",
-                    &s.modal_field_3,
-                    "main",
-                    |s: &mut AppState| &mut s.modal_field_3,
-                ),
-            ))
-            .child(form_field(
+                    "Default branch",
+                    theme::input_box(
+                        t,
+                        "prefs-default-branch",
+                        &s.modal_field_3,
+                        "main",
+                        |s: &mut AppState| &mut s.modal_field_3,
+                    ),
+                ));
+            if let Some(err) = branch_error {
+                column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
+            }
+            column = column.child(form_field(
                 t,
                 "Clone directory",
                 theme::input_box(
@@ -650,27 +683,35 @@ pub(super) fn preferences(s: &AppState, t: &GitTheme, tab: SettingsTab) -> El {
                     "/path/to/repos",
                     |s: &mut AppState| &mut s.remote_url_input,
                 ),
-            ))
-            .child(row().w_full().justify_end().child(theme::primary_button(
+            ));
+            if let Some(err) = clone_dir_error {
+                column = column.child(text(err).font(FONT_SM).color(t.danger).wrap());
+            }
+            column.child(row().w_full().justify_end().child(theme::primary_button(
                 t,
                 "prefs-save-git",
                 "Save Git Settings",
-                true,
+                git_valid,
                 |s: &mut AppState, _| {
+                    let branch = s.modal_field_3.text.trim();
+                    let clone_dir = s.remote_url_input.text.trim();
+                    if branch.is_empty()
+                        || git_exec::validate_ref_name(branch).is_err()
+                        || clone_dir.is_empty()
+                    {
+                        return;
+                    }
+                    let branch = branch.to_string();
+                    let clone_dir = PathBuf::from(clone_dir);
                     s.store.prefs.git_user_name = s.modal_field_1.text.trim().to_string();
                     s.store.prefs.git_user_email = s.modal_field_2.text.trim().to_string();
-                    let branch = s.modal_field_3.text.trim();
-                    if !branch.is_empty() {
-                        s.store.prefs.default_branch_name = branch.to_string();
-                    }
-                    let clone_dir = s.remote_url_input.text.trim();
-                    if !clone_dir.is_empty() {
-                        s.store.prefs.clone_base_dir = PathBuf::from(clone_dir);
-                    }
+                    s.store.prefs.default_branch_name = branch;
+                    s.store.prefs.clone_base_dir = clone_dir;
                     s.save_prefs();
                     s.push_toast("Saved Git settings", false);
                 },
-            ))),
+            )))
+        }
         SettingsTab::Ai => ai_settings(s, t),
         SettingsTab::Appearance => {
             let current = s.store.prefs.theme;
@@ -981,6 +1022,8 @@ fn ai_settings(s: &AppState, t: &GitTheme) -> El {
         text(display_name.to_string())
             .font(FONT_UI_SEMIBOLD)
             .color(t.text)
+            .min_w(0.0)
+            .shrink()
             .truncate(),
     );
     if !sel_provider.is_empty() {
@@ -1028,11 +1071,13 @@ fn ai_settings(s: &AppState, t: &GitTheme) -> El {
             .gap(5.0)
             .center_y()
             .child(text("Reasoning:").font(FONT_SM).color(t.text_muted));
-        if sel_variant.is_none() {
+        let has_default_variant = m.variants.iter().any(|v| v == "default");
+        if sel_variant.is_none() && !has_default_variant {
             variants_row = variants_row.child(variant_chip(t, "default", true, base_key.clone()));
         }
         for variant in &m.variants {
-            let active = sel_variant.as_deref() == Some(variant.as_str());
+            let active = sel_variant.as_deref() == Some(variant.as_str())
+                || (sel_variant.is_none() && variant == "default");
             let spec = format!("{base_key}#{variant}");
             variants_row = variants_row.child(variant_chip(t, variant, active, spec));
         }
