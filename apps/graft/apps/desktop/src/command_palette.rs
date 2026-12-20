@@ -652,10 +652,11 @@ fn build_entries(s: &AppState) -> Vec<PaletteEntry> {
         });
     }
 
-    // Branches (excluding current head)
+    // Branches (excluding current head and remote branches already tracked locally)
     if has_present_repo {
+        let tracked = crate::foldouts::tracked_remote_upstreams(&s.branches);
         for b in &s.branches {
-            if b.is_head {
+            if b.is_head || (b.kind == BranchKind::Remote && tracked.contains(b.name.as_str())) {
                 continue;
             }
             let kind = match b.kind {

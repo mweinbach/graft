@@ -2,7 +2,7 @@
 //! Worktree List, and Branches / Pull Requests (Cmd-B). Each panel starts on its segment's
 //! left divider and shares the open segment's fill, so segment and panel read as one surface.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -234,12 +234,25 @@ fn filtered_worktrees(s: &AppState) -> Vec<&WorktreeInfo> {
         .collect()
 }
 
+/// Remote-tracking branch names (e.g. `origin/main`) that are already tracked by a local branch.
+pub(crate) fn tracked_remote_upstreams(branches: &[Branch]) -> HashSet<&str> {
+    branches
+        .iter()
+        .filter(|b| b.kind == BranchKind::Local)
+        .filter_map(|b| b.upstream.as_deref())
+        .collect()
+}
+
 fn ordered_branches(s: &AppState) -> (Vec<&Branch>, Vec<&Branch>, Vec<&Branch>) {
     let query = s.branch_filter.text.trim().to_lowercase();
+    let tracked = tracked_remote_upstreams(&s.branches);
     let mut defaults = Vec::new();
     let mut recent = Vec::new();
     let mut other = Vec::new();
     for branch in &s.branches {
+        if branch.kind == BranchKind::Remote && tracked.contains(branch.name.as_str()) {
+            continue;
+        }
         if !query.is_empty()
             && !branch.short_name.to_lowercase().contains(&query)
             && !branch.name.to_lowercase().contains(&query)

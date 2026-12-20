@@ -497,7 +497,7 @@ impl DemoRepo {
                 None,
                 tip,
                 false,
-                short == default,
+                false,
                 None,
             ));
         }
