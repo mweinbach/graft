@@ -1,4 +1,0 @@
-//! Graft's Git engine: it runs `git` and reads what it prints.
-
-pub mod model;
-pub mod status;

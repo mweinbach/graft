@@ -1,9 +1,0 @@
-[package]
-name = "graft"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-rune.workspace = true
-serde.workspace = true
