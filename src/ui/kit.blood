@@ -74,6 +74,11 @@ pub fn v_line(mut v: ui.View<graft.Msg>, key: str, color: ui.Color) {
     v.rect(key, ui.Box { style, w: pt(1.0), h: .Fill })
 }
 
+/// The accent stripe down the left of the open row, `h` points tall, that marks it as the selected one.
+pub fn active_bar(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, h: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 3.0, h }, fill: t.accent })
+}
+
 /// The hairline between groups in menus and dialogs.
 pub fn divider(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str) {
     v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { mut v => h_line(mut v, "line", t.border) }
@@ -108,10 +113,10 @@ fn button_style(t: graft.theme.Theme, kind: ButtonKind, enabled: bool) -> ui.Sty
             hover_bg: .Some(if enabled { t.secondary_btn_hover_bg } else { t.secondary_btn_bg })
             pressed_bg: .Some(if enabled { graft.theme.mix(t.secondary_btn_hover_bg, t.text, 0.08) } else { t.secondary_btn_bg })
             border_w: if t.dark { 0.5 } else { 1.0 }
-            border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.2) } else { t.border })
+            border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.14) } else { t.border })
             shadow_blur: 2.0
             shadow_dy: 1.0
-            shadow_alpha: if t.dark { 0.4 } else { 0.04 }
+            shadow_alpha: if t.dark { 0.2 } else { 0.04 }
             color: .Some(t.text)
             font: graft.theme.ui_medium()
             ..base

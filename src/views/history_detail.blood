@@ -195,7 +195,7 @@ priv fn name_part(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, nam
 /// The SHA if `sha`, then tags `from..to`, where one past the last tag stands for the totals.
 priv fn badges(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.CommitDetails, sha: bool, from: u64, to: u64) {
     let c = d.commits[0]
-    let ink = RowInk { lit: false, base: t.box_alt_bg, text: t.text, muted: t.text_secondary }
+    let ink = RowInk { base: t.box_alt_bg, text: t.text, muted: t.text_secondary }
     if sha { sha_button(mut v, t, c) }
     for k in from..to { if k < c.tags.len() { tag_pill(mut v, t, "tag$k", c.tags[k], ink) } else { stats(mut v, t, d) } }
 }

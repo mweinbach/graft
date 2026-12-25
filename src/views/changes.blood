@@ -207,25 +207,21 @@ fn file_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, 
     let active = !s.viewing_stash && s.active_change_path is .Some(p) && p == path
     let selected = !s.viewing_stash && s.selected_change_paths.contains(path)
     let state = included(s, [index])
-    let ink = if active { t.text_on_accent } else { t.text }
     let rest = if active { t.box_selected_active_bg } else if selected { t.box_selected_bg } else { ui.Color.clear() }
     let style = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(if active || selected { rest } else { t.box_hover_bg }) })
     let left = indent(depth)
     v.row("file", ui.Box { style, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left, right: PAD_RIGHT } }) { mut v =>
         v.on_click(.Changes(.Press { path: path.clone(), extend: false, toggle: false }))
         v.describe(ui.SELECTABLE | (if active || selected { ui.SELECTED } else { 0 }), path)
-        if active {
-            accent_checkbox(mut v, t, "include", "Include $path", state, .Changes(.IncludeFile(path.clone())))
-        } else {
-            graft.kit.checkbox(mut v, t, "include", "Include $path", state, .Changes(.IncludeFile(path.clone())))
-        }
+        if active { graft.kit.active_bar(mut v, t, graft.theme.FILE_ROW_H) }
+        graft.kit.checkbox(mut v, t, "include", "Include $path", state, .Changes(.IncludeFile(path.clone())))
         if name.is_empty() {
-            let used = left + (if active { 14.0 } else { 20.0 }) + 8.0 + 8.0 + 16.0 + PAD_RIGHT
-            path_label(mut v, "path", path, std.num.max(w - used, 0.0), if active { graft.theme.wash(ink, 0.72, rest) } else { t.text_secondary }, ink)
+            let used = left + 20.0 + 8.0 + 8.0 + 16.0 + PAD_RIGHT
+            path_label(mut v, "path", path, std.num.max(w - used, 0.0), t.text_secondary, t.text)
         } else {
-            graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), ink)
+            graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), t.text)
         }
-        graft.kit.icon(mut v, "status", graft.theme.status_icon(file.status), 16.0, if active { ink } else { t.status_color(file.status) })
+        graft.kit.icon(mut v, "status", graft.theme.status_icon(file.status), 16.0, t.status_color(file.status))
     }
     v.on_input { move e =>
         let toggle = e.mods.cmd || e.mods.ctrl
@@ -249,30 +245,6 @@ fn path_label(mut v: ui.View<graft.Msg>, key: str, path: str, w: f32, dir_ink: u
     v.row(key, ui.Box { w: graft.kit.pt(w), h: graft.kit.pt(16.0), align: .Center }) { mut v =>
         if !dir.is_empty() { graft.kit.line_w(mut v, "dir", dir, .Hug, graft.theme.ui_font(), dir_ink) }
         if !name.is_empty() { graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), name_ink) }
-    }
-}
-
-/// The checkbox of the active row: a white outline, so it stands out from the accent fill.
-fn accent_checkbox(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, state: graft.kit.Check, move msg: graft.Msg) {
-    let ink = t.text_on_accent
-    let base = t.box_selected_active_bg
-    let style = v.style(ui.Style {
-        radius: graft.theme.RADIUS_SM
-        bg: .Some(if state == .Off { ui.Color.clear() } else { graft.theme.wash(ink, 0.18, base) })
-        border_w: 1.0
-        border: .Some(graft.theme.wash(ink, 0.85, base))
-    })
-    v.row(key, ui.Box { style, w: graft.kit.pt(14.0), h: graft.kit.pt(14.0), align: .Center, justify: .Center }) { mut v =>
-        v.on_click(move msg)
-        v.describe(if state == .On { ui.CHECKED } else { 0 }, label)
-        match state {
-            .Off => ()
-            .On => graft.kit.icon(mut v, "check", graft.icons.CHECK, 10.0, ink)
-            .Mixed => {
-                let bar = graft.kit.fill(mut v, ink, 1.0)
-                v.rect("bar", ui.Box { style: bar, w: graft.kit.pt(8.0), h: graft.kit.pt(2.0) })
-            }
-        }
     }
 }
 

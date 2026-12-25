@@ -291,7 +291,7 @@ fn hunk_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, 
             let x = SIGN_W - (if k.split { 0.0 } else { k.x })
             paint_text(mut v, hunk.header, x, columns_of(hunk.header).to_f32() * graft.theme.MONO_ADVANCE + 8.0, graft.theme.diff(), t.diff_hunk_text)
         }
-        v.row("actions", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 10.0 } }) { mut v =>
+        v.row("actions", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
             hunk_button(t, mut v, "copy", "Copy", false, true, .CopyHunk(h))
             if k.selectable { hunk_button(t, mut v, "discard", "Discard", true, k.can_discard, .DiscardHunk(h)) }
         }
@@ -325,8 +325,7 @@ fn expand_button(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, enable
 }
 
 fn hunk_button(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, key: str, label: str, danger: bool, enabled: bool, move msg: Msg) {
-    let rest = graft.theme.mix(t.diff_hunk_bg, t.raised_bg, 0.6)
-    let look = ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(rest), border_w: 1.0, border: .Some(if danger { t.danger_border } else { t.border }), opacity: if enabled { 1.0 } else { 0.5 } }
+    let look = ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), opacity: if enabled { 1.0 } else { 0.5 } }
     if enabled { look.hover_bg = .Some(if danger { t.danger_bg } else { t.hover_overlay }) }
     let style = v.style(look)
     v.row(key, ui.Box { style, w: .Hug, h: graft.kit.pt(16.0), align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>

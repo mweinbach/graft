@@ -130,7 +130,9 @@ fn pr_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, number: u64, status:
     let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(hover), radius: 10.0 })
     v.row("pr", ui.Box { style, w: .Hug, h: graft.kit.pt(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
         graft.kit.line_w(mut v, "number", "#$number", .Hug, graft.theme.sm_medium(), ink)
-        if status is .Some(k) { graft.kit.icon(mut v, "checks", graft.theme.check_icon(k), 12.0, t.check_color(k)) }
+        // The toolbar is dark in both modes, so its mark takes the dark palette's colour.
+        let marks = if active { t } else { graft.theme.Theme.for_mode(true) }
+        if status is .Some(k) { graft.kit.icon(mut v, "checks", graft.theme.check_icon(k), 12.0, marks.check_color(k)) }
     }
     v.on_click(.Toolbar(.Checks { pr_number: number }))
     v.describe(0, "Pull Request #$number")

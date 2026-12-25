@@ -121,7 +121,6 @@ priv fn drop_marks(s: graft.AppState, sha: str, i: u64, count: u64) -> DropMarks
 /// Colours of one row: `base` is its fill, which translucent colours blend over.
 @derive(Copy)
 priv struct RowInk {
-    lit: bool
     base: ui.Color
     text: ui.Color
     muted: ui.Color
@@ -132,7 +131,7 @@ priv fn commit_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft
     let selected = s.selected_commit_shas.contains(c.sha)
     let lit = selected || marks.dragged
     let base = if lit { t.box_selected_active_bg } else { t.box_bg }
-    let ink = RowInk { lit, base, text: if lit { t.text_on_accent } else { t.text }, muted: if lit { graft.theme.mix(base, t.text_on_accent, 0.8) } else { t.text_secondary } }
+    let ink = RowInk { base, text: t.text, muted: t.text_secondary }
     let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(if lit { base } else { t.box_hover_bg }), pressed_bg: .Some(if lit { base } else { t.box_hover_bg }), border_w: if marks.squash { 1.0 } else { 0.0 }, border: .Some(t.accent) })
     v.stack("commit", ui.Box { style, h: .Fill }) { mut v =>
         v.on_click(.History(.Pick(c.sha.clone())))
@@ -140,6 +139,7 @@ priv fn commit_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft
         if !marks.squash { edge(mut v, w, t.border_muted, .End) }
         let x = PAD
         if graph is .Some(g) { x = 8.0 + rail(mut v, t, g, ink) }
+        if lit { graft.kit.active_bar(mut v, t, graft.theme.COMMIT_ROW_H) }
         if marks.before { bar(mut v, 0.0, 0.0, w, 2.0, t.accent) }
         if marks.after { bar(mut v, 0.0, graft.theme.COMMIT_ROW_H - 2.0, w, 2.0, t.accent) }
         let pills = !marks.squash && (!c.refs.is_empty() || !c.tags.is_empty())
@@ -171,8 +171,7 @@ priv fn pill_line(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, c: graft.git.
         for k in 0..std.num.min(c.tags.len(), MAX_PILLS) { tag_pill(mut v, t, "tag$k", c.tags[k], ink) }
         let hidden = std.num.max(c.refs.len(), MAX_PILLS) + std.num.max(c.tags.len(), MAX_PILLS) - 2 * MAX_PILLS
         if hidden > 0 {
-            let look = if ink.lit { on_accent(t, ink, 0.14, 0.28, 0.85) } else { PillLook { bg: t.box_alt_bg, border: t.border, text: t.text_muted } }
-            pill(mut v, "more", "+$hidden", "", look)
+            pill(mut v, "more", "+$hidden", "", plain_pill(t, ink))
         }
     }
 }
@@ -196,8 +195,9 @@ priv struct PillLook {
     text: ui.Color
 }
 
-priv fn on_accent(t: graft.theme.Theme, ink: RowInk, bg: f32, border: f32, text: f32) -> PillLook {
-    PillLook { bg: graft.theme.mix(ink.base, t.text_on_accent, bg), border: graft.theme.mix(ink.base, t.text_on_accent, border), text: graft.theme.mix(ink.base, t.text_on_accent, text) }
+/// A quiet outline that shows on a plain row and on a selected one.
+priv fn plain_pill(t: graft.theme.Theme, ink: RowInk) -> PillLook {
+    PillLook { bg: graft.theme.mix(ink.base, t.text, 0.05), border: graft.theme.mix(ink.base, t.text, 0.18), text: t.text_secondary }
 }
 
 priv fn pill_w(mut v: ui.View<graft.Msg>, label: str, glyph: str) -> f32 {
@@ -220,19 +220,17 @@ priv fn pill(mut v: ui.View<graft.Msg>, key: str, label: str, glyph: str, look: 
 priv fn ref_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, name: str, ink: RowInk) {
     let named = name.starts_with("HEAD -> ")
     let head = named || name == "HEAD"
-    let look = if ink.lit {
-        on_accent(t, ink, if head { 0.24 } else { 0.14 }, if head { 0.55 } else { 0.28 }, 1.0)
-    } else if head {
+    let look = if head {
         PillLook { bg: graft.theme.mix(ink.base, t.accent, 0.14), border: graft.theme.mix(ink.base, t.accent, 0.45), text: t.link }
     } else {
-        PillLook { bg: t.box_alt_bg, border: t.border, text: t.text_secondary }
+        plain_pill(t, ink)
     }
     pill(mut v, key, if named { name[8..name.len()] } else { name }, "", look)
 }
 
 priv fn tag_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, tag: str, ink: RowInk) {
-    let bg = if ink.lit { graft.theme.mix(ink.base, t.text_on_accent, 0.18) } else { t.badge_bg }
-    pill(mut v, key, tag, graft.icons.TAG, PillLook { bg, border: bg, text: ink.text }, if ink.lit { ink.text } else { t.text_secondary })
+    let bg = graft.theme.mix(ink.base, t.text, 0.12)
+    pill(mut v, key, tag, graft.icons.TAG, PillLook { bg, border: bg, text: ink.text }, t.text_secondary)
 }
 
 priv fn bar(mut v: ui.View<graft.Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
@@ -247,15 +245,14 @@ priv fn rail(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, g: graft.git.Commi
     let h = graft.theme.COMMIT_ROW_H
     let mid = h * 0.5
     let elbow = mid + 8.0
-    let faded = graft.theme.mix(ink.base, t.text_on_accent, 0.55)
     for k in 0..g.incoming.len() {
         let (lane, color) = g.incoming[k]
-        if lane < lanes { bar(mut v, left + lane.to_f32() * LANE_W + 7.0, 0.0, 2.0, mid, if ink.lit { faded } else { t.lane(color) }) }
+        if lane < lanes { bar(mut v, left + lane.to_f32() * LANE_W + 7.0, 0.0, 2.0, mid, t.lane(color)) }
     }
     for k in 0..g.outgoing.len() {
         let (from, to, color) = g.outgoing[k]
         if from >= lanes && to >= lanes { continue }
-        let c = if ink.lit { faded } else { t.lane(color) }
+        let c = t.lane(color)
         let x1 = from.to_f32() * LANE_W + 7.0
         let x2 = to.to_f32() * LANE_W + 7.0
         if from == to {
@@ -268,7 +265,7 @@ priv fn rail(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, g: graft.git.Commi
         if end > start { bar(mut v, left + start, elbow, end - start, 2.0, c) }
         if to < lanes { bar(mut v, left + x2, elbow, 2.0, h - elbow, c) }
     }
-    let dot = if ink.lit { t.text_on_accent } else { t.lane(g.color) }
+    let dot = t.lane(g.color)
     let x = left + std.num.min(g.lane, lanes - 1).to_f32() * LANE_W + 8.0
     if g.is_merge {
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 4.5, y: mid - 4.5, w: 9.0, h: 9.0 }, fill: ink.base, radius: 4.5, border_w: 2.0, border_color: dot })

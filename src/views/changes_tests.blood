@@ -263,6 +263,21 @@ test "the commit button waits for a summary" {
     assert s.undo_commit is .Some(_)
 }
 
+test "the commit button names the branch only when that fits" {
+    let s = demo()
+    let branch = s.current_branch_name()
+    let picked = s.selected_file_count()
+    let total = s.status.files.len()
+    assert picked > 0 && picked < total
+    assert commit_text(s) { _ => true } == "Commit $picked of $total files to $branch"
+    assert commit_text(s) { _ => false } == "Commit $picked of $total files"
+    for i in 0..total {
+        if !s.status.files[i].selection.is_all() { send(mut s, .IncludeFile(s.status.files[i].path.clone())) }
+    }
+    assert commit_text(s) { _ => true } == "Commit to $branch"
+    assert commit_text(s) { _ => false } == "Commit"
+}
+
 test "a long list scrolls and draws only what shows" {
     let s = demo()
     for i in 0..5000 { s.status.files.push(graft.git.FileChange { path: "gen/file_$i.txt", ..s.status.files[1].clone() }) }

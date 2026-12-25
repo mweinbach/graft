@@ -79,22 +79,23 @@ fn commit_form(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg
         graft.kit.text_area_footer(mut v, t, "description", "Description", s.commit_description, .CommitDescription, room, DESCRIPTION_MIN_H, DESCRIPTION_MAX_H, BAR_H - 1.0) { mut v => action_bar(s, t, mut v) }
         if s.show_co_authors { co_author_panel(s, t, mut v, room) }
         if s.commit_error is .Some(err) { error_banner(t, mut v, err) }
-        v.col("button", ui.Box { h: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => commit_button(s, t, mut v) }
+        v.col("button", ui.Box { h: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => commit_button(s, t, mut v, room) }
     }
 }
 
-fn commit_button(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+/// What the button does, naming the branch when the whole label `fits`.
+fn commit_text(s: graft.AppState, fits: |str| -> bool) -> str {
+    if s.commit_in_flight { return "Committing…" }
+    if s.amend_mode { return "Amend last commit" }
     let total = s.status.files.len()
     let picked = s.selected_file_count()
-    let label = if s.commit_in_flight {
-        "Committing…"
-    } else if s.amend_mode {
-        "Amend last commit"
-    } else if picked > 0 && picked < total {
-        "Commit $picked of $total files to ${s.current_branch_name()}"
-    } else {
-        "Commit to ${s.current_branch_name()}"
-    }
+    let short = if picked > 0 && picked < total { "Commit $picked of $total files" } else { "Commit" }
+    let full = "$short to ${s.current_branch_name()}"
+    if fits(full) { full } else { short }
+}
+
+fn commit_button(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let label = commit_text(s) { text => v.measure_text(text, graft.theme.ui_semibold()) <= w - 24.0 }
     let ready = s.can_commit()
     let look = graft.kit.button_style(t, .Primary, ready)
     if ready {
