@@ -1,0 +1,168 @@
+/// Finds unmerged files, resolves them, and continues or aborts the operation they paused.
+namespace graft.git
+
+/// Largest conflicted file that `Both` will rewrite.
+const MAX_CONFLICT_MERGE_BYTES: u64 = 16777216
+
+/// The files git still lists as unmerged.
+pub fn conflicted_files(mut g: Session, repo: str) -> Vec<ConflictFile> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_git(mut g, repo, ["status", "--porcelain=v1", "-z", "--untracked-files=no"], DEFAULT_TIMEOUT)?
+    let entries = output.text().split("\0")
+    let files: Vec<ConflictFile> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry: view str = entries[i]
+        i += 1
+        if entry.len() < 4 || entry.byte(2) != ' ' { continue }
+        let ours = entry.byte(0)
+        let theirs = entry.byte(1)
+        // A rename's old path follows as its own entry.
+        if ours == 'R' || ours == 'C' || theirs == 'R' || theirs == 'C' { i += 1 }
+        if !is_unmerged(ours, theirs) { continue }
+        let path = entry[3..].clone()
+        files.push(ConflictFile {
+            conflict_markers: count_conflict_markers(repo, path)
+            path
+            our_status: entry[0..1].clone()
+            their_status: entry[1..2].clone()
+        })
+    }
+    files
+}
+
+fn is_unmerged(ours: u8, theirs: u8) -> bool {
+    ours == 'U' || theirs == 'U' || (ours == theirs && (ours == 'A' || ours == 'D'))
+}
+
+/// What a failed command stands for: a conflict while unmerged files remain, else its own message.
+fn conflict_or_failure(mut g: Session, repo: str, output: GitOutput) -> Error needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if (try conflicted_files(mut g, repo)) is .Ok(files) && !files.is_empty() { return .Conflict { files: files.clone() } }
+    .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) }
+}
+
+/// Runs a command that may stop on a conflict.
+fn run_or_conflict(mut g: Session, repo: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, args, DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 { fail conflict_or_failure(mut g, repo, output) }
+}
+
+/// Like `run_or_conflict`, with `stdin` piped in and `env` added.
+fn run_stdin_or_conflict(mut g: Session, repo: str, args: Vec<str>, stdin: Option<Vec<u8>>, env: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_git_stdin_allow_fail(mut g, repo, args, stdin, env, DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 { fail conflict_or_failure(mut g, repo, output) }
+}
+
+/// Continues the merge, rebase, cherry-pick or revert in progress.
+pub fn continue_operation(mut g: Session, repo: str, op: RepoOperationState) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(command) = operation_command(op) else { fail .InvalidInput("no operation in progress to continue") }
+    let scripts = EditorScripts.open()?
+    defer EditorScripts.close(move scripts)
+    let editor = "true"
+    if op is .Rebasing { .. } && pending_message_editor(mut g, repo, scripts)? is .Some(saved) { editor = saved.clone() }
+    run_stdin_or_conflict(mut g, repo, [command, "--continue"], .None, ["GIT_EDITOR=$editor"])?
+    if op is .Rebasing { .. } { clear_pending_message(mut g, repo) }
+}
+
+/// Aborts the merge, rebase, cherry-pick or revert in progress.
+pub fn abort_operation(mut g: Session, repo: str, op: RepoOperationState) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(command) = operation_command(op) else { fail .InvalidInput("no operation in progress to abort") }
+    run_stdin_or_conflict(mut g, repo, [command, "--abort"], .None, ["GIT_EDITOR=true"])?
+    if op is .Rebasing { .. } { clear_pending_message(mut g, repo) }
+}
+
+fn operation_command(op: RepoOperationState) -> Option<str> {
+    match op {
+        .Merging { .. } => .Some("merge")
+        .Rebasing { .. } => .Some("rebase")
+        .CherryPicking { .. } => .Some("cherry-pick")
+        .Reverting { .. } => .Some("revert")
+        .Bisecting | .None => .None
+    }
+}
+
+/// Resolves the conflicted file at `path` the chosen way and stages it.
+pub fn resolve_conflict_with(mut g: Session, repo: str, path: str, mode: ConflictResolution) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    match mode {
+        .Ours => resolve_conflict_side(mut g, repo, path, false)?
+        .Theirs => resolve_conflict_side(mut g, repo, path, true)?
+        .Both => {
+            keep_both_sides(repo, path)?
+            stage_exact_path(mut g, repo, path)?
+        }
+        .MarkResolved => stage_exact_path(mut g, repo, path)?
+    }
+}
+
+/// Resolves the conflicted file at `path` by taking our side or theirs, and stages it.
+pub fn resolve_conflict_side(mut g: Session, repo: str, path: str, use_theirs: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    // A side that deleted the file has nothing to check out; taking it removes the file.
+    if chosen_side_deleted(mut g, repo, path, use_theirs)? {
+        let _ = run_git(mut g, repo, [LITERAL_PATHS, "rm", "--", path.clone()], DEFAULT_TIMEOUT)?
+        return
+    }
+    let side = if use_theirs { "--theirs" } else { "--ours" }
+    let _ = run_git(mut g, repo, [LITERAL_PATHS, "checkout", side, "--", path.clone()], DEFAULT_TIMEOUT)?
+    stage_exact_path(mut g, repo, path)?
+}
+
+fn stage_exact_path(mut g: Session, repo: str, path: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let _ = run_git(mut g, repo, [LITERAL_PATHS, "add", "--", path.clone()], DEFAULT_TIMEOUT)?
+}
+
+fn chosen_side_deleted(mut g: Session, repo: str, path: str, use_theirs: bool) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, [LITERAL_PATHS, "status", "--porcelain=v1", "-z", "--", path.clone()], DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 || output.stdout.len() < 2 { return false }
+    let ours = output.stdout[0]
+    let theirs = output.stdout[1]
+    if !is_unmerged(ours, theirs) { return false }
+    // `AU` was added by us only and `UA` by them only, so the other side has no file.
+    if use_theirs { theirs == 'D' || (ours == 'A' && theirs == 'U') } else { ours == 'D' || (ours == 'U' && theirs == 'A') }
+}
+
+/// Rewrites the file with both sides kept, refusing links and anything outside the repository.
+fn keep_both_sides(repo: str, path: str) needs { std.sys.Fs } fails { Error } {
+    let real = resolve_conflict_file(repo, path)?
+    let stat = std.sys.Fs.lstat(real) catch { e => fail .Io(io_text(e)) }
+    if stat.len > MAX_CONFLICT_MERGE_BYTES { fail .InvalidInput("conflict file is too large to auto-merge") }
+    let text = std.sys.Fs.read_text(real) catch {
+        std.sys.IoError { kind, path: at } => fail .Io(io_text(std.sys.IoError { kind, path: at.clone() }))
+        std.Malformed { .. } => fail .Io("not UTF-8 text: $path")
+    }
+    std.sys.write_text(real, merge_conflict_both(text)) catch { e => fail .Io(io_text(e)) }
+}
+
+@derive(Copy)
+enum ConflictSection {
+    Outside
+    Ours
+    Base
+    Theirs
+}
+
+/// `content` without its conflict marker lines and diff3 base sections, keeping our lines and theirs.
+fn merge_conflict_both(content: str) -> str {
+    let section: ConflictSection = .Outside
+    let out = std.text.with_capacity(content.len())
+    let at: u64 = 0
+    while at < content.len() {
+        let next = if find_at(content, "\n", at) is .Some(end) { end + 1 } else { content.len() }
+        let line: view str = content[at..next]
+        at = next
+        let text: view str = line[0..line.rskip_bytes(line.len()) { b => b == '\r' || b == '\n' }]
+        let marker = true
+        match section {
+            .Outside if is_conflict_marker(text, "<<<<<<<") => section = .Ours
+            .Ours if is_conflict_marker(text, "|||||||") => section = .Base
+            .Ours if text == "=======" => section = .Theirs
+            .Base => if text == "=======" { section = .Theirs }
+            .Theirs if is_conflict_marker(text, ">>>>>>>") => section = .Outside
+            _ => marker = false
+        }
+        if !marker { out.push(line) }
+    }
+    out
+}
+
+fn is_conflict_marker(line: str, marker: str) -> bool {
+    line.starts_with(marker) && (line.len() == marker.len() || line.byte(marker.len()) == ' ')
+}

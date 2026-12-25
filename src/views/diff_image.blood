@@ -1,0 +1,203 @@
+/// Comparing two versions of a picture. The window's GPU holds the pixels, so `sync_images` uploads them
+/// from the main loop and the view draws them by id.
+namespace graft.diff_view
+
+const STAGE_H: f32 = 360.0
+const MAX_SIDE: u32 = 8192
+const MAX_RESIZED: u64 = 16_777_216
+
+/// An uploaded picture and its size in pixels.
+@derive(Copy)
+pub struct Texture {
+    id: ui.ImageId
+    w: u32
+    h: u32
+}
+
+pub struct Images {
+    stamp: Option<Stamp> = .None
+    before: Option<Texture> = .None
+    after: Option<Texture> = .None
+    difference: Option<Texture> = .None
+    /// Whether `difference` has been worked out; it stays none when a picture cannot be decoded.
+    compared: bool = false
+}
+
+fn decode(blob: Option<graft.git.ImageBlob>) -> Option<image.Image> {
+    let .Some(b) = blob else { return .None }
+    let picture = image.decode(b.bytes, image.Caps.default()) catch {
+        image.Error.Malformed => return .None
+        image.Error.Unsupported => return .None
+        image.Error.PixelLimit { .. } => return .None
+    }
+    if picture.w > MAX_SIDE || picture.h > MAX_SIDE { return .None }
+    .Some(move picture)
+}
+
+fn channel_gap(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// `after` in greys: how far each pixel's furthest channel is from `before`, scaled to the same size.
+fn difference(before: image.Image, after: image.Image) -> Option<image.Image> {
+    if (before.w != after.w || before.h != after.h) && after.w.to_u64() * after.h.to_u64() > MAX_RESIZED { return .None }
+    let old = image.resample(before, after.w, after.h, .Bilinear) catch {
+        image.Error.Malformed => return .None
+        image.Error.Unsupported => return .None
+        image.Error.PixelLimit { .. } => return .None
+    }
+    let pixels: Vec<u8> = Vec.with_capacity(after.pixels.len())
+    let i: u64 = 0
+    while i + 4 <= after.pixels.len() && i + 4 <= old.pixels.len() {
+        let gap: u8 = 0
+        for c in i..i + 4 { gap = std.num.max(gap, channel_gap(old.pixels[c], after.pixels[c])) }
+        pixels.push(gap)
+        pixels.push(gap)
+        pixels.push(gap)
+        pixels.push(255)
+        i += 4
+    }
+    .Some(image.Image { w: after.w, h: after.h, pixels: move pixels })
+}
+
+fn upload(mut sh: ui.Window, picture: Option<image.Image>) -> Option<Texture> needs { ui.WindowHost } {
+    let .Some(p) = picture else { return .None }
+    let id = sh.upload_image(p.pixels, p.w.to_u64(), p.h.to_u64())
+    if id.is_none() { .None } else { .Some(Texture { id, w: p.w, h: p.h }) }
+}
+
+fn release(mut sh: ui.Window, held: Option<Texture>) needs { ui.WindowHost } {
+    if held is .Some(x) { sh.release_image(x.id) }
+}
+
+/// Uploads the pictures of the shown image diff to `sh` and drops those no longer shown.
+/// Call it once per turn of the main loop; true means the window has to be drawn again.
+pub fn sync_images(mut s: graft.AppState, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let source = source_of(s)
+    let next = Images {}
+    if shown_diff(s, source) is .Some(d) && d.kind is .Image { previous, current } {
+        let stamp = stamp_of(s, d, source)
+        let same = s.diff_ui.images.stamp is .Some(old) && old == stamp
+        let compare = s.image_diff_mode == .Difference && previous.is_some() && current.is_some()
+        if same && (s.diff_ui.images.compared || !compare) { return false }
+        let before = decode(previous)
+        let after = decode(current)
+        next.stamp = .Some(move stamp)
+        next.before = upload(mut sh, before)
+        next.after = upload(mut sh, after)
+        if compare && before is .Some(a) && after is .Some(b) { next.difference = upload(mut sh, difference(a, b)) }
+        next.compared = compare
+    } else if s.diff_ui.images.stamp.is_none() {
+        return false
+    }
+    let old = std.mem.replace(mut s.diff_ui.images, move next)
+    release(mut sh, old.before)
+    release(mut sh, old.after)
+    release(mut sh, old.difference)
+    true
+}
+
+fn image_body(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, previous: Option<graft.git.ImageBlob>, current: Option<graft.git.ImageBlob>, w: f32, h: f32) {
+    let mode = s.image_diff_mode
+    let room = std.num.max(w - 24.0, 0.0)
+    let known = s.diff_ui.images
+    v.col("image", ui.Box { h: graft.kit.pt(h) }) { mut v =>
+        v.scroll("image-scroll", ui.Box { h: .Fill }) { mut v =>
+            v.col("image-parts", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                graft.kit.segmented(mut v, t, "image-mode", .Hug) { mut v =>
+                    graft.kit.segment(mut v, t, "two-up", "2-Up", .Hug, mode == .TwoUp, .Diff(.ImageMode(.TwoUp)))
+                    graft.kit.segment(mut v, t, "swipe", "Swipe", .Hug, mode == .Swipe, .Diff(.ImageMode(.Swipe)))
+                    graft.kit.segment(mut v, t, "onion", "Onion Skin", .Hug, mode == .OnionSkin, .Diff(.ImageMode(.OnionSkin)))
+                    graft.kit.segment(mut v, t, "difference", "Difference", .Hug, mode == .Difference, .Diff(.ImageMode(.Difference)))
+                }
+                match mode {
+                    .TwoUp => {
+                        let each = std.num.max((room - 10.0) * 0.5, 0.0)
+                        v.row("two-up", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                            stage(mut v, t, "before", each) { mut v => picture(mut v, "picture", known.before, each, 1.0) }
+                            stage(mut v, t, "after", each) { mut v => picture(mut v, "picture", known.after, each, 1.0) }
+                        }
+                    }
+                    .Swipe => {
+                        let at = std.num.clamp(s.image_swipe_fraction, 0.0, 1.0)
+                        stage(mut v, t, "swipe", room) { mut v => swipe_stage(mut v, t, known, room, at) }
+                        v.on_drag { e => .Some(.Diff(.ImageSwipe(e.ratio_x()))) }
+                        slider(mut v, t, "swipe-slider", "Swipe position", room, at)
+                        v.on_drag { e => .Some(.Diff(.ImageSwipe(e.ratio_x()))) }
+                    }
+                    .OnionSkin => {
+                        let opacity = std.num.clamp(s.image_onion_opacity, 0.0, 1.0)
+                        stage(mut v, t, "onion", room) { mut v =>
+                            picture(mut v, "before", known.before, room, 1.0)
+                            picture(mut v, "after", known.after, room, opacity)
+                        }
+                        slider(mut v, t, "onion-slider", "Opacity of the new image", room, opacity)
+                        v.on_drag { e => .Some(.Diff(.ImageOnion(e.ratio_x()))) }
+                    }
+                    .Difference => stage(mut v, t, "difference", room) { mut v =>
+                        if previous.is_some() && current.is_some() {
+                            if known.compared && known.difference.is_none() {
+                                v.row("failed", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    graft.kit.text(mut v, "note", "Could not decode images to compute difference.", graft.theme.sm(), t.text_muted)
+                                }
+                            }
+                            picture(mut v, "picture", known.difference, room, 1.0)
+                        } else {
+                            picture(mut v, "picture", if current.is_some() { known.after } else { known.before }, room, 1.0)
+                        }
+                    }
+                }
+                facts(mut v, t, previous, current)
+            }
+        }
+    }
+}
+
+/// The framed box pictures sit in.
+fn stage(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, w: f32, body: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(t.diff_empty_bg), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    v.stack(key, ui.Box { style, w: graft.kit.pt(w), h: graft.kit.pt(STAGE_H) }) { mut v => body(mut v) }
+}
+
+/// `x` as large as fits a stage `w` points wide, in its middle.
+fn picture(mut v: ui.View<graft.Msg>, key: str, x: Option<Texture>, w: f32, opacity: f32) {
+    let .Some(p) = x else { return }
+    if p.w == 0 || p.h == 0 { return }
+    let scale = std.num.min(w / p.w.to_f32(), STAGE_H / p.h.to_f32())
+    v.row(key, ui.Box { w: graft.kit.pt(w), h: graft.kit.pt(STAGE_H), align: .Center, justify: .Center }) { mut v =>
+        let style = v.style(ui.Style { opacity })
+        v.image_styled("pixels", ui.Size { w: p.w.to_f32() * scale, h: p.h.to_f32() * scale }, p.id, style)
+    }
+}
+
+/// The new picture with the old one over its left part, up to the divider at `at`.
+fn swipe_stage(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, known: Images, w: f32, at: f32) {
+    picture(mut v, "after", known.after, w, 1.0)
+    if at <= 0.001 { return }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("before-part", ui.Box { style: clip, w: graft.kit.pt(w * at), h: .Fill }) { mut v =>
+        picture(mut v, "before", known.before, w, 1.0)
+        v.row("divider-layer", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            let line = graft.kit.fill(mut v, t.border_contrast)
+            v.rect("divider", ui.Box { style: line, w: graft.kit.pt(2.0), h: .Fill })
+        }
+    }
+}
+
+fn slider(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, w: f32, at: f32) {
+    let x = (w - 2.0) * at
+    v.stack(key, ui.Box { w: graft.kit.pt(w), h: graft.kit.pt(20.0) }) { mut v =>
+        v.describe(0, label)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 9.0, w: x, h: 2.0 }, fill: t.accent })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + 2.0, y: 9.0, w: w - 2.0 - x, h: 2.0 }, fill: t.border_contrast })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 4.0, w: 2.0, h: 12.0 }, fill: t.accent })
+    }
+}
+
+fn image_facts(b: graft.git.ImageBlob) -> str { "${b.width} × ${b.height} · ${format_bytes(b.byte_len)}" }
+
+fn facts(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, previous: Option<graft.git.ImageBlob>, current: Option<graft.git.ImageBlob>) {
+    v.row("facts", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if previous is .Some(b) { graft.kit.text(mut v, "before", image_facts(b), graft.theme.sm_medium(), t.text_secondary) }
+        if previous.is_some() && current.is_some() { graft.kit.text(mut v, "arrow", "→", graft.theme.sm(), t.text_muted) }
+        if current is .Some(b) { graft.kit.text(mut v, "after", image_facts(b), graft.theme.sm_medium(), t.text_secondary) }
+    }
+}

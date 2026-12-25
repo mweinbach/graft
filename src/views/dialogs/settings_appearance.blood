@@ -1,0 +1,82 @@
+/// The Appearance tab: three small pictures of the app, one per theme.
+namespace graft.dialogs.settings
+
+fn appearance_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let card_w = (w - 24.0) / 3.0
+    let current = s.store.prefs.theme
+    v.col("appearance", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+        heading(mut v, t, "Theme")
+        v.row("cards", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            theme_card(mut v, t, "Dark", .Dark, current == .Dark, card_w)
+            theme_card(mut v, t, "Light", .Light, current == .Light, card_w)
+            theme_card(mut v, t, "System", .System, current == .System, card_w)
+        }
+        graft.kit.hint(mut v, t, "about", "System follows your computer's appearance and switches with it.")
+    }
+}
+
+fn theme_card(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str, target: graft.git.ThemePreference, on: bool, w: f32) {
+    v.col(label, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        v.on_click(.Settings(.PickTheme(target)))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        let frame = v.style(ui.Style { radius: 11.0, border_w: 2.0, border: .Some(if on { t.accent } else { ui.Color.clear() }), hover_border: .Some(if on { t.accent } else { t.border_contrast }), inherit_hover: true })
+        v.col("frame", ui.Box { style: frame, h: graft.kit.pt(96.0), pad: ui.Insets.all(3.0) }) { mut v =>
+            let window = v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(t.bg) })
+            v.stack("window", ui.Box { style: window, h: .Fill }) { mut v =>
+                let inner = w - 6.0
+                let half = inner * 0.5
+                match target {
+                    .Dark => mini_app(mut v, graft.theme.Theme.for_mode(true), 0.0, inner)
+                    .Light => mini_app(mut v, graft.theme.Theme.for_mode(false), 0.0, inner)
+                    .System => {
+                        mini_app(mut v, graft.theme.Theme.for_mode(true), 0.0, half)
+                        mini_app(mut v, graft.theme.Theme.for_mode(false), half, half)
+                    }
+                }
+                let edge = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(if t.dark { graft.theme.mix(t.raised_bg, t.text, 0.1) } else { t.border }) })
+                v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fill })
+            }
+        }
+        v.row("name", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            graft.kit.radio_dot(mut v, t, "dot", on)
+            graft.kit.line(mut v, "label", label, if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, t.text)
+        }
+    }
+}
+
+fn block(mut v: ui.View<graft.Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+const PICTURE_H: f32 = 90.0
+const BAR: f32 = 14.0
+
+/// A tiny Graft window in `p`'s colours, `w` points wide from `x`: toolbar, sidebar and a diff.
+fn mini_app(mut v: ui.View<graft.Msg>, p: graft.theme.Theme, x: f32, w: f32) {
+    let dim = graft.theme.mix(p.box_bg, p.text_muted, 0.6)
+    let side = w * 0.36
+    block(mut v, x, 0.0, w, PICTURE_H, p.bg)
+    block(mut v, x, 0.0, w, BAR, p.toolbar_bg)
+    block(mut v, x, BAR - 1.0, w, 1.0, p.border)
+    for i in 0..3 { block(mut v, x + 5.0 + i.to_f32() * 7.0, 5.0, 4.0, 4.0, graft.theme.mix(p.toolbar_bg, p.text_muted, 0.5), 2.0) }
+    block(mut v, x + 30.0, 5.5, 18.0, 3.0, graft.theme.mix(p.toolbar_bg, p.text_muted, 0.6), 1.5)
+
+    block(mut v, x, BAR, side, PICTURE_H - BAR, p.box_bg)
+    block(mut v, x + side - 1.0, BAR, 1.0, PICTURE_H - BAR, p.border)
+    let room = side - 8.0
+    block(mut v, x + 4.0, BAR + 5.0, room * 0.7, 3.0, dim, 1.5)
+    block(mut v, x, BAR + 12.0, side, 8.0, p.accent)
+    block(mut v, x + 4.0, BAR + 14.5, room * 0.6, 3.0, graft.theme.mix(p.accent, p.text_on_accent, 0.85), 1.5)
+    block(mut v, x + 4.0, BAR + 24.0, room * 0.8, 3.0, dim, 1.5)
+    block(mut v, x + 4.0, BAR + 31.0, room * 0.55, 3.0, dim, 1.5)
+
+    let diff = x + side
+    let diff_w = w - side
+    let widths: [f32; 5] = [0.6, 0.75, 0.55, 0.7, 0.45]
+    for i in 0..5 {
+        let y = BAR + 5.0 + i.to_f32() * 8.0
+        let (bg, ink) = if i == 1 { (p.diff_del_bg, p.diff_del_text) } else if i == 2 || i == 3 { (p.diff_add_bg, p.diff_add_text) } else { (p.bg, p.text_muted) }
+        block(mut v, diff, y, diff_w, 7.0, bg)
+        block(mut v, diff + 4.0, y + 2.0, (diff_w - 8.0) * widths[i], 3.0, graft.theme.mix(bg, ink, if i == 0 || i == 4 { 0.5 } else { 0.7 }), 1.5)
+    }
+}

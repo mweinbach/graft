@@ -1,0 +1,122 @@
+/// Lists, adds, moves, removes, locks and prunes linked worktrees.
+namespace graft.git
+
+/// Every worktree of the repository, the main one first.
+pub fn list_worktrees(mut g: Session, repo: str) -> Vec<WorktreeInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let trees = parse_worktrees(run_git(mut g, repo, ["worktree", "list", "--porcelain"], DEFAULT_TIMEOUT)?.text())
+    for tree in mut trees { tree.missing = !leads_somewhere(tree.path) }
+    trees
+}
+
+fn parse_worktrees(text: str) -> Vec<WorktreeInfo> {
+    let trees: Vec<WorktreeInfo> = []
+    for line in text.lines() {
+        let word = line.clone()
+        let rest = ""
+        if find_at(line, " ", 0) is .Some(at) {
+            word = line[..at].clone()
+            rest = line[at + 1..].clone()
+        }
+        if word == "worktree" {
+            trees.push(WorktreeInfo { name: std.path.file_name(rest) ?? rest.clone(), is_main: trees.is_empty(), path: rest })
+            continue
+        }
+        if trees.is_empty() { continue }
+        let last = trees.len() - 1
+        match word {
+            "HEAD" => trees[last].head_sha = rest.trim()
+            "branch" => trees[last].branch = .Some(rest.trim().strip_prefix("refs/heads/") ?? rest.trim())
+            "bare" => trees[last].is_bare = true
+            "detached" => trees[last].is_detached = true
+            "locked" => {
+                trees[last].is_locked = true
+                trees[last].lock_reason = if rest.trim().is_empty() { .None } else { .Some(rest.trim()) }
+            }
+            "prunable" => trees[last].is_prunable = true
+            _ => {}
+        }
+    }
+    trees
+}
+
+/// Whether `path` exists, counting a link only when what it points to does.
+fn leads_somewhere(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// The listed worktree at `path`, which may be relative to `repo` or reach it through links.
+fn find_worktree(mut g: Session, repo: str, path: str) -> Option<WorktreeInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let wanted = real_path(std.path.join(repo, path))
+    for tree in list_worktrees(mut g, repo)? { if real_path(tree.path) == wanted { return .Some(tree.clone()) } }
+    .None
+}
+
+/// Checks out `branch_name` in a new worktree at `target_path`, first making the branch (at
+/// `start_point`) when `create_new_branch` is set.
+pub fn create_worktree(mut g: Session, repo: str, target_path: str, branch_name: str, create_new_branch: bool, start_point: Option<str>) -> WorktreeInfo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(branch_name)?
+    reject_leading_dash(target_path, "worktree path")?
+    let args: Vec<str> = ["worktree", "add"]
+    if create_new_branch {
+        args.append_cloned(["-b", branch_name.clone(), target_path.clone()])
+        if start_point is .Some(start) {
+            validate_ref_name(start)?
+            args.push(start.clone())
+        }
+    } else {
+        args.append_cloned([target_path.clone(), branch_name.clone()])
+    }
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+    find_worktree(mut g, repo, target_path)? ?? { fail .InvalidInput("worktree not found after creation: $target_path") }
+}
+
+/// Renames a worktree's folder and returns its new path.
+pub fn rename_worktree(mut g: Session, repo: str, old_path: str, new_name: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if new_name.is_empty() || new_name == "." || new_name == ".." || contains_any(new_name, "/\\") { fail .InvalidInput("invalid worktree name: $new_name") }
+    reject_leading_dash(new_name, "worktree name")?
+    let parent = std.path.parent(old_path) catch { NotFound { .. } => fail .InvalidInput("worktree path has no parent: $old_path") }
+    let new_path = std.path.join(parent, new_name)
+    reject_leading_dash(old_path, "worktree path")?
+    reject_leading_dash(new_path, "worktree path")?
+    let _ = run_git(mut g, repo, ["worktree", "move", old_path.clone(), new_path.clone()], DEFAULT_TIMEOUT)?
+    new_path
+}
+
+/// Removes a worktree, or just git's record of it when its folder is already gone.
+pub fn delete_worktree(mut g: Session, repo: str, worktree_path: str, force: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    reject_leading_dash(worktree_path, "worktree path")?
+    let entry = find_worktree(mut g, repo, worktree_path)?
+    let is_locked = if entry is .Some(tree) { tree.is_locked } else { false }
+    let is_missing = !(std.sys.Fs.exists(std.path.join(repo, worktree_path)) ?? true)
+    if is_missing && entry is .None { fail .InvalidInput("worktree not found: $worktree_path") }
+    if is_missing && is_locked && !force { fail .InvalidInput("worktree is locked; force removal to delete it") }
+    let args: Vec<str> = ["worktree", "remove"]
+    // Git won't remove a missing worktree unless forced, nor a locked one unless forced twice.
+    if force || is_missing { args.push("--force") }
+    if force && is_locked { args.push("--force") }
+    args.push(worktree_path.clone())
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+/// Locks a worktree against pruning and removal, or unlocks it.
+pub fn set_worktree_locked(mut g: Session, repo: str, worktree_path: str, lock: bool, reason: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    reject_leading_dash(worktree_path, "worktree path")?
+    let args: Vec<str> = ["worktree", if lock { "lock" } else { "unlock" }]
+    if lock && reason is .Some(why) && !why.trim().is_empty() {
+        reject_leading_dash(why, "lock reason")?
+        args.append_cloned(["--reason", why.clone()])
+    }
+    args.push(worktree_path.clone())
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+/// Drops git's records of worktrees whose folders are gone, and returns what git said about it.
+pub fn prune_worktrees(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git(mut g, repo, ["worktree", "prune", "-v"], DEFAULT_TIMEOUT)?
+    let said = "${output.text().trim()}\n${output.stderr.trim()}".trim()
+    if said.is_empty() { "No prunable worktrees found." } else { said }
+}
+
+fn reject_leading_dash(value: str, label: str) fails { Error } {
+    if value.starts_with("-") { fail .InvalidInput("$label cannot start with '-'") }
+}

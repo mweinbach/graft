@@ -1,0 +1,309 @@
+/// What the menu bar, shortcuts and command palette run, and the keys that move the selection.
+namespace graft
+
+pub fn AppState.can_create_pr(s: AppState) -> bool {
+    let .Some(r) = s.selected_repo() else { return false }
+    let .Some(branch) = s.status.current_branch else { return false }
+    !r.missing && r.owner_repo() is .Some(_) && !s.status.is_detached && !s.status.is_unborn && branch != r.default_branch
+}
+
+pub fn AppState.shows_worktrees(s: AppState) -> bool { s.worktrees.len() > 1 }
+
+pub fn AppState.open_in_terminal(mut s: AppState) {
+    if s.present_repo_path() is .Some(path) { s.open_path_in_shell(path) }
+}
+
+pub fn AppState.open_publish_repository(mut s: AppState) {
+    let name = if s.selected_repo() is .Some(r) { r.name.clone() } else { "" }
+    let id = if s.account_for_selected_repo() is .Some(a) { a.id.clone() } else { "" }
+    let account_idx: u64 = 0
+    for i in 0..s.store.accounts.len() { if s.store.accounts[i].id == id { account_idx = i } }
+    s.clear_modal_fields()
+    s.modal_field_1.set(name)
+    s.foldout = .None
+    s.context_menu = .None
+    s.dialog = .PublishRepository { private: true, account_idx }
+}
+
+/// Push the branch; publish the branch or the repository first when it has no remote yet.
+pub fn AppState.push_or_publish(mut s: AppState) {
+    if s.progress is .Some(_) || !s.has_present_repo() { return }
+    if s.selected_repo() is .Some(r) && r.remote_url is .None {
+        s.open_publish_repository()
+        return
+    }
+    if s.status.is_detached || s.status.is_unborn { return }
+    let .Some(branch) = s.status.current_branch.clone() else { return }
+    s.push_branch(branch, s.status.upstream is .None, false)
+}
+
+/// Queue a push of `branch` and show it as in progress.
+pub fn AppState.push_branch(mut s: AppState, branch: str, set_upstream: bool, force_with_lease: bool) {
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    if s.try_send_bg(.Push { repo_path: move repo_path, branch: branch.clone(), set_upstream, force_with_lease }) is .None { return }
+    s.progress = .Some(graft.git.GitProgress {
+        title: if set_upstream { "Publishing branch…" } else { "Pushing origin…" }
+        description: branch.clone()
+        fraction: .None
+    })
+}
+
+pub fn AppState.open_merge_dialog(mut s: AppState) {
+    s.merge_preview = .None
+    s.merge_filter.set("")
+    let current = s.current_branch_name()
+    let main = if s.selected_repo() is .Some(r) { r.default_branch.clone() } else { "main" }
+    let pick: Option<str> = .None
+    for b in s.branches {
+        if b.name == current { continue }
+        if b.name == main { pick = .Some(b.name.clone()); break }
+        if b.is_default && pick is .None { pick = .Some(b.name.clone()) }
+    }
+    if main == current { pick = .None; for b in s.branches { if b.is_default && b.name != current { pick = .Some(b.name.clone()); break } } }
+    s.dialog = .MergeOrRebase { mode: .Merge, selected_branch: pick.clone() }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    if move pick is .Some(branch) { s.send_bg(.PreviewMerge { repo_path: move repo_path, source_branch: branch.clone() }) }
+}
+
+/// The command a ⌘ chord on `ch` runs; `shift` picks the shifted one.
+pub fn chord_command(ch: u32, shift: bool) -> Option<AppCommand> {
+    if shift {
+        return match ch {
+            'n' => .Some(.NewBranch)
+            'o' => .Some(.CloneRepository)
+            'b' => .Some(.ToggleAllBranches)
+            'w' => .Some(.ShowWorktreesList)
+            'f' => .Some(.Fetch)
+            'p' => .Some(.Pull)
+            'r' => .Some(.RefreshRepository)
+            'l' => .Some(.OpenCommandLog)
+            'a' => .Some(.OpenInEditor)
+            'g' => .Some(.ViewOnGitHub)
+            'm' => .Some(.MergeIntoCurrentBranch)
+            'i' => .Some(.GenerateCommitMessage)
+            's' => .Some(.StashAllChanges)
+            '/' => .Some(.KeyboardShortcuts)
+            '?' => .Some(.KeyboardShortcuts)
+            _ => .None
+        }
+    }
+    match ch {
+        ',' => .Some(.Preferences)
+        'k' => .Some(.CommandPalette)
+        'n' => .Some(.NewRepository)
+        'o' => .Some(.AddLocalRepository)
+        '1' => .Some(.ShowChanges)
+        '2' => .Some(.ShowHistory)
+        't' => .Some(.ShowRepositoryList)
+        'b' => .Some(.ShowBranchesList)
+        'f' => .Some(.FilterChangedFiles)
+        'p' => .Some(.Push)
+        'r' => .Some(.CreatePullRequest)
+        '\\' => .Some(.ToggleSplitDiff)
+        'l' => .Some(.OpenReflog)
+        '/' => .Some(.KeyboardShortcuts)
+        _ => .None
+    }
+}
+
+/// Every character that is a ⌘ chord, for binding them.
+pub const CHORDS: str = "nobwfprlagmis/,k12t\\"
+
+/// Whether `command` applies right now. Nothing runs under a dialog, except closing the palette.
+pub fn AppState.can_run(s: AppState, command: AppCommand) -> bool {
+    if s.dialog != .None && !(command == .CommandPalette && s.dialog is .CommandPalette { .. }) { return false }
+    let has_repo = s.has_repo()
+    let present = s.has_present_repo()
+    let has_remote = s.selected_repo() is .Some(r) && r.remote_url is .Some(_)
+    let has_forge = s.selected_repo() is .Some(q) && q.owner_repo() is .Some(_)
+    let on_branch = s.status.current_branch is .Some(_) && !s.status.is_detached && !s.status.is_unborn
+    let has_changes = !s.status.files.is_empty()
+    let idle = s.progress is .None
+    match command {
+        .ShowChanges => has_repo
+        .ShowHistory => has_repo
+        .ShowBranchesList => has_repo
+        .ShowWorktreesList => has_repo && s.shows_worktrees()
+        .FilterChangedFiles => has_repo
+        .Push => present && idle && (!has_remote || on_branch)
+        .Pull => has_remote && present && idle
+        .Fetch => has_remote && present && idle
+        .OpenInEditor => present
+        .OpenInTerminal => present
+        .ViewOnGitHub => has_forge
+        .NewWorktree => present
+        .RepositorySettings => present
+        .NewBranch => present
+        .MergeIntoCurrentBranch => present
+        .CreatePullRequest => s.can_create_pr()
+        .GenerateCommitMessage => present && s.selected_file_count() > 0 && !s.generating_commit_message
+        .OpenReflog => present
+        .RefreshRepository => has_repo
+        .PruneWorktrees => present
+        .StashAllChanges => present && has_changes && idle && !s.stash_in_flight
+        .DiscardAllChanges => present && has_changes
+        _ => true
+    }
+}
+
+/// Run `command` if it applies; returns whether it did.
+pub fn AppState.run_command(mut s: AppState, command: AppCommand) -> bool {
+    if !s.can_run(command) { return false }
+    let repo_id = if s.selected_repo() is .Some(r) { r.id.clone() } else { "" }
+    match command {
+        .About => s.dialog = .About
+        .KeyboardShortcuts => s.dialog = .KeyboardShortcuts
+        .Preferences => s.open_preferences(.Accounts)
+        .NewRepository => s.execute_context_action(.OpenCreateRepoDialog)
+        .AddLocalRepository => s.execute_context_action(.OpenAddLocalDialog)
+        .CloneRepository => s.execute_context_action(.OpenCloneDialog)
+        .ShowChanges => s.set_tab(.Changes)
+        .ShowHistory => s.set_tab(.History)
+        .ShowRepositoryList => s.toggle_foldout(.Repositories)
+        .ShowBranchesList => s.toggle_foldout(.Branches)
+        .ShowWorktreesList => s.toggle_foldout(.Worktrees)
+        .FilterChangedFiles => {
+            if s.active_tab == .Changes {
+                s.show_changes_filter = !s.show_changes_filter
+                if !s.show_changes_filter { s.changes_filter.set("") }
+            } else {
+                s.set_tab(.Changes)
+                s.show_changes_filter = true
+            }
+        }
+        .Push => s.push_or_publish()
+        .Pull => s.execute_context_action(.PullOrigin)
+        .Fetch => s.execute_context_action(.FetchOrigin)
+        .OpenInEditor => if s.active_repo_path() is .Some(path) { s.open_path_in_editor(path) }
+        .OpenInTerminal => s.open_in_terminal()
+        .ViewOnGitHub => s.execute_context_action(.ViewRepoOnGitHub)
+        .NewWorktree => s.execute_context_action(.NewWorktreeForRepo(move repo_id))
+        .RepositorySettings => s.execute_context_action(.OpenRepositorySettings(move repo_id))
+        .NewBranch => {
+            s.clear_modal_fields()
+            s.dialog = .CreateBranch { from_commit: .None, use_default_branch: false }
+        }
+        .MergeIntoCurrentBranch => s.open_merge_dialog()
+        .CreatePullRequest => s.execute_context_action(.OpenCreatePrDialog)
+        .GenerateCommitMessage => {
+            s.set_tab(.Changes)
+            s.trigger_generate_commit_message()
+        }
+        .CommandPalette => s.toggle_command_palette()
+        .ToggleSplitDiff => {
+            s.store.prefs.diff_mode = if s.store.prefs.diff_mode == .Unified { .Split } else { .Unified }
+            s.save_prefs()
+        }
+        .ToggleAllBranches => {
+            s.store.prefs.history_all_branches = !s.store.prefs.history_all_branches
+            s.save_prefs()
+            s.request_refresh()
+        }
+        .OpenReflog => s.execute_context_action(.OpenReflog)
+        .OpenCommandLog => s.execute_context_action(.OpenCommandLog)
+        .RefreshRepository => s.request_refresh()
+        .PruneWorktrees => s.execute_context_action(.PruneWorktrees)
+        .StashAllChanges => s.execute_context_action(.StashAllChanges)
+        .DiscardAllChanges => s.execute_context_action(.DiscardAllChanges)
+    }
+    s.context_menu = .None
+    s.diff_options_open = false
+    if !(command is .ShowRepositoryList | .ShowBranchesList | .ShowWorktreesList) { s.foldout = .None }
+    if s.dialog != .None { s.diff_search_open = false }
+    true
+}
+
+/// Whether nothing is drawn over the main panes, so plain keys act on them.
+pub fn AppState.main_has_keys(s: AppState) -> bool {
+    s.dialog == .None && s.foldout == .None && s.context_menu is .None && !s.diff_options_open
+}
+
+/// Indices into `status.files` in the order the Changes list shows them.
+pub fn AppState.visible_changes(s: AppState) -> Vec<u64> {
+    let query = graft.git.lower(s.changes_filter.value.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.status.files.len() {
+        if query.is_empty() || graft.git.lower(s.status.files[i].path).contains(query) { out.push(i) }
+    }
+    if !s.store.prefs.changes_tree_view { return out }
+    let files: Vec<u64> = []
+    for row in tree_rows(s.status.files, out, s.collapsed_changes_dirs) { if row is .File { index, .. } { files.push(index) } }
+    files
+}
+
+/// Indices into `commits` that match the History filter.
+pub fn AppState.visible_commits(s: AppState) -> Vec<u64> {
+    let q = graft.git.lower(s.history_filter.value.trim())
+    let all = q.is_empty() || s.history_search_active is .Some(_)
+    let out: Vec<u64> = []
+    for i in 0..s.commits.len() {
+        let c = s.commits[i]
+        if all || graft.git.lower(c.summary).contains(q) || graft.git.lower(c.body).contains(q)
+            || graft.git.lower(c.author_name).contains(q) || c.sha.starts_with(q) { out.push(i) }
+    }
+    out
+}
+
+/// The stash entry the Changes tab shows.
+pub fn AppState.viewed_stash(s: AppState) -> Option<view graft.git.StashEntry> {
+    if s.status.stashes.is_empty() { return .None }
+    s.status.stashes.get_view(std.num.min(s.active_stash_index, s.status.stashes.len() - 1))
+}
+
+/// The position after `cur` in a list of `n`, or the near end without one.
+fn step(cur: Option<u64>, down: bool, n: u64) -> u64 {
+    match cur {
+        .Some(i) => if down { std.num.min(i + 1, n - 1) } else if i > 0 { i - 1 } else { 0 }
+        .None => if down { 0 } else { n - 1 }
+    }
+}
+
+/// Move the selection of the visible list by one row.
+pub fn AppState.arrow(mut s: AppState, down: bool) {
+    if !s.main_has_keys() { return }
+    if s.active_tab == .History {
+        if s.compare_mode { return }
+        let rows = s.visible_commits()
+        if rows.is_empty() { return }
+        let cur: Option<u64> = if s.selected_commit_shas.is_empty() { .None } else { rows.find_index { i => s.commits[i].sha == s.selected_commit_shas[0] } }
+        let sha = s.commits[rows[step(cur, down, rows.len())]].sha.clone()
+        if s.selected_commit_shas.len() != 1 || s.selected_commit_shas[0] != sha { s.select_commit(sha, false, false) }
+        return
+    }
+    if s.viewing_stash {
+        let next: Option<(str, graft.git.FileChange)> = .None
+        if s.viewed_stash() is .Some(st) && !st.files.is_empty() {
+            let at: Option<u64> = if s.active_stash_file is .Some(p) { st.files.find_index { f => f.path == p } } else { .None }
+            next = .Some((st.ref_name.clone(), st.files[step(at, down, st.files.len())].clone()))
+        }
+        if move next is .Some((stash_ref, file)) && s.active_stash_file != .Some(file.path.clone()) { s.show_stash_file(stash_ref, file) }
+        return
+    }
+    let rows = s.visible_changes()
+    if rows.is_empty() { return }
+    let cur: Option<u64> = if s.active_change_path is .Some(p) { rows.find_index { i => s.status.files[i].path == p } } else { .None }
+    let path = s.status.files[rows[step(cur, down, rows.len())]].path.clone()
+    if s.active_change_path != .Some(path.clone()) { s.select_change_file(path) }
+}
+
+/// Show `file` of the stash `stash_ref` and load its diff.
+pub fn AppState.show_stash_file(mut s: AppState, stash_ref: str, file: graft.git.FileChange) {
+    s.active_stash_file = .Some(file.path.clone())
+    s.diff_revision += 1
+    if s.fixture_mode { return }
+    s.active_diff = .None
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    s.send_bg(.LoadStashFileDiff { repo_path: move repo_path, stash_ref: stash_ref.clone(), file: file.clone(), hide_whitespace: s.store.prefs.hide_whitespace_changes })
+}
+
+/// ⌘↩ in the Changes tab.
+pub fn AppState.commit_key(mut s: AppState) {
+    if s.main_has_keys() && s.active_tab == .Changes && s.can_commit() { s.trigger_commit() }
+}
+
+/// ⌘Z in the Changes tab takes back the last commit, once.
+pub fn AppState.undo_key(mut s: AppState) {
+    if s.main_has_keys() && s.active_tab == .Changes && s.has_present_repo() && !s.undo_in_flight && s.progress is .None && s.undo_commit is .Some(_) {
+        s.execute_context_action(.UndoCommit)
+    }
+}

@@ -1,0 +1,65 @@
+namespace graft.git
+
+test "a stash holds tracked and untracked files until it is dropped" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("stash")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("tracked.txt", "original\n", "init")?
+        stash_all_changes(mut g, r.path, "main")?
+        assert list_stashes(mut g, r.path)?.is_empty()
+
+        r.write("tracked.txt", "modified\n")?
+        r.write("un tracked.txt", "brand new\n")?
+        stash_all_changes(mut g, r.path, "feat/x")?
+        assert r.read("tracked.txt")? == "original\n" && !std.sys.Fs.exists(r.file("un tracked.txt"))?
+        let stashes = list_stashes(mut g, r.path)?
+        assert stashes.len() == 1 && stashes[0].branch_name == "feat/x" && stashes[0].message == ""
+        assert stashes[0].ref_name == "stash@{0}" && !stashes[0].files_loaded && stashes[0].files.is_empty()
+
+        let files = load_stash_files(mut g, r.path, "stash@{0}")?
+        assert files.len() == 2
+        assert find_change(files, "tracked.txt")?.status == .Modified && find_change(files, "un tracked.txt")?.status == .New
+
+        restore_stash(mut g, r.path, 0, false)?
+        assert r.read("tracked.txt")? == "modified\n" && r.read("un tracked.txt")? == "brand new\n"
+        assert list_stashes(mut g, r.path)?.len() == 1
+        drop_stash(mut g, r.path, 0)?
+        assert list_stashes(mut g, r.path)?.is_empty()
+        assert (try drop_stash(mut g, r.path, 0)) is .Err(.CommandFailed { .. })
+    }
+}
+
+test "a stash that conflicts is kept" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("stash-conflict")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        r.write("a.txt", "mine\n")?
+        stash_all_changes(mut g, r.path, "main")?
+        r.commit("a.txt", "theirs\n", "two")?
+        assert (try restore_stash(mut g, r.path, 0, true)) is .Err(.Conflict { .. })
+        assert list_stashes(mut g, r.path)?.len() == 1
+    }
+}
+
+test "stash names give the branch and message" {
+    assert parse_stash_subject("On main: !!Graft<feat/x>") == ("feat/x", "")
+    assert parse_stash_subject("On main: !!GitRune<old>") == ("old", "")
+    assert parse_stash_subject("!!Graft<b>") == ("b", "")
+    assert parse_stash_subject("On main: work: in progress") == ("main", "work: in progress")
+    assert parse_stash_subject("WIP on dev: 1234 subject") == ("dev", "1234 subject")
+    assert parse_stash_subject("something else") == ("", "something else")
+    assert stash_index("stash@{12}") == .Some(12)
+    for bad in ["stash@{}", "stash@{-1}", "stash@{1}x", "main", "--all", ""] { assert stash_index(bad) is .None }
+}
+
+test "stash refs that aren't stash refs are refused" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("stash-ref")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        for bad in ["", "HEAD", "--patch", "stash@{x}"] { assert (try load_stash_files(mut g, r.path, bad)) is .Err(.InvalidInput(_)) }
+    }
+}

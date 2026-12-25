@@ -1,0 +1,126 @@
+namespace graft.git
+
+/// Merges a branch that renamed `orig.txt` to `theirs.txt` into one that renamed it to `ours.txt`.
+fn merge_split_rename(mut g: Session, r: TestRepo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    r.commit("orig.txt", "line1\nline2\nline3\n", "base")?
+    let _ = r.git(["checkout", "-b", "side"])?
+    let _ = r.git(["mv", "orig.txt", "theirs.txt"])?
+    let _ = r.git(["commit", "-m", "rename to theirs"])?
+    let _ = r.git(["checkout", "main"])?
+    let _ = r.git(["mv", "orig.txt", "ours.txt"])?
+    let _ = r.git(["commit", "-m", "rename to ours"])?
+    assert (try merge_branch(mut g, r.path, "side", false)) is .Err(.Conflict { .. })
+    let status = r.git(["status", "--porcelain=v1"])?
+    assert status.contains("AU ours.txt") && status.contains("UA theirs.txt")
+}
+
+test "a conflicted merge keeps both sides and continues" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("both")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        assert (try merge_branch(mut g, r.path, "side", false)) is .Err(.Conflict { .. })
+        resolve_conflict_with(mut g, r.path, "shared.txt", .Both)?
+        let op = read_status(mut g, r.path)?.operation
+        assert op is .Merging { .. }
+        continue_operation(mut g, r.path, op)?
+        assert r.read("shared.txt")? == "from main\nfrom side\n"
+        assert read_status(mut g, r.path)?.operation is .None && r.git(["status", "--porcelain"])? == ""
+        assert r.git(["rev-list", "--parents", "-n1", "HEAD"])?.split(" ").len() == 3
+        assert (try continue_operation(mut g, r.path, .None)) is .Err(.InvalidInput(_))
+        assert (try abort_operation(mut g, r.path, .Bisecting)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a conflicted merge takes one side, waits for the rest, and can be aborted" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("side")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        let head = r.git(["rev-parse", "HEAD"])?
+        for mode in [ConflictResolution.Ours, .Theirs, .MarkResolved] {
+            assert (try merge_branch(mut g, r.path, "side", false)) is .Err(.Conflict { .. })
+            let op = read_status(mut g, r.path)?.operation
+            assert (try continue_operation(mut g, r.path, op)) is .Err(.Conflict { .. })
+            resolve_conflict_with(mut g, r.path, "shared.txt", mode)?
+            assert conflicted_files(mut g, r.path)?.is_empty()
+            let text = r.read("shared.txt")?
+            assert match mode {
+                .Ours => text == "from main\n"
+                .Theirs => text == "from side\n"
+                _ => text.contains("<<<<<<<")
+            }
+            abort_operation(mut g, r.path, op)?
+            assert r.git(["rev-parse", "HEAD"])? == head && r.git(["status", "--porcelain"])? == ""
+        }
+    }
+}
+
+test "a side that has no file removes it" {
+    provide { std.sys.Host } {
+        let g = Session {}
+        let dropped = TestRepo.open("au-ua-remove")?
+        defer TestRepo.close(move dropped)
+        merge_split_rename(mut g, dropped)?
+        resolve_conflict_side(mut g, dropped.path, "ours.txt", true)?
+        resolve_conflict_side(mut g, dropped.path, "theirs.txt", false)?
+        assert !std.sys.Fs.exists(dropped.file("ours.txt"))? && !std.sys.Fs.exists(dropped.file("theirs.txt"))?
+        assert dropped.git(["ls-files", "-u", "--", "ours.txt", "theirs.txt"])? == ""
+
+        let kept = TestRepo.open("au-ua-keep")?
+        defer TestRepo.close(move kept)
+        merge_split_rename(mut g, kept)?
+        resolve_conflict_side(mut g, kept.path, "ours.txt", false)?
+        resolve_conflict_side(mut g, kept.path, "theirs.txt", true)?
+        assert kept.read("ours.txt")? == "line1\nline2\nline3\n" && kept.read("theirs.txt")? == "line1\nline2\nline3\n"
+        assert kept.git(["ls-files", "-u", "--", "ours.txt", "theirs.txt"])? == ""
+    }
+}
+
+test "taking the side that deleted a file deletes it" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("delete-side")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("f.txt", "base\n", "base")?
+        let _ = r.git(["checkout", "-b", "side"])?
+        let _ = r.git(["rm", "f.txt"])?
+        let _ = r.git(["commit", "-m", "delete"])?
+        let _ = r.git(["checkout", "main"])?
+        r.commit("f.txt", "edited\n", "edit")?
+        for take_deletion in [true, false] {
+            assert (try merge_branch(mut g, r.path, "side", false)) is .Err(.Conflict { .. })
+            resolve_conflict_side(mut g, r.path, "f.txt", take_deletion)?
+            assert std.sys.Fs.exists(r.file("f.txt"))? != take_deletion
+            assert conflicted_files(mut g, r.path)?.is_empty()
+            abort_operation(mut g, r.path, .Merging { source_branch: .None, conflicts: [] })?
+        }
+    }
+}
+
+test "keeping both sides won't write through links or outside the repository" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("both-escape")?
+        defer TestRepo.close(move r)
+        let outside = std.r#test.TempDir.with_prefix("graft-outside-")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let g = Session {}
+        let original = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n"
+        let target = std.path.join(outside.path(), "outside.txt")
+        std.sys.write_text(target, original)?
+        std.sys.Fs.symlink(target, r.file("link.txt"))?
+        std.sys.Fs.symlink(outside.path(), r.file("folder"))?
+        for bad in ["../outside.txt", "../${std.path.file_name(outside.path())?}/outside.txt", "link.txt", "folder/outside.txt"] {
+            assert (try resolve_conflict_with(mut g, r.path, bad, .Both)) is .Err(.InvalidInput(_))
+        }
+        assert std.sys.Fs.read_text(target)? == original
+    }
+}
+
+test "conflict markers are dropped and lookalikes kept" {
+    assert merge_conflict_both("before\n<<<<<<< HEAD\nours line\n<<<<<<<<\n=======\n>>>>>>>foo\ntheirs line\n>>>>>>> side\nafter\n") == "before\nours line\n<<<<<<<<\n>>>>>>>foo\ntheirs line\nafter\n"
+    assert merge_conflict_both("<<<<<<< a\r\nours\r\n||||||| base\r\nbase\r\n=======\r\ntheirs\r\n>>>>>>> b\r\n") == "ours\r\ntheirs\r\n"
+    assert merge_conflict_both("title\n=======\ntext without a newline") == "title\n=======\ntext without a newline"
+}

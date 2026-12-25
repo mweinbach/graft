@@ -1,0 +1,324 @@
+/// Which words differ between a removed line and the line that replaced it.
+///
+/// Myers' algorithm over words and the runs of white space between them, then the clean-up pass of the
+/// `similar` crate, so the same words light up as before.
+namespace graft.git
+
+/// Longer pairs of lines get no word highlights.
+const MAX_WORD_DIFF_BYTES: u64 = 16384
+/// Lines with more differing words than this count as changed throughout.
+const MAX_WORD_EDITS: i64 = 256
+/// Room for every diagonal from `-MAX_WORD_EDITS - 1` to `MAX_WORD_EDITS + 1`.
+const DIAGONALS: u64 = 515
+
+@derive(Copy)
+struct Word {
+    start: u64
+    end: u64
+    hash: u64
+}
+
+@derive(Copy, Eq)
+enum WordOpKind {
+    Equal
+    Delete
+    Insert
+}
+
+/// A run of words: `old` counts for what is kept or deleted, `new` for what is kept or inserted.
+@derive(Copy)
+struct WordOp {
+    kind: WordOpKind
+    old: u64
+    new: u64
+    len: u64
+}
+
+/// Working storage, kept from one pair of lines to the next.
+struct WordDiffer {
+    old: Vec<Word> = []
+    new: Vec<Word> = []
+    ops: Vec<WordOp> = []
+    forward: Vec<i64> = std.Vec.filled(DIAGONALS, 0)
+    backward: Vec<i64> = std.Vec.filled(DIAGONALS, 0)
+}
+
+/// Marks the words that differ on each side of every removed line paired with an added one.
+fn WordDiffer.highlight(mut w: WordDiffer, mut lines: Vec<DiffLine>) {
+    let at: u64 = 0
+    while at < lines.len() {
+        let removed = at
+        while at < lines.len() && lines[at].kind == .Removed { at += 1 }
+        let added = at
+        while at < lines.len() && lines[at].kind == .Added { at += 1 }
+        for i in 0..std.num.min(added - removed, at - added) {
+            let spans = w.compare(lines[removed + i].text, lines[added + i].text)
+            lines[removed + i].word_highlights = spans.0.clone()
+            lines[added + i].word_highlights = spans.1.clone()
+        }
+        if at == removed { at += 1 }
+    }
+}
+
+/// The changed byte ranges of `old` and of `new`.
+fn WordDiffer.compare(mut w: WordDiffer, old: str, new: str) -> (Vec<Span>, Vec<Span>) {
+    if old.len() + new.len() > MAX_WORD_DIFF_BYTES { return ([], []) }
+    split_words(old, mut w.old)
+    split_words(new, mut w.new)
+    w.ops.clear()
+    w.conquer(old, new, Span { start: 0, end: w.old.len() }, Span { start: 0, end: w.new.len() })
+    w.compact(old, new, .Delete)
+    w.compact(old, new, .Insert)
+    let removed: Vec<Span> = []
+    let added: Vec<Span> = []
+    for op in w.ops {
+        if op.len == 0 { continue }
+        match op.kind {
+            .Delete => push_span(mut removed, w.old[op.old].start, w.old[op.old + op.len - 1].end)
+            .Insert => push_span(mut added, w.new[op.new].start, w.new[op.new + op.len - 1].end)
+            .Equal => {}
+        }
+    }
+    (removed, added)
+}
+
+fn push_span(mut spans: Vec<Span>, start: u64, end: u64) {
+    if !spans.is_empty() && spans[spans.len() - 1].end == start { spans[spans.len() - 1].end = end } else { spans.push(Span { start, end }) }
+}
+
+@overflow(wrap)
+fn split_words(text: str, mut out: Vec<Word>) {
+    out.clear()
+    let start: u64 = 0
+    let at: u64 = 0
+    let hash: u64 = 0
+    let in_space = false
+    while at < text.len() {
+        let b = text.byte(at)
+        let space = b == ' ' || (b >= '\t' && b <= '\r')
+        let next = at + 1
+        if b >= 0x80 {
+            let c = std.text.decode_char(text, at)
+            space = std.text.is_whitespace(c.c)
+            next = at + c.len
+        }
+        if space != in_space {
+            if at > start { out.push(Word { start, end: at, hash }) }
+            start = at
+            hash = 0
+            in_space = space
+        }
+        while at < next {
+            hash = (hash ^ text.byte(at).to_u64()) * 0x100000001b3 + 1
+            at += 1
+        }
+    }
+    if at > start { out.push(Word { start, end: at, hash }) }
+}
+
+fn WordDiffer.same(w: WordDiffer, old: str, new: str, i: u64, j: u64) -> bool {
+    let a = w.old[i]
+    let b = w.new[j]
+    if a.hash != b.hash || a.end - a.start != b.end - b.start { return false }
+    for k in 0..a.end - a.start { if old.byte(a.start + k) != new.byte(b.start + k) { return false } }
+    true
+}
+
+fn WordDiffer.common_prefix(w: WordDiffer, old: str, new: str, o: Span, n: Span) -> u64 {
+    let limit = std.num.min(o.end - o.start, n.end - n.start)
+    let len: u64 = 0
+    while len < limit && w.same(old, new, o.start + len, n.start + len) { len += 1 }
+    len
+}
+
+fn WordDiffer.common_suffix(w: WordDiffer, old: str, new: str, o: Span, n: Span) -> u64 {
+    let limit = std.num.min(o.end - o.start, n.end - n.start)
+    let len: u64 = 0
+    while len < limit && w.same(old, new, o.end - 1 - len, n.end - 1 - len) { len += 1 }
+    len
+}
+
+fn WordDiffer.push(mut w: WordDiffer, kind: WordOpKind, old: u64, new: u64, len: u64) {
+    if len > 0 { w.ops.push(WordOp { kind, old, new, len }) }
+}
+
+fn WordDiffer.conquer(mut w: WordDiffer, old: str, new: str, old_words: Span, new_words: Span) {
+    let o = old_words
+    let n = new_words
+    let prefix = w.common_prefix(old, new, o, n)
+    w.push(.Equal, o.start, n.start, prefix)
+    o.start += prefix
+    n.start += prefix
+    let suffix = w.common_suffix(old, new, o, n)
+    o.end -= suffix
+    n.end -= suffix
+    let split: Option<(u64, u64)> = if o.start < o.end && n.start < n.end { w.middle(old, new, o, n) } else { .None }
+    if split is .Some(at) {
+        w.conquer(old, new, Span { start: o.start, end: at.0 }, Span { start: n.start, end: at.1 })
+        w.conquer(old, new, Span { start: at.0, end: o.end }, Span { start: at.1, end: n.end })
+    } else {
+        w.push(.Delete, o.start, n.start, o.end - o.start)
+        w.push(.Insert, o.start, n.start, n.end - n.start)
+    }
+    w.push(.Equal, o.end, n.end, suffix)
+}
+
+/// A point on a shortest edit path between the two runs, found by searching from both ends at once.
+fn WordDiffer.middle(mut w: WordDiffer, old: str, new: str, o: Span, n: Span) -> Option<(u64, u64)> {
+    let zero = MAX_WORD_EDITS + 1
+    let old_len = (o.end - o.start).to_i64()
+    let new_len = (n.end - n.start).to_i64()
+    let delta = old_len - new_len
+    let odd = delta % 2 != 0
+    w.forward[(zero + 1).to_u64()] = 0
+    w.backward[(zero + 1).to_u64()] = 0
+    let rounds = std.num.min((old_len + new_len + 1) / 2 + 1, MAX_WORD_EDITS + 1)
+    for d in 0..rounds {
+        let k = d
+        while k >= 0 - d {
+            let x = furthest(w.forward, zero + k, k == 0 - d, k == d)
+            let y = x - k
+            let from = x
+            if x < old_len && y >= 0 && y < new_len {
+                x += w.common_prefix(old, new, Span { start: o.start + x.to_u64(), end: o.end }, Span { start: n.start + y.to_u64(), end: n.end }).to_i64()
+            }
+            w.forward[(zero + k).to_u64()] = x
+            let across = k - delta
+            if odd && across < d && across > 0 - d && x + w.backward[(zero - across).to_u64()] >= old_len {
+                return .Some((o.start + from.to_u64(), n.start + y.to_u64()))
+            }
+            k -= 2
+        }
+        k = d
+        while k >= 0 - d {
+            let x = furthest(w.backward, zero + k, k == 0 - d, k == d)
+            let y = x - k
+            if x < old_len && y >= 0 && y < new_len {
+                let run = w.common_suffix(old, new, Span { start: o.start, end: o.end - x.to_u64() }, Span { start: n.start, end: n.end - y.to_u64() }).to_i64()
+                x += run
+                y += run
+            }
+            w.backward[(zero + k).to_u64()] = x
+            let across = k - delta
+            if !odd && across <= d && across >= 0 - d && x + w.forward[(zero - across).to_u64()] >= old_len {
+                return .Some((o.end - x.to_u64(), n.end - y.to_u64()))
+            }
+            k -= 2
+        }
+    }
+    .None
+}
+
+/// Where a step onto diagonal `at` starts, coming from whichever neighbour got further.
+fn furthest(reached: Vec<i64>, at: i64, lowest: bool, highest: bool) -> i64 {
+    let below = (at - 1).to_u64()
+    let above = (at + 1).to_u64()
+    if lowest || (!highest && reached[below] < reached[above]) { reached[above] } else { reached[below] + 1 }
+}
+
+/// Slides each run of `kind` up and then down as far as equal words let it, joining runs that meet.
+fn WordDiffer.compact(mut w: WordDiffer, old: str, new: str, kind: WordOpKind) {
+    let at: u64 = 0
+    while at < w.ops.len() {
+        if w.ops[at].kind == kind {
+            at = w.slide_up(old, new, at)
+            at = w.slide_down(old, new, at)
+        }
+        at += 1
+    }
+}
+
+fn WordDiffer.slide_up(mut w: WordDiffer, old: str, new: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 {
+        let op = w.ops[at]
+        let above = w.ops[at - 1]
+        if above.kind == op.kind {
+            w.ops[at - 1].len += op.len
+            w.drop_op(at)
+        } else if above.kind != .Equal {
+            w.ops[at - 1] = op
+            w.ops[at] = above
+        } else {
+            let deleting = op.kind == .Delete
+            if deleting && (at < 2 || w.ops[at - 2].kind != .Delete) { break }
+            let old_end = if deleting { op.old + op.len } else { above.old + above.len }
+            let new_end = if deleting { above.new + above.len } else { op.new + op.len }
+            let len = if deleting { op.len } else { above.len }
+            let other = if deleting { above.len } else { op.len }
+            let run = w.common_suffix(old, new, Span { start: old_end - len, end: old_end }, Span { start: new_end - other, end: new_end })
+            if run > 0 {
+                if at + 1 < w.ops.len() && w.ops[at + 1].kind == .Equal {
+                    w.ops[at + 1].old -= run
+                    w.ops[at + 1].new -= run
+                    w.ops[at + 1].len += run
+                } else {
+                    w.add_op(at + 1, WordOp { kind: .Equal, old: old_end - run, new: new_end - run, len: run })
+                }
+                if deleting { w.ops[at].old -= run } else { w.ops[at].new -= run }
+                w.ops[at - 1].len -= run
+            } else if above.len > 0 {
+                break
+            }
+            if w.ops[at - 1].len > 0 { continue }
+            w.drop_op(at - 1)
+        }
+        at -= 1
+    }
+    at
+}
+
+fn WordDiffer.slide_down(mut w: WordDiffer, old: str, new: str, from: u64) -> u64 {
+    let at = from
+    while at + 1 < w.ops.len() {
+        let op = w.ops[at]
+        let below = w.ops[at + 1]
+        if below.kind == op.kind {
+            w.ops[at].len += below.len
+            w.drop_op(at + 1)
+        } else if below.kind != .Equal {
+            w.ops[at] = below
+            w.ops[at + 1] = op
+            at += 1
+        } else {
+            let deleting = op.kind == .Delete
+            if deleting && (at + 2 >= w.ops.len() || w.ops[at + 2].kind != .Delete) { break }
+            let old_start = if deleting { op.old } else { below.old }
+            let new_start = if deleting { below.new } else { op.new }
+            let len = if deleting { op.len } else { below.len }
+            let other = if deleting { below.len } else { op.len }
+            let run = w.common_prefix(old, new, Span { start: old_start, end: old_start + len }, Span { start: new_start, end: new_start + other })
+            if run > 0 {
+                if at > 0 && w.ops[at - 1].kind == .Equal {
+                    w.ops[at - 1].len += run
+                } else {
+                    w.add_op(at, WordOp { kind: .Equal, old: old_start, new: new_start, len: run })
+                    at += 1
+                }
+                if deleting { w.ops[at].old += run } else { w.ops[at].new += run }
+                w.ops[at + 1].old += run
+                w.ops[at + 1].new += run
+                w.ops[at + 1].len -= run
+            } else if below.len > 0 {
+                break
+            }
+            if w.ops[at + 1].len == 0 { w.drop_op(at + 1) }
+        }
+    }
+    at
+}
+
+fn WordDiffer.add_op(mut w: WordDiffer, at: u64, op: WordOp) {
+    w.ops.push(op)
+    let i = w.ops.len() - 1
+    while i > at {
+        w.ops[i] = w.ops[i - 1]
+        i -= 1
+    }
+    w.ops[at] = op
+}
+
+fn WordDiffer.drop_op(mut w: WordDiffer, at: u64) {
+    for i in at + 1..w.ops.len() { w.ops[i - 1] = w.ops[i] }
+    w.ops.truncate(w.ops.len() - 1)
+}

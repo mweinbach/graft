@@ -1,0 +1,509 @@
+/// What Graft's window can show and ask for: dialogs, menus, worker traffic and `AppState`.
+namespace graft
+
+@derive(Copy, Eq)
+pub enum SidebarTab {
+    Changes
+    History
+}
+
+@derive(Copy, Eq)
+pub enum Foldout {
+    None
+    Repositories
+    Worktrees
+    Branches
+}
+
+@derive(Copy, Eq)
+pub enum BranchFoldoutTab {
+    Branches
+    PullRequests
+}
+
+@derive(Copy, Eq)
+pub enum CompareTab {
+    Behind
+    Ahead
+}
+
+@derive(Copy, Eq)
+pub enum SettingsTab {
+    Accounts
+    Integrations
+    Git
+    Ai
+    Appearance
+    Prompts
+    Advanced
+}
+
+@derive(Copy, Eq)
+pub enum RepoSettingsTab {
+    Remote
+    IgnoredFiles
+    GitConfig
+    ForkBehavior
+}
+
+@derive(Copy, Eq)
+pub enum CloneTab {
+    GitHubCom
+    Origin
+    Enterprise
+    Url
+}
+
+@derive(Copy, Eq)
+pub enum MergeDialogMode {
+    Merge
+    SquashAndMerge
+    Rebase
+}
+
+/// Active modal dialog (mirrors GitHub Desktop popup stack).
+@derive(Eq)
+pub enum Dialog {
+    None
+    CloneRepository { tab: CloneTab, selected_url: Option<str> }
+    CreateRepository { init_readme: bool, gitignore_idx: u64, license_idx: u64 }
+    AddLocalRepository
+    PublishRepository { private: bool, account_idx: u64 }
+    CreateBranch { from_commit: Option<str>, use_default_branch: bool }
+    RenameBranch { old_name: str }
+    DeleteBranch { branch_name: str, delete_remote: bool, force: bool }
+    MergeOrRebase { mode: MergeDialogMode, selected_branch: Option<str> }
+    MergeConflicts
+    SwitchBranchDirty { target_branch: str, is_remote: bool, leave_on_current: bool }
+    SquashCommits { target_sha: str, source_shas: Vec<str> }
+    CherryPick { shas: Vec<str>, target_branch: Option<str> }
+    CreateWorktree { repo_id: Option<str>, create_new_branch: bool }
+    RenameWorktree { old_path: str, old_name: str }
+    DeleteWorktree { path: str, name: str, force: bool }
+    CreateTag { target_sha: str, push_to_remote: bool }
+    DiscardChanges { paths: Vec<str>, discard_all: bool }
+    DiscardSelectedLines { path: str, line_count: u64 }
+    ConfirmRemoveRepo { repo_id: str, name: str }
+    ConfirmDiscardStash { index: u64, branch: str }
+    ForcePushConfirm { branch: str }
+    ResetConfirm { sha: str, short_sha: str, summary: str, mode: graft.git.ResetMode }
+    RepoAlias { repo_id: str }
+    RepositorySettings { tab: RepoSettingsTab, draft_fork_behavior: graft.git.ForkBehavior }
+    Preferences { tab: SettingsTab }
+    PrChecks { pr_number: u64 }
+    CommandPalette { selected_index: u64 }
+    CreatePullRequest { draft: bool, base_branch: str, account_idx: u64, stack_on: Option<u64> }
+    RewordCommit { sha: str, short_sha: str }
+    DropCommitConfirm { sha: str, short_sha: str, summary: str }
+    Reflog
+    FileHistory { path: str }
+    CommandLog
+    KeyboardShortcuts
+    About
+}
+
+/// Top-level banner shown below the toolbar (conflict in progress, push rejected, error).
+@derive(Eq)
+pub enum Banner {
+    None
+    OperationInProgress { title: str, subtitle: str, conflict_count: u64 }
+    PushRejected { branch: str }
+    Success { message: str }
+    Error { message: str }
+}
+
+/// Right-click context menu state.
+pub struct ContextMenuState {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub items: Vec<ContextMenuItem> = []
+}
+
+@derive(Eq)
+pub enum ContextMenuAction {
+    DiscardFile(str)
+    DiscardAllChanges
+    StashAllChanges
+    IgnoreFile(str)
+    IgnoreExtension(str)
+    OpenFileInEditor(str)
+    RevealFile(str)
+    CopyFilePath(str)
+    CopyRelativePath(str)
+    IncludeAllFiles
+    ExcludeAllFiles
+    AmendCommit
+    UndoCommit
+    RevertCommit(str)
+    ResetCommit(str, graft.git.ResetMode)
+    CheckoutCommit(str)
+    CherryPickCommits(Vec<str>)
+    SquashSelectedCommits
+    CreateBranchFromCommit(str)
+    CreateTagOnCommit(str)
+    CopyCommitSha(str)
+    ViewCommitOnGitHub(str)
+    SwitchBranch(str, bool)
+    RenameBranch(str)
+    DeleteBranch(str)
+    MergeBranchIntoCurrent(str)
+    RebaseCurrentOnto(str)
+    CreateWorktreeForBranch(str)
+    OpenRepoInEditor(str)
+    OpenRepoInShell(str)
+    RevealRepo(str)
+    RenameRepoAlias(str)
+    OpenRepositorySettings(str)
+    NewWorktreeForRepo(str)
+    RemoveRepo(str)
+    DiscardSelectedLines
+    CheckoutPullRequest { number: u64, head_ref: str, head_sha: str, head_repo_clone_url: Option<str> }
+    OpenWorktreeInEditor(str)
+    OpenWorktreeInShell(str)
+    RevealWorktree(str)
+    RenameWorktree(str, str)
+    ToggleLockWorktree(str, bool)
+    DeleteWorktree(str, str)
+    FetchOrigin
+    PullOrigin
+    PullRebaseOrigin
+    ForcePushOrigin
+    ViewRepoOnGitHub
+    CreateIssueOnGitHub
+    OpenCloneDialog
+    OpenCreateRepoDialog
+    OpenAddLocalDialog
+    DiscardFiles(Vec<str>)
+    ViewFileHistory(str)
+    RewordCommit(str)
+    DropCommit(str)
+    FixupCommit { source_sha: str, target_sha: str }
+    PruneWorktrees
+    OpenCreatePrDialog
+    OpenReflog
+    OpenCommandLog
+    CopyText(str, str)
+    ResolveConflictWith { path: str, mode: graft.git.ConflictResolution }
+    OriginSyncMirror
+    OriginPushLocal
+    OriginRepoDoctor
+    OriginStackAction(str)
+}
+
+@derive(Eq)
+pub enum ContextMenuItem {
+    Action { label: str, shortcut: Option<str>, danger: bool, enabled: bool, action: ContextMenuAction }
+    Separator
+}
+
+/// Active drag gesture in History (squash/reorder/cherry-pick) or Diff gutter.
+pub enum DragState {
+    None
+    HistoryCommits { shas: Vec<str>, anchor_index: u64, pointer_x: f32, pointer_y: f32, hover_squash_index: Option<u64>, hover_reorder_before: Option<u64>, hover_branch_target: bool }
+    DiffGutterSelect { anchor_flat: u64, select_value: bool }
+}
+
+/// Toast notification in the bottom-right corner.
+pub struct ToastNotice {
+    pub id: u64 = 0
+    pub message: str = ""
+    pub is_error: bool = false
+    pub expires_at: f64 = 0.0
+}
+
+/// Envelope tagging every command sent to the background worker with the active repo generation
+/// and a monotonic sequence number so stale responses can be dropped safely on the UI thread.
+pub struct BgRequest {
+    pub generation: u64 = 0
+    pub seq: u64 = 0
+    pub cmd: BgCommand
+}
+
+/// Envelope tagging every worker reply with the originating request's generation and sequence.
+pub struct BgReply {
+    pub generation: u64 = 0
+    pub seq: u64 = 0
+    pub event: BgEvent
+}
+
+/// Commands dispatched from UI thread to the background git/GitHub worker thread.
+pub enum BgCommand {
+    BootstrapApp { initial_path: Option<str>, explicit: bool }
+    RefreshRepo { repo_path: str, default_branch: str, all_branches: bool }
+    LoadWorkingDiff { repo_path: str, file: graft.git.FileChange, hide_whitespace: bool, context_lines: u32, force_large: bool }
+    LoadCommitDetails { repo_path: str, commits: Vec<graft.git.Commit> }
+    LoadCommitFileDiff { repo_path: str, commit_shas: Vec<str>, file: graft.git.FileChange, hide_whitespace: bool, context_lines: u32, force_large: bool }
+    LoadStashFileDiff { repo_path: str, stash_ref: str, file: graft.git.FileChange, hide_whitespace: bool }
+    LoadMoreCommits { repo_path: str, skip: u64, search_query: Option<str>, all_branches: bool }
+    SearchCommits { repo_path: str, query: str }
+    CompareBranch { repo_path: str, base_branch: str }
+    CreateCommit { repo_path: str, req: graft.git.CommitRequest }
+    UndoLastCommit { repo_path: str }
+    RevertCommit { repo_path: str, sha: str }
+    ResetToCommit { repo_path: str, sha: str, mode: graft.git.ResetMode }
+    CheckoutCommit { repo_path: str, sha: str }
+    CherryPick { repo_path: str, target_branch: str, shas: Vec<str> }
+    SquashCommits { repo_path: str, target_sha: str, source_shas: Vec<str>, summary: str, description: str }
+    ReorderCommits { repo_path: str, moved_shas: Vec<str>, before_sha: Option<str> }
+    CreateBranch { repo_path: str, name: str, start_point: Option<str> }
+    SwitchBranch { repo_path: str, name: str, is_remote: bool, stash_first: bool }
+    RenameBranch { repo_path: str, old_name: str, new_name: str }
+    DeleteBranch { repo_path: str, name: str, force: bool, delete_remote: bool }
+    PreviewMerge { repo_path: str, source_branch: str }
+    MergeBranch { repo_path: str, source_branch: str, squash: bool }
+    RebaseBranch { repo_path: str, base_branch: str }
+    ContinueOp { repo_path: str, op: graft.git.RepoOperationState }
+    AbortOp { repo_path: str, op: graft.git.RepoOperationState }
+    ResolveConflict { repo_path: str, path: str, use_theirs: bool }
+    DiscardFiles { repo_path: str, files: Vec<graft.git.FileChange>, permanently: bool }
+    DiscardSelectedLines { repo_path: str, file: graft.git.FileChange, selection: graft.git.LineSelection }
+    DiscardAll { repo_path: str }
+    CheckoutPullRequest { repo_path: str, number: u64, head_ref: str, head_sha: str, head_repo_clone_url: Option<str> }
+    IgnorePattern { repo_path: str, pattern: str }
+    StashAll { repo_path: str, branch_name: str }
+    RestoreStash { repo_path: str, index: u64, drop_after: bool }
+    DropStash { repo_path: str, index: u64 }
+    CreateTag { repo_path: str, name: str, target_sha: str, message: Option<str> }
+    DeleteTag { repo_path: str, name: str, delete_remote: bool }
+    CreateWorktree { repo_path: str, target_path: str, branch_name: str, create_new_branch: bool, start_point: Option<str> }
+    RenameWorktree { repo_path: str, old_path: str, new_name: str }
+    DeleteWorktree { repo_path: str, path: str, force: bool }
+    ToggleLockWorktree { repo_path: str, path: str, lock: bool }
+    Fetch { repo_path: str }
+    Pull { repo_path: str, rebase: bool }
+    Push { repo_path: str, branch: str, set_upstream: bool, force_with_lease: bool }
+    /// `number_folder` picks another name when `destination` is taken.
+    CloneRepo { url: str, destination: str, number_folder: bool, token: Option<str> }
+    InitRepo { opts: graft.git.InitRepoOptions }
+    AddLocalRepo { path: str }
+    PublishRepo { account: graft.git.GitAccount, repo_path: str, opts: graft.git.PublishRepoOptions }
+    SaveRepoSettings { repo_path: str, remote_url: str, gitignore: str, user_name: str, user_email: str }
+    DiscoverGitHubAccount
+    AuthenticateAccount { endpoint: str, token: str, is_enterprise: bool }
+    FetchRemoteRepos { account: graft.git.GitAccount }
+    FetchPullRequests { account: graft.git.GitAccount, owner: str, repo: str }
+    FetchCheckRuns { account: graft.git.GitAccount, owner: str, repo: str, sha: str }
+    RerunWorkflow { account: graft.git.GitAccount, owner: str, repo: str, run_id: u64, failed_only: bool }
+    FetchAutocomplete { account: graft.git.GitAccount, owner: str, repo: str }
+    WatchRepo { repo_path: str }
+    LoadStashFiles { repo_path: str, stash_ref: str }
+    PreviewRebase { repo_path: str, base_branch: str }
+    ResolveConflictWith { repo_path: str, path: str, mode: graft.git.ConflictResolution }
+    PruneWorktrees { repo_path: str }
+    RewordCommit { repo_path: str, sha: str, summary: str, description: str }
+    DropCommit { repo_path: str, sha: str }
+    FixupCommit { repo_path: str, source_sha: str, target_sha: str }
+    LoadReflog { repo_path: str }
+    LoadFileHistory { repo_path: str, path: str }
+    LoadConflictPreview { repo_path: str, path: str }
+    ListRemotes { repo_path: str }
+    AddRemote { repo_path: str, name: str, url: str }
+    SetRemoteUrl { repo_path: str, name: str, url: str }
+    RemoveRemote { repo_path: str, name: str }
+    PushTag { repo_path: str, remote: str, tag: str }
+    CreatePullRequest { account: graft.git.GitAccount, owner: str, repo: str, opts: graft.git.CreatePrOptions }
+    LoadCommandLogs
+    DiscoverOriginAccount
+    LoginOriginBrowser { hostname: Option<str> }
+    RerunCheckRun { account: graft.git.GitAccount, owner: str, repo: str, check_run_id: str }
+    FetchOriginRepoMeta { account: graft.git.GitAccount, repo_id: str, owner: str, repo: str }
+    OriginSyncMirror { account: Option<graft.git.GitAccount>, repo_path: str }
+    OriginPushLocal { account: Option<graft.git.GitAccount>, repo_path: str }
+    OriginRepoDoctor { account: Option<graft.git.GitAccount>, repo_path: str }
+    OriginStackAction { account: Option<graft.git.GitAccount>, repo_path: str, subcmd: str }
+    FetchOpenCodeModels { repo_path: Option<str> }
+    GenerateCommitMessage { repo_path: str, files: Vec<graft.git.FileChange>, branch: str, model: str }
+}
+
+/// Events the worker sends back to the UI thread.
+pub enum BgEvent {
+    AppBootstrapped { store: graft.git.PersistedStore, editors: Vec<graft.git.ExternalEditor>, shells: Vec<graft.git.ExternalShell>, warning: Option<str> }
+    RepoRefreshed { repo_path: str, status: graft.git.WorkingTreeStatus, branches: Vec<graft.git.Branch>, worktrees: Vec<graft.git.WorktreeInfo>, commits: Vec<graft.git.Commit>, tags: Vec<graft.git.TagInfo>, remotes: Vec<graft.git.RemoteInfo>, gitignore: str, repo_user_name: str, repo_user_email: str, last_fetched_epoch: Option<i64> }
+    WorkingDiffLoaded { path: str, diff: graft.git.FileDiffData }
+    CommitDetailsLoaded { details: graft.git.CommitDetails }
+    CommitFileDiffLoaded { path: str, diff: graft.git.FileDiffData }
+    StashFileDiffLoaded { path: str, diff: graft.git.FileDiffData }
+    MoreCommitsLoaded { commits: Vec<graft.git.Commit>, has_more: bool }
+    SearchCommitsLoaded { commits: Vec<graft.git.Commit> }
+    BranchCompareLoaded { compare: graft.git.BranchCompare }
+    MergePreviewLoaded { preview: graft.git.MergeTreePreview }
+    CommitCreated { undo: graft.git.UndoCommitInfo }
+    Progress(Option<graft.git.GitProgress>)
+    RepoAdded(graft.git.Repository)
+    AccountDiscovered(graft.git.GitAccount)
+    RemoteReposLoaded(Vec<graft.git.RemoteRepoInfo>)
+    PullRequestsLoaded(Vec<graft.git.PullRequest>)
+    CheckRunsLoaded { sha: str, runs: Vec<graft.git.CheckRun> }
+    AutocompleteLoaded(Vec<graft.git.AutocompleteItem>)
+    ActionSucceeded { message: str, refresh: bool }
+    ActionFailed { message: str, push_rejected: bool }
+    FsChanged { repo_path: str }
+    StashFilesLoaded { stash_ref: str, files: Vec<graft.git.FileChange> }
+    ReflogLoaded(Vec<graft.git.ReflogEntry>)
+    FileHistoryLoaded { path: str, commits: Vec<graft.git.Commit> }
+    ConflictPreviewLoaded { path: str, preview: str }
+    RemotesLoaded(Vec<graft.git.RemoteInfo>)
+    PullRequestCreated(graft.git.PullRequest)
+    CommandLogsLoaded(Vec<graft.git.GitCommandLog>)
+    OriginRepoMetaLoaded { repo_id: str, mirror_status: Option<str> }
+    OpenCodeModelsLoaded(Vec<graft.git.OpenCodeModelInfo>)
+    OpenCodeModelsFailed(str)
+    CommitMessageGenerated(graft.git.GeneratedCommitMessage)
+    CommitMessageFailed(str)
+}
+
+/// Everything the window shows, and the work it has asked for.
+pub struct AppState {
+    pub store: graft.git.PersistedStore = graft.git.PersistedStore {}
+    pub editors: Vec<graft.git.ExternalEditor> = []
+    pub shells: Vec<graft.git.ExternalShell> = []
+    pub system_dark: bool = true
+    pub active_worktree_path: Option<str> = .None
+    pub status: graft.git.WorkingTreeStatus = graft.git.WorkingTreeStatus {}
+    pub branches: Vec<graft.git.Branch> = []
+    pub worktrees: Vec<graft.git.WorktreeInfo> = []
+    pub commits: Vec<graft.git.Commit> = []
+    pub tags: Vec<graft.git.TagInfo> = []
+    pub pull_requests: Vec<graft.git.PullRequest> = []
+    pub remote_repos: Vec<graft.git.RemoteRepoInfo> = []
+    pub autocomplete_items: Vec<graft.git.AutocompleteItem> = []
+    pub active_tab: SidebarTab = .Changes
+    pub tab_direction: i8 = 0
+    pub selected_change_paths: Set<str> = []
+    pub active_change_path: Option<str> = .None
+    pub viewing_stash: bool = false
+    pub active_stash_file: Option<str> = .None
+    pub active_diff: Option<graft.git.FileDiffData> = .None
+    pub diff_context_lines: u32 = 3
+    pub diff_revision: u64 = 1
+    pub force_large_paths: Set<str> = []
+    pub diff_options_open: bool = false
+    pub commit_in_flight: bool = false
+    pub undo_in_flight: bool = false
+    pub stash_in_flight: bool = false
+    pub history_search_active: Option<str> = .None
+    pub repo_generation: u64 = 1
+    pub image_diff_mode: graft.git.ImageDiffMode = .TwoUp
+    pub image_swipe_fraction: f32 = 0.5
+    pub image_onion_opacity: f32 = 0.5
+    pub selected_commit_shas: Vec<str> = []
+    pub commit_details: Option<graft.git.CommitDetails> = .None
+    pub active_commit_file: Option<str> = .None
+    pub commit_file_diff: Option<graft.git.FileDiffData> = .None
+    pub compare_mode: bool = false
+    pub compare_tab: CompareTab = .Behind
+    pub compare_data: Option<graft.git.BranchCompare> = .None
+    pub commit_summary_expanded: bool = false
+    pub commit_summary: ui.TextField = ui.TextField {}
+    pub commit_description: graft.kit.TextArea = graft.kit.TextArea {}
+    pub amend_mode: bool = false
+    pub show_co_authors: bool = false
+    pub co_authors_input: ui.TextField = ui.TextField {}
+    pub co_authors: Vec<graft.git.CoAuthor> = []
+    pub undo_commit: Option<graft.git.UndoCommitInfo> = .None
+    pub show_changes_filter: bool = false
+    pub changes_filter: ui.TextField = ui.TextField {}
+    pub history_filter: ui.TextField = ui.TextField {}
+    pub repo_filter: ui.TextField = ui.TextField {}
+    pub branch_filter: ui.TextField = ui.TextField {}
+    pub worktree_filter: ui.TextField = ui.TextField {}
+    pub clone_filter: ui.TextField = ui.TextField {}
+    pub modal_field_1: ui.TextField = ui.TextField {}
+    pub modal_field_2: ui.TextField = ui.TextField {}
+    pub modal_field_3: ui.TextField = ui.TextField {}
+    pub modal_textarea: graft.kit.TextArea = graft.kit.TextArea {}
+    pub merge_preview: Option<graft.git.MergeTreePreview> = .None
+    pub foldout: Foldout = .None
+    pub branch_foldout_tab: BranchFoldoutTab = .Branches
+    pub dialog: Dialog = .None
+    pub banner: Banner = .None
+    pub context_menu: Option<ContextMenuState> = .None
+    pub drag: DragState = .None
+    pub progress: Option<graft.git.GitProgress> = .None
+    pub toasts: Vec<ToastNotice> = []
+    pub next_toast_id: u64 = 1
+    /// Seconds since 1970, set before every update.
+    pub clock_secs: f64 = 0.0
+    pub zone: ZoneTable = ZoneTable {}
+    pub last_auto_fetch_secs: f64 = 0.0
+    pub sidebar_width: f32 = 260.0
+    pub commit_files_width: f32 = 240.0
+    pub dragging_sidebar_resize: bool = false
+    pub dragging_commit_files_resize: bool = false
+    pub repo_gitignore_cache: str = ""
+    pub repo_user_name_cache: str = ""
+    pub repo_user_email_cache: str = ""
+    pub repo_settings_loaded: bool = false
+    /// Whether a worker is attached; without one no request is numbered or queued.
+    pub worker_up: bool = false
+    /// Requests for the worker, in order; the main loop drains them.
+    pub outbox: Vec<BgRequest> = []
+    /// Host work for the main loop, in order.
+    pub effects: Vec<Effect> = []
+    pub fixture_mode: bool = false
+    pub bootstrapped: bool = false
+    pub next_request_seq: u64 = 1
+    pub pending_working_diff_seq: u64 = 0
+    pub pending_commit_diff_seq: u64 = 0
+    pub pending_stash_diff_seq: u64 = 0
+    pub pending_conflict_preview_seq: u64 = 0
+    pub pending_search_seq: u64 = 0
+    pub pending_more_commits_seq: u64 = 0
+    pub pending_compare_seq: u64 = 0
+    pub pending_merge_preview_seq: u64 = 0
+    pub pending_commit_details_seq: u64 = 0
+    pub pending_undo_seq: u64 = 0
+    pub pending_stash_seq: u64 = 0
+    pub pending_commit_msg_seq: u64 = 0
+    pub pending_commit_seq: u64 = 0
+    pub pending_stash_files_seq: u64 = 0
+    pub pending_reflog_seq: u64 = 0
+    pub pending_file_history_seq: u64 = 0
+    pub pending_remotes_seq: u64 = 0
+    pub pending_refresh_seq: u64 = 0
+    pub status_revision: u64 = 1
+    pub history_revision: u64 = 1
+    pub remotes: Vec<graft.git.RemoteInfo> = []
+    pub commit_graph: Vec<graft.git.CommitGraphRow> = []
+    pub has_more_commits: bool = false
+    pub loading_more_commits: bool = false
+    pub history_loading: bool = false
+    pub reflog_entries: Vec<graft.git.ReflogEntry> = []
+    pub file_history_commits: Vec<graft.git.Commit> = []
+    pub conflict_preview_path: Option<str> = .None
+    pub conflict_preview_text: str = ""
+    pub conflict_preview_loading: bool = false
+    pub command_logs: Vec<graft.git.GitCommandLog> = []
+    pub commit_error: Option<str> = .None
+    pub active_stash_index: u64 = 0
+    pub diff_context_by_file: Map<str, u32> = []
+    pub diff_search_open: bool = false
+    pub diff_search: ui.TextField = ui.TextField {}
+    pub diff_search_match_index: u64 = 0
+    pub pr_filter: ui.TextField = ui.TextField {}
+    pub merge_filter: ui.TextField = ui.TextField {}
+    pub palette_query: ui.TextField = ui.TextField {}
+    pub remote_name_input: ui.TextField = ui.TextField {}
+    pub remote_url_input: ui.TextField = ui.TextField {}
+    pub foldout_selected_index: u64 = 0
+    pub collapsed_changes_dirs: Set<str> = []
+    pub collapsed_history_dirs: Set<str> = []
+    pub pending_discard_selection: Option<(graft.git.FileChange, graft.git.LineSelection)> = .None
+    pub opencode_models: Vec<graft.git.OpenCodeModelInfo> = []
+    pub loading_opencode_models: bool = false
+    pub opencode_models_error: Option<str> = .None
+    pub model_filter: ui.TextField = ui.TextField {}
+    pub generating_commit_message: bool = false
+    pub commit_msg_snapshot: Option<(str, str)> = .None
+    /// State only the views use: scroll positions, open sections.
+    pub foldouts_ui: graft.foldouts.Local = graft.foldouts.Local {}
+    pub changes_ui: graft.changes.Local = graft.changes.Local {}
+    pub history_ui: graft.history.Local = graft.history.Local {}
+    pub diff_ui: graft.diff_view.Local = graft.diff_view.Local {}
+    pub palette_ui: graft.palette.Local = graft.palette.Local {}
+    pub repo_dialogs_ui: graft.dialogs.repo.Local = graft.dialogs.repo.Local {}
+    pub settings_ui: graft.dialogs.settings.Local = graft.dialogs.settings.Local {}
+    pub branch_dialogs_ui: graft.dialogs.branch.Local = graft.dialogs.branch.Local {}
+    pub extra_dialogs_ui: graft.dialogs.extras.Local = graft.dialogs.extras.Local {}
+    pub info_dialogs_ui: graft.dialogs.info.Local = graft.dialogs.info.Local {}
+}

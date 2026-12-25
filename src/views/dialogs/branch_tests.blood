@@ -1,0 +1,305 @@
+namespace graft.dialogs.branch
+
+fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+/// The fixture's `name` scene with a worker that only records what it is sent.
+fn live_scene(name: str) -> graft.AppState {
+    let s = graft.AppState {}
+    assert(s.load_scene(name))
+    s.fixture_mode = false
+    s.worker_up = true
+    s
+}
+
+fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds: ui.Cmds<graft.Msg> = ui.Cmds.new()
+    update(mut s, move m, mut cmds)
+}
+
+fn open_window(s: graft.AppState) -> ui.Scene<graft.Msg> {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    redraw(mut w, s)
+    w
+}
+
+fn redraw(mut w: ui.Scene<graft.Msg>, s: graft.AppState) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+}
+
+fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else { assert(false); return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, ui.Input.Move { x, y }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Down { x, y }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Up { x, y }, graft.draw, on)
+    redraw(mut w, s)
+}
+
+fn card_id() -> ui.Id { ui.key("graft-root").child("dialog").child("centre").child("card") }
+
+fn footer_button(key: str) -> ui.Id { card_id().child("footer").child(key) }
+
+fn body_part(key: str) -> ui.Id { graft.shell.dialog_body_id().child(key) }
+
+test "a branch name is refused when empty, invalid or taken" {
+    let s = live_scene("create-branch")
+    assert(branch_error(s, "") == "Branch name cannot be empty.")
+    assert(branch_error(s, "main") == "A branch named 'main' already exists.")
+    assert(!branch_error(s, "a..b").is_empty())
+    assert(branch_error(s, "feat/new") == "")
+    // Another repository's branches aren't known, so only the spelling is checked.
+    assert(worktree_branch_error(s, "main", false) == "")
+}
+
+test "where a new branch starts" {
+    let s = live_scene("create-branch")
+    assert(start_point(s, .Some("abc"), false) == .Some("abc"))
+    assert(start_point(s, .None, true) == .Some("main"))
+    assert(start_point(s, .None, false) == .Some("feat/virtual-diff-gutter"))
+    s.status.is_detached = true
+    assert(start_point(s, .None, false) == .None && start_point(s, .None, true) == .Some("main"))
+    s.status.is_unborn = true
+    assert(start_point(s, .None, true) == .None)
+}
+
+test "the remote a branch tracks, with slashes in remote names" {
+    let s = live_scene("force-push")
+    assert(upstream_remote(s, "main") == .Some("origin"))
+    assert(upstream_remote(s, "fix/windows-crlf") == .None)
+    s.remotes = [graft.git.RemoteInfo { name: "team" }, graft.git.RemoteInfo { name: "team/core" }]
+    for i in 0..s.branches.len() { if s.branches[i].name == "main" { s.branches[i].upstream = .Some("team/core/main") } }
+    assert(upstream_remote(s, "main") == .Some("team/core"))
+    assert(default_remote(s) == .Some("team"))
+}
+
+test "worktree folders" {
+    assert(is_folder_name("graft-fix") && is_folder_name(""))
+    for bad in [".", "-x", "a/b", "a\\b", "a..b"] { assert(!is_folder_name(bad)) }
+    assert(worktree_folder("graft", "feat/new ui") == "graft-feat-new-ui")
+}
+
+test "typing a name and pressing Create Branch creates it" {
+    let s = live_scene("create-branch")
+    let w = open_window(s)
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox.is_empty() && s.dialog is .CreateBranch { .. })
+    click(mut w, mut s, body_part("current"))
+    assert(s.dialog is .CreateBranch { use_default_branch: false, .. })
+    s.modal_field_1.set("main")
+    redraw(mut w, s)
+    assert(w.rect_of(body_part("result")) is .Some(_))
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox.is_empty())
+    s.modal_field_1.set("feat/word diff")
+    redraw(mut w, s)
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox.len() == 1 && s.dialog == .None)
+    assert(s.outbox[0].cmd is .CreateBranch { name, start_point, .. } && name == "feat/word-diff" && start_point == .Some("feat/virtual-diff-gutter"))
+}
+
+test "the first fields are where the dialogs draw them" {
+    for name in ["create-branch", "rename-branch", "create-tag", "squash", "create-worktree", "merge"] {
+        let s = live_scene(name)
+        let w = open_window(s)
+        let .Some(id) = first_field(s.dialog) else { assert(false); return }
+        assert(w.rect_of(id) is .Some(_))
+    }
+    assert(first_field(.Reflog) is .None)
+}
+
+test "renaming needs a new name" {
+    let s = live_scene("rename-branch")
+    s.modal_field_1.set("fix/windows-crlf")
+    send(mut s, .Submit)
+    assert(s.outbox.is_empty())
+    s.modal_field_1.set("fix/crlf")
+    send(mut s, .Submit)
+    assert(s.outbox[0].cmd is .RenameBranch { old_name, new_name, .. } && old_name == "fix/windows-crlf" && new_name == "fix/crlf")
+}
+
+test "deleting a branch without an upstream never touches a remote" {
+    let s = live_scene("delete-branch")
+    s.dialog = .DeleteBranch { branch_name: "fix/windows-crlf", delete_remote: true, force: false }
+    let w = open_window(s)
+    assert(w.rect_of(body_part("remote")) is .None)
+    click(mut w, mut s, body_part("force"))
+    assert(w.rect_of(body_part("warning")) is .Some(_))
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox[0].cmd is .DeleteBranch { delete_remote: false, force: true, .. })
+}
+
+test "picking a branch or a mode asks for a preview" {
+    let s = live_scene("merge")
+    let w = open_window(s)
+    click(mut w, mut s, body_part("branches").child("rows").child("list").index(1).child("row").child("branch"))
+    assert(s.dialog is .MergeOrRebase { selected_branch: .Some(name), .. } && name == "fix/windows-crlf")
+    assert(s.outbox[0].cmd is .PreviewMerge { source_branch, .. } && source_branch == "fix/windows-crlf")
+    click(mut w, mut s, body_part("modes").child("rebase"))
+    assert(s.outbox[1].cmd is .PreviewRebase { base_branch, .. } && base_branch == "fix/windows-crlf")
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox[2].cmd is .RebaseBranch { .. } && s.dialog == .None)
+}
+
+test "the merge list leaves out the current branch and filters" {
+    let s = live_scene("merge")
+    let current = s.current_branch_name()
+    for i in merge_candidates(s, current) { assert(s.branches[i].name != current) }
+    s.merge_filter.set("CRLF")
+    let found = merge_candidates(s, current)
+    assert(found.len() == 1 && s.branches[found[0]].name == "fix/windows-crlf")
+}
+
+test "what the merge preview says" {
+    let p = graft.git.MergeTreePreview { source_branch: "main", target_branch: "dev", commits_to_merge: 1 }
+    assert(preview_text(p, .Merge) == "1 commit to merge. No conflicts.")
+    p.commits_to_merge = 3
+    assert(preview_text(p, .SquashAndMerge) == "3 commits to squash and merge. No conflicts.")
+    assert(preview_text(p, .Rebase) == "3 commits to replay onto main. No conflicts.")
+    p.conflicting_files = ["a", "b", "c", "d", "e"]
+    assert(preview_text(p, .Merge) == "5 conflicts with dev.")
+    let s = live_scene("merge")
+    s.merge_preview = .Some(move p)
+    let w = open_window(s)
+    assert(w.rect_of(body_part("preview").child("file-2")) is .Some(_) && w.rect_of(body_part("preview").child("more")) is .Some(_))
+}
+
+test "an unborn branch can only bring its changes" {
+    let s = live_scene("dirty-switch")
+    s.status.is_unborn = true
+    let w = open_window(s)
+    assert(w.rect_of(body_part("leave")) is .None)
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox[0].cmd is .SwitchBranch { stash_first: false, .. })
+}
+
+test "a new worktree goes beside the repository unless a path is given" {
+    let s = live_scene("create-worktree")
+    assert(command(s) is .None)
+    s.modal_field_1.set("feat/x")
+    assert(command(s) is .Some(.CreateWorktree { target_path, start_point, .. }) && target_path == "/workspace/graft-feat-x" && start_point == .Some("feat/virtual-diff-gutter"))
+    s.modal_field_2.set("bad..ref")
+    assert(command(s) is .None)
+    s.modal_field_2.set("main")
+    s.modal_field_3.set("/tmp/elsewhere")
+    assert(command(s) is .Some(.CreateWorktree { target_path, start_point, .. }) && target_path == "/tmp/elsewhere" && start_point == .Some("main"))
+    // The start point's field becomes the branch to check out, so it starts empty.
+    send(mut s, .ToggleNewBranch)
+    assert(s.modal_field_2.value == "" && command(s) is .None)
+    s.modal_field_2.set("main")
+    assert(command(s) is .Some(.CreateWorktree { branch_name, create_new_branch: false, start_point: .None, .. }) && branch_name == "main")
+}
+
+test "main and locked worktrees stay" {
+    let s = live_scene("create-worktree")
+    s.worktrees = [graft.git.WorktreeInfo { path: "/w/main", is_main: true }, graft.git.WorktreeInfo { path: "/w/locked", is_locked: true }]
+    s.modal_field_1.set("other")
+    s.dialog = .RenameWorktree { old_path: "/w/locked", old_name: "locked" }
+    assert(command(s) is .None)
+    s.dialog = .DeleteWorktree { path: "/w/main", name: "main", force: true }
+    assert(command(s) is .None)
+    let w = open_window(s)
+    assert(w.rect_of(body_part("blocked")) is .Some(_))
+    s.dialog = .DeleteWorktree { path: "/w/locked", name: "locked", force: false }
+    assert(command(s) is .None)
+    s.dialog = .DeleteWorktree { path: "/w/locked", name: "locked", force: true }
+    assert(command(s) is .Some(.DeleteWorktree { force: true, .. }))
+}
+
+test "a tag is pushed only when asked" {
+    let s = live_scene("create-tag")
+    s.modal_field_1.set("v9.0.0")
+    s.modal_textarea.set("Nine\n")
+    s.dialog = .CreateTag { target_sha: "abc", push_to_remote: false }
+    let w = open_window(s)
+    click(mut w, mut s, body_part("push"))
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox.len() == 2)
+    assert(s.outbox[0].cmd is .CreateTag { name, message, .. } && name == "v9.0.0" && message == .Some("Nine"))
+    assert(s.outbox[1].cmd is .PushTag { remote, tag, .. } && remote == "origin" && tag == "v9.0.0")
+}
+
+test "squashing needs a summary" {
+    let s = live_scene("squash")
+    send(mut s, .Submit)
+    assert(s.outbox.is_empty())
+    s.modal_field_1.set("One commit")
+    send(mut s, .Submit)
+    assert(s.outbox[0].cmd is .SquashCommits { summary, .. } && summary == "One commit")
+}
+
+test "cherry-picking goes to a local branch" {
+    let s = live_scene("cherry-pick")
+    let w = open_window(s)
+    click(mut w, mut s, body_part("branches").child("rows").child("list").index(0).child("row").child("branch"))
+    assert(s.dialog is .CherryPick { target_branch: .Some(name), .. } && name == "main")
+    s.dialog = .CherryPick { shas: ["abc"], target_branch: .Some("origin/main") }
+    assert(command(s) is .None)
+}
+
+test "discarding sends only files that are still changed" {
+    let s = live_scene("discard")
+    s.dialog = .DiscardChanges { paths: [s.status.files[0].path.clone(), "gone.txt"], discard_all: false }
+    assert(command(s) is .Some(.DiscardFiles { files, permanently: false, .. }) && files.len() == 1)
+    s.dialog = .DiscardChanges { paths: ["gone.txt"], discard_all: false }
+    let w = open_window(s)
+    click(mut w, mut s, footer_button("confirm"))
+    assert(s.outbox.is_empty() && s.dialog == .None)
+}
+
+test "a stash is dropped only if it is the one that was shown" {
+    let s = live_scene("discard")
+    s.status.stashes = [graft.git.StashEntry { index: 0, branch_name: "main", message: "wip", timestamp: 5 }]
+    s.dialog = .ConfirmDiscardStash { index: 0, branch: "main" }
+    let shown = s.clone()
+    s.status.stashes[0].timestamp = 6
+    send(mut s, .DropStash { index: 0, branch: "main", message: "wip", timestamp: 5 })
+    assert(s.outbox.is_empty() && s.dialog == .None && s.toasts.len() == shown.toasts.len() + 1)
+    let w = open_window(shown)
+    click(mut w, mut shown, footer_button("confirm"))
+    assert(shown.outbox[0].cmd is .DropStash { index: 0, .. } && shown.stash_in_flight)
+}
+
+test "a force push shows its progress" {
+    let s = live_scene("force-push")
+    send(mut s, .Submit)
+    assert(s.outbox[0].cmd is .Push { force_with_lease: true, set_upstream: false, .. })
+    assert(s.progress is .Some(p) && p.title == "Force pushing…" && p.description == "main")
+}
+
+test "a hard reset turns the dialog red and is confirmed there" {
+    let s = live_scene("reset")
+    let w = open_window(s)
+    let face = card_id().child("face")
+    click(mut w, mut s, face.child("body").child("pad").child("hard"))
+    assert(s.dialog is .ResetConfirm { mode: .Hard, .. })
+    click(mut w, mut s, face.child("footer").child("confirm"))
+    assert(s.outbox[0].cmd is .ResetToCommit { mode: .Hard, .. } && s.dialog == .None)
+}
+
+test "nothing is sent while something else runs" {
+    for name in ["delete-branch", "merge", "dirty-switch", "cherry-pick", "discard", "force-push", "reset"] {
+        let s = live_scene(name)
+        s.progress = .Some(graft.git.GitProgress {})
+        send(mut s, .Submit)
+        assert(s.outbox.is_empty() && s.dialog != .None)
+    }
+}
+
+test "long lists draw only the rows in view" {
+    let s = live_scene("discard")
+    s.status.files = [graft.git.FileChange { path: "f$i", status: .Untracked } for i in 0..3000]
+    s.dialog = .DiscardChanges { paths: [], discard_all: true }
+    let w = open_window(s)
+    let rows = body_part("files").child("rows").child("list")
+    assert(w.rect_of(rows.index(5)) is .Some(_) && w.rect_of(rows.index(100)) is .None)
+    send(mut s, .Scroll(1700.0))
+    redraw(mut w, s)
+    assert(w.rect_of(rows.index(101)) is .Some(_) && w.rect_of(rows.index(5)) is .None)
+}

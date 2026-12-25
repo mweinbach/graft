@@ -1,0 +1,31 @@
+namespace graft
+
+fn at(path: str) -> WatchRoot { WatchRoot { raw: path.clone(), real: "/private$path" } }
+
+test "build output and git's own bookkeeping are ignored" {
+    let w = WatchRoots { repo: at("/tmp/r") }
+    for p in ["/tmp/r/src/a.txt", "/private/tmp/r/a.txt", "/tmp/r", "/tmp/r/.git/HEAD", "/tmp/r/.git/refs/heads/main", "/tmp/r/index"] { assert !w.ignores(p) }
+    for p in ["/tmp/r/target/debug/x", "/private/tmp/r/web/node_modules/x", "/tmp/r/.git/index", "/tmp/r/.git/index.lock", "/tmp/r/.git/objects/ab/cd", "/tmp/r/.git/logs/HEAD"] { assert w.ignores(p) }
+    // A sibling whose name starts the same is not inside.
+    assert !w.repo.contains("/tmp/rest/a") && w.repo.contains("/tmp/r/a")
+}
+
+test "the watcher gets each folder ended by a NUL" {
+    let w = WatchRoots { repo: at("/r"), git_dirs: [at("/g")] }
+    assert w.spec() == std.bytes.of_str("/r\0/g\0")
+}
+
+test "a burst settles after a pause, or after two seconds of noise" {
+    let ms: u64 = 1000000
+    let b = Burst {}
+    assert !b.settle(5 * ms)
+    b.note(1000 * ms)
+    assert b.is_open() && !b.settle(1300 * ms)
+    b.note(1300 * ms)
+    assert !b.settle(1500 * ms) && b.settle(1700 * ms)
+    assert !b.is_open() && !b.settle(9000 * ms)
+
+    b.note(0)
+    b.note(1900 * ms)
+    assert !b.settle(1950 * ms) && b.settle(2000 * ms)
+}

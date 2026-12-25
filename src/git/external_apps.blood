@@ -1,0 +1,278 @@
+/// Finds the editors and terminals installed on this Mac, and opens files and folders in them.
+namespace graft.git
+
+struct EditorApp {
+    id: str
+    name: str
+    command: str
+    bundle_id: str
+}
+
+/// Editor apps, best known first. Each is found by its bundle, `NAME.app`.
+const EDITOR_APPS: [EditorApp; 52] = [
+    EditorApp { id: "grok-build", name: "Grok Build", command: "grok", bundle_id: "com.todesktop.230313mzl4w4u92" }
+    EditorApp { id: "cursor", name: "Cursor", command: "cursor", bundle_id: "com.todesktop.230313mzl4w4u92" }
+    EditorApp { id: "opencode", name: "OpenCode", command: "opencode", bundle_id: "ai.opencode.desktop" }
+    EditorApp { id: "opencode-beta", name: "OpenCode Beta", command: "opencode", bundle_id: "ai.opencode.desktop.beta" }
+    EditorApp { id: "opencode-dev", name: "OpenCode Dev", command: "opencode", bundle_id: "ai.opencode.desktop.dev" }
+    EditorApp { id: "antigravity", name: "Antigravity", command: "agy", bundle_id: "com.google.antigravity" }
+    EditorApp { id: "windsurf", name: "Windsurf", command: "windsurf", bundle_id: "com.exafunction.windsurf" }
+    EditorApp { id: "windsurf-next", name: "Windsurf - Next", command: "windsurf-next", bundle_id: "com.exafunction.windsurf-next" }
+    EditorApp { id: "t3-code", name: "T3 Code", command: "t3", bundle_id: "com.t3tools.t3code" }
+    EditorApp { id: "t3-code-nightly", name: "T3 Code (Nightly)", command: "t3", bundle_id: "com.t3tools.t3code" }
+    EditorApp { id: "kiro", name: "Kiro", command: "kiro", bundle_id: "dev.kiro.desktop" }
+    EditorApp { id: "trae", name: "Trae", command: "trae", bundle_id: "com.trae.app" }
+    EditorApp { id: "codex", name: "Codex", command: "codex", bundle_id: "com.openai.codex" }
+    EditorApp { id: "claude", name: "Claude", command: "claude", bundle_id: "com.anthropic.claudefordesktop" }
+    EditorApp { id: "claude-duet", name: "Claude Duet", command: "claude", bundle_id: "com.anthropic.aibo.macOS" }
+    EditorApp { id: "factory", name: "Factory", command: "factory", bundle_id: "com.electron.factory" }
+    EditorApp { id: "github-copilot", name: "GitHub Copilot", command: "copilot", bundle_id: "com.github.githubapp" }
+    EditorApp { id: "vscode", name: "Visual Studio Code", command: "code", bundle_id: "com.microsoft.VSCode" }
+    EditorApp { id: "vscode-insiders", name: "Visual Studio Code - Insiders", command: "code-insiders", bundle_id: "com.microsoft.VSCodeInsiders" }
+    EditorApp { id: "vscodium", name: "VSCodium", command: "codium", bundle_id: "com.vscodium" }
+    EditorApp { id: "zed", name: "Zed", command: "zed", bundle_id: "dev.zed.Zed" }
+    EditorApp { id: "zed-preview", name: "Zed Preview", command: "zed", bundle_id: "dev.zed.Zed-Preview" }
+    EditorApp { id: "sublime-text", name: "Sublime Text", command: "subl", bundle_id: "com.sublimetext.4" }
+    EditorApp { id: "nova", name: "Nova", command: "nova", bundle_id: "com.panic.Nova" }
+    EditorApp { id: "bbedit", name: "BBEdit", command: "bbedit", bundle_id: "com.barebones.bbedit" }
+    EditorApp { id: "textmate", name: "TextMate", command: "mate", bundle_id: "com.macromates.TextMate" }
+    EditorApp { id: "coteditor", name: "CotEditor", command: "cot", bundle_id: "com.coteditor.CotEditor" }
+    EditorApp { id: "codeedit", name: "CodeEdit", command: "codeedit", bundle_id: "app.codeedit.CodeEdit" }
+    EditorApp { id: "lapce", name: "Lapce", command: "lapce", bundle_id: "io.lapce" }
+    EditorApp { id: "pulsar", name: "Pulsar", command: "pulsar", bundle_id: "dev.pulsar-edit.pulsar" }
+    EditorApp { id: "positron", name: "Positron", command: "positron", bundle_id: "co.posit.positron" }
+    EditorApp { id: "neovide", name: "Neovide", command: "neovide", bundle_id: "com.neovide.neovide" }
+    EditorApp { id: "macvim", name: "MacVim", command: "mvim", bundle_id: "org.vim.MacVim" }
+    EditorApp { id: "emacs", name: "Emacs", command: "emacs", bundle_id: "org.gnu.Emacs" }
+    EditorApp { id: "xcode", name: "Xcode", command: "xed", bundle_id: "com.apple.dt.Xcode" }
+    EditorApp { id: "xcode-beta", name: "Xcode-beta", command: "xed", bundle_id: "com.apple.dt.Xcode" }
+    EditorApp { id: "android-studio", name: "Android Studio", command: "studio", bundle_id: "com.google.android.studio" }
+    EditorApp { id: "android-studio-preview", name: "Android Studio Preview", command: "studio", bundle_id: "com.google.android.studio" }
+    EditorApp { id: "rustrover", name: "RustRover", command: "rustrover", bundle_id: "com.jetbrains.rustrover" }
+    EditorApp { id: "intellij-idea", name: "IntelliJ IDEA", command: "idea", bundle_id: "com.jetbrains.intellij" }
+    EditorApp { id: "intellij-idea-ce", name: "IntelliJ IDEA CE", command: "idea", bundle_id: "com.jetbrains.intellij.ce" }
+    EditorApp { id: "webstorm", name: "WebStorm", command: "webstorm", bundle_id: "com.jetbrains.WebStorm" }
+    EditorApp { id: "pycharm", name: "PyCharm", command: "pycharm", bundle_id: "com.jetbrains.pycharm" }
+    EditorApp { id: "pycharm-ce", name: "PyCharm CE", command: "pycharm", bundle_id: "com.jetbrains.pycharm.ce" }
+    EditorApp { id: "goland", name: "GoLand", command: "goland", bundle_id: "com.jetbrains.goland" }
+    EditorApp { id: "clion", name: "CLion", command: "clion", bundle_id: "com.jetbrains.CLion" }
+    EditorApp { id: "phpstorm", name: "PhpStorm", command: "phpstorm", bundle_id: "com.jetbrains.PhpStorm" }
+    EditorApp { id: "rider", name: "Rider", command: "rider", bundle_id: "com.jetbrains.rider" }
+    EditorApp { id: "rubymine", name: "RubyMine", command: "rubymine", bundle_id: "com.jetbrains.rubymine" }
+    EditorApp { id: "datagrip", name: "DataGrip", command: "datagrip", bundle_id: "com.jetbrains.datagrip" }
+    EditorApp { id: "fleet", name: "Fleet", command: "fleet", bundle_id: "Fleet.app" }
+    EditorApp { id: "rstudio", name: "RStudio", command: "rstudio", bundle_id: "com.rstudio.desktop" }
+]
+
+/// Editors that run inside a terminal: id, name and program.
+const TERMINAL_EDITORS: [(str, str, str); 4] = [
+    ("neovim", "Neovim", "nvim")
+    ("helix", "Helix", "hx")
+    ("vim", "Vim", "vim")
+    ("nano", "nano", "nano")
+]
+
+/// Terminal apps: id, name and program.
+const SHELL_APPS: [(str, str, str); 17] = [
+    ("ghostty", "Ghostty", "ghostty")
+    ("ghostty-nightly", "Ghostty Nightly", "ghostty")
+    ("rex", "Rex", "rex")
+    ("rex-beta", "Rex Beta", "rex")
+    ("rex-nightly", "Rex Nightly", "rex")
+    ("warp", "Warp", "warp")
+    ("warp-preview", "WarpPreview", "warp")
+    ("iterm", "iTerm", "open")
+    ("wezterm", "WezTerm", "wezterm")
+    ("kitty", "kitty", "kitty")
+    ("alacritty", "Alacritty", "alacritty")
+    ("cmux", "cmux", "cmux")
+    ("cmux-nightly", "cmux NIGHTLY", "cmux")
+    ("rio", "Rio", "rio")
+    ("hyper", "Hyper", "hyper")
+    ("tabby", "Tabby", "tabby")
+    ("wave", "Wave", "wave")
+]
+
+const OPEN: str = "/usr/bin/open"
+
+/// The installed editors, best known first; the system's own choice when none is found.
+pub fn detect_external_editors() -> Vec<ExternalEditor> needs { std.sys.Fs, std.sys.Env } { editors_in(app_folders()) }
+
+fn editors_in(folders: Vec<str>) -> Vec<ExternalEditor> needs { std.sys.Fs, std.sys.Env } {
+    let found: Vec<ExternalEditor> = []
+    for app in EDITOR_APPS {
+        if find_app(folders, app.name) is .None { continue }
+        found.push(ExternalEditor { id: app.id.clone(), name: app.name.clone(), command: app.command.clone(), bundle_id: .Some(app.bundle_id.clone()) })
+    }
+    for entry in TERMINAL_EDITORS {
+        let (id, name, program) = entry
+        if resolve_binary(program) is .Some(command) { found.push(ExternalEditor { id: id.clone(), name: name.clone(), command }) }
+    }
+    if found.is_empty() { found.push(ExternalEditor { id: "system", name: "System Default", command: "open" }) }
+    found
+}
+
+/// The installed terminal apps, ending with Terminal itself.
+pub fn detect_external_shells() -> Vec<ExternalShell> needs { std.sys.Fs, std.sys.Env } { shells_in(app_folders()) }
+
+fn shells_in(folders: Vec<str>) -> Vec<ExternalShell> needs { std.sys.Fs } {
+    let found: Vec<ExternalShell> = []
+    for entry in SHELL_APPS {
+        let (id, name, command) = entry
+        if find_app(folders, name) is .Some(_) { found.push(ExternalShell { id: id.clone(), name: name.clone(), command: command.clone() }) }
+    }
+    found.push(ExternalShell { id: "terminal", name: "Terminal", command: "open" })
+    found
+}
+
+fn app_folders() -> Vec<str> needs { std.sys.Env } {
+    let folders: Vec<str> = ["/Applications"]
+    if std.sys.home_dir() is .Some(home) {
+        folders.push("$home/Applications/JetBrains Toolbox")
+        folders.push("$home/Applications")
+    }
+    folders
+}
+
+fn find_app(folders: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in folders {
+        let path = "$folder/$name.app"
+        if stat_target(path) is .Some(_) { return .Some(path) }
+    }
+    .None
+}
+
+/// What `path` leads to, through any links.
+fn stat_target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    if stat_target(path) is .Some(info) { info.kind is .Dir } else { false }
+}
+
+fn is_runnable(path: str) -> bool needs { std.sys.Fs } {
+    if stat_target(path) is .Some(info) { info.kind is .File && info.mode & 0o111 != 0 } else { false }
+}
+
+/// `name` when it is on `PATH`, or its full path in the folders where tools are usually installed,
+/// which an app opened from the Finder doesn't have on its `PATH`.
+pub fn resolve_binary(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !folder.is_empty() && is_runnable(std.path.join(folder, name)) { return .Some(name.clone()) }
+    }
+    let extra: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin"]
+    if std.sys.home_dir() is .Some(home) {
+        for folder in [".local/bin", ".opencode/bin", ".cargo/bin", ".bun/bin"] { extra.push("$home/$folder") }
+    }
+    for folder in extra {
+        let path = std.path.join(folder, name)
+        if is_runnable(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Opens `target` in `editor`; one that needs a terminal runs inside `shell`, or Terminal without one.
+pub fn open_in_editor_with_shell(editor: ExternalEditor, shell: Option<ExternalShell>, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    launch(editor_command(editor, shell, target, find_app(app_folders(), editor.name)))?
+}
+
+/// Opens `target` in `editor`.
+pub fn open_in_editor(editor: ExternalEditor, target: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    open_in_editor_with_shell(editor, .None, target)?
+}
+
+/// Opens a terminal window at `repo` in `shell`.
+pub fn open_in_shell(shell: ExternalShell, repo: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    launch(shell_command(shell, repo, find_app(app_folders(), shell.name)))?
+}
+
+/// Shows `target` in the Finder; when it is gone, opens the nearest folder that isn't.
+pub fn reveal_in_file_manager(target: str) needs { std.sys.Process, std.sys.Fs } fails { Error } { launch(reveal_command(target))? }
+
+/// The program and arguments that open `target`, given the editor's app bundle if it has one.
+fn editor_command(editor: ExternalEditor, shell: Option<ExternalShell>, target: str, bundle: Option<str>) -> Vec<str> {
+    let path = path_arg(target)
+    if runs_in_terminal(editor) { return terminal_editor_command(editor.command, shell, path) }
+    if bundle is .Some(app) { return [OPEN, "-a", app.clone(), "--", path] }
+    if editor.bundle_id is .Some(_) || editor.name.ends_with(".app") { return [OPEN, "-a", editor.name.clone(), "--", path] }
+    [editor.command.clone(), path]
+}
+
+fn runs_in_terminal(editor: ExternalEditor) -> bool {
+    match editor.id {
+        "neovim" | "nvim" | "vim" | "helix" | "hx" | "nano" => return true
+        _ => {}
+    }
+    if editor.bundle_id is .Some(_) { return false }
+    match lower(base_name(editor.command)) {
+        "nvim" | "vim" | "vi" | "hx" | "helix" | "nano" | "emacs" => true
+        _ => false
+    }
+}
+
+fn terminal_editor_command(program: str, shell: Option<ExternalShell>, path: str) -> Vec<str> {
+    let id = if shell is .Some(s) { s.id.clone() } else { "" }
+    let name = if shell is .Some(s) { s.name.clone() } else { "" }
+    match id {
+        "ghostty" | "ghostty-nightly" => [OPEN, "-na", name, "--args", "-e", program.clone(), path.clone()]
+        "kitty" => [OPEN, "-na", "kitty", "--args", program.clone(), path.clone()]
+        "alacritty" => [OPEN, "-na", "Alacritty", "--args", "-e", program.clone(), path.clone()]
+        "wezterm" => [OPEN, "-na", "WezTerm", "--args", "start", "--", program.clone(), path.clone()]
+        "iterm" => script_command("iTerm", "create window with default profile command (item 1 of argv)", program, path)
+        _ => script_command("Terminal", "do script (item 1 of argv)", program, path)
+    }
+}
+
+/// Asks `app` to run `program` on `path`. The command line is passed as an argument, never spliced
+/// into the script, so nothing in the path can become AppleScript.
+fn script_command(app: str, action: str, program: str, path: str) -> Vec<str> {
+    let args: Vec<str> = ["/usr/bin/osascript"]
+    for line in ["on run argv", "tell application \"$app\"", "activate", action.clone(), "end tell", "end run"] {
+        args.push("-e")
+        args.push(line.clone())
+    }
+    args.push("--")
+    args.push("${shell_quote(program)} ${shell_quote(path)}")
+    args
+}
+
+fn shell_quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+fn shell_command(shell: ExternalShell, repo: str, bundle: Option<str>) -> Vec<str> {
+    let app = if bundle is .Some(path) { path.clone() } else { shell.name.clone() }
+    [OPEN, "-a", app, "--", path_arg(repo)]
+}
+
+fn reveal_command(target: str) -> Vec<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(target) ?? false) { return [OPEN, "--", path_arg(nearest_folder(target))] }
+    if is_folder(target) { return [OPEN, "--", path_arg(target)] }
+    [OPEN, "-R", "--", path_arg(target)]
+}
+
+fn nearest_folder(target: str) -> str needs { std.sys.Fs } {
+    let path = target.clone()
+    while !path.is_empty() {
+        if is_folder(path) { return path }
+        path = std.path.parent(path) ?? ""
+    }
+    "."
+}
+
+/// `path` written so that no program reads it as an option.
+fn path_arg(path: str) -> str { if path.starts_with("-") { "./$path" } else { path.clone() } }
+
+/// Starts a program that keeps running after Graft quits.
+fn launch(command: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.Command { args: command.slice(1, command.len()), ..std.sys.command(command[0]) }
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, detached: true, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, quiet) catch { e => fail .Io(io_text(e)) }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: stuck, error } = move e
+            std.sys.IoChild.abort(move stuck)
+            fail .Io(io_text(error))
+        }
+    }
+}

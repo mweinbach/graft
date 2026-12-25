@@ -1,0 +1,202 @@
+/// The content pane without local changes: what to do next.
+namespace graft.changes
+
+/// Side of the illustration.
+const ART: f32 = 76.0
+
+/// One suggested next action.
+struct Suggestion {
+    key: str
+    title: str
+    detail: str = ""
+    /// Ends `detail` with a link to the settings.
+    settings_link: bool = false
+    /// Where else the action is found, and its shortcut.
+    place: str
+    keys: Vec<str> = []
+    button: str
+    primary: bool = false
+    enabled: bool = true
+    msg: graft.Msg
+}
+
+/// Whether the current branch could become a pull request.
+fn can_propose(s: graft.AppState) -> bool {
+    s.selected_repo() is .Some(r) && r.owner_repo() is .Some(_) && !s.status.is_detached && !s.status.is_unborn && s.current_branch_name() != r.default_branch
+}
+
+fn suggestions(s: graft.AppState) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let ahead = s.status.ahead_behind.ahead
+    let branch = s.current_branch_name()
+    let present = s.has_present_repo()
+    let forge = if s.selected_repo() is .Some(r) { r.host.forge_name() } else { "GitHub" }
+    if ahead > 0 {
+        out.push(Suggestion {
+            key: "push"
+            title: "Push commits to the origin remote"
+            detail: "You have $ahead local commit${if ahead == 1 { "" } else { "s" }} waiting to be pushed to $forge."
+            place: "Always available in the toolbar for local commits or"
+            keys: ["⌘", "P"]
+            button: "Push origin"
+            primary: true
+            enabled: present && s.progress is .None && !s.status.is_detached && !s.status.is_unborn
+            msg: .Run(.Push)
+        })
+    }
+    if !s.status.stashes.is_empty() {
+        out.push(Suggestion {
+            key: "stash"
+            title: "View your stashed changes"
+            detail: "Restore them, or discard them once you no longer need them."
+            place: "Find them at the bottom of the Changes tab"
+            button: "View stash"
+            primary: ahead == 0
+            msg: .Changes(.OpenStash)
+        })
+    }
+    if s.active_pr() is .Some(pr) {
+        out.push(Suggestion {
+            key: "view-pr"
+            title: "Pull request #${pr.number} is open for $branch"
+            detail: pr.title.clone()
+            place: "Branch menu"
+            button: "View Pull Request"
+            msg: .OpenUrl(pr.html_url.clone())
+        })
+    } else if can_propose(s) {
+        out.push(Suggestion {
+            key: "create-pr"
+            title: "Create a Pull Request from your current branch"
+            detail: "The $branch branch is ready to be reviewed on $forge."
+            place: "Branch menu or"
+            keys: ["⌘", "R"]
+            button: "Create Pull Request"
+            msg: .Act(.OpenCreatePrDialog)
+        })
+    }
+    out.push(Suggestion {
+        key: "editor"
+        title: "Open the repository in your external editor"
+        detail: "Select your editor in "
+        settings_link: true
+        place: "Repository menu or"
+        keys: ["⌘", "⇧", "A"]
+        button: if s.selected_editor() is .Some(e) { "Open in ${e.name}" } else { "Open in Editor" }
+        enabled: present
+        msg: .Run(.OpenInEditor)
+    })
+    out.push(Suggestion {
+        key: "reveal"
+        title: "View the files of your repository in Finder"
+        place: "Repository menu"
+        button: "Show in Finder"
+        enabled: present
+        msg: .Changes(.RevealRepo)
+    })
+    if s.selected_repo() is .Some(r) && !(r.host is .Other) {
+        out.push(Suggestion {
+            key: "forge"
+            title: "Open the repository page on $forge in your browser"
+            place: "Repository menu or"
+            keys: ["⌘", "⇧", "G"]
+            button: "View on $forge"
+            msg: .Act(.ViewRepoOnGitHub)
+        })
+    }
+    out.push(Suggestion {
+        key: "shell"
+        title: "Open the repository in your terminal"
+        detail: "Select your shell in "
+        settings_link: true
+        place: "Repository menu or"
+        keys: ["⌃", "`"]
+        button: "Open in Terminal"
+        enabled: present
+        msg: .Run(.OpenInTerminal)
+    })
+    out
+}
+
+/// Draws the No Local Changes pane, `w` by `h` points.
+pub fn empty(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    let main: Vec<Suggestion> = []
+    let rest: Vec<Suggestion> = []
+    for item in move suggestions(s) { if item.primary { main.push(move item) } else { rest.push(move item) } }
+    // The groups are ringed by a hairline outside the 580-point column.
+    let column = std.num.min(w - 88.0, 580.0) + 2.0
+    let side = std.num.max((w - column) / 2.0, 43.0)
+    v.scroll("no-changes", ui.Box { h: graft.kit.pt(h), pad: ui.Insets { left: side, top: 52.0, right: side, bottom: 39.0 } }) { mut v =>
+        v.col("content", ui.Box { w: graft.kit.pt(column), h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("title", ui.Box { h: .Hug, gap: 20.0, align: .End, pad: ui.Insets { left: 1.0, right: 1.0, bottom: 13.0 } }) { mut v =>
+                v.col("text", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                    graft.kit.line(mut v, "headline", "No local changes", graft.theme.xl(), t.text)
+                    wrapped(mut v, "hint", "There are no uncommitted changes in this repository. Here are some friendly suggestions for what to do next.", column - 22.0 - ART, graft.theme.ui_font(), t.text_secondary)
+                }
+                illustration(t, mut v)
+            }
+            if !main.is_empty() { suggestion_group(t, mut v, "main", main, column) }
+            if !rest.is_empty() { suggestion_group(t, mut v, "rest", rest, column) }
+        }
+    }
+}
+
+/// The faint ground is a part of the drawing with its own opacity, which a glyph cannot carry.
+fn illustration(t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let ink = if t.dark { graft.theme.mix(t.bg, t.text_muted, 0.55) } else { graft.theme.mix(t.bg, t.accent, 0.38) }
+    let unit = ART / 96.0
+    v.stack("art", ui.Box { w: graft.kit.pt(ART), h: graft.kit.pt(ART) }) { mut v =>
+        v.col("ground", ui.Box { pad: ui.Insets { left: 22.0 * unit, top: 68.0 * unit } }) { mut v =>
+            let faint = graft.kit.fill(mut v, graft.theme.mix(t.bg, ink, 0.22))
+            v.rect("fill", ui.Box { style: faint, w: graft.kit.pt(52.0 * unit), h: graft.kit.pt(8.0 * unit) })
+        }
+        graft.kit.icon(mut v, "glyph", graft.icons.EMPTY_CHANGES, ART, ink)
+    }
+}
+
+/// `text` wrapped to `w` points on whole lines; `kit.para` sets them at the font's own, tighter pitch.
+fn wrapped(mut v: ui.View<graft.Msg>, key: str, text: str, w: f32, font: ui.Font, ink: ui.Color) {
+    let lines = graft.kit.wrap(text, w) { part => v.measure_text(part, font) }
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
+        for i in 0..lines.len() { graft.kit.line(mut v, "$i", text[lines[i].start..lines[i].end].clone(), font, ink) }
+    }
+}
+
+fn suggestion_group(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, key: str, items: Vec<Suggestion>, w: f32) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS + 1.0, border_w: 1.0, border: .Some(t.border), bg: .Some(t.bg) })
+    v.col(key, ui.Box { style, h: .Hug, pad: ui.Insets.all(1.0) }) { mut v =>
+        for i in 0..items.len() { suggestion_row(t, mut v, items[i], w - 2.0, i + 1 < items.len()) }
+    }
+}
+
+fn suggestion_row(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, item: Suggestion, w: f32, divider: bool) {
+    let style = graft.kit.fill(mut v, if item.primary { t.suggested_bg } else { ui.Color.clear() }, if item.primary { graft.theme.RADIUS } else { 0.0 })
+    let kind = if item.primary { graft.kit.ButtonKind.Primary } else { graft.kit.ButtonKind.Secondary }
+    let button_w = std.num.max(v.measure_text(item.button, if item.primary { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }) + 24.0, 116.0)
+    let text_w = w - 64.0 - button_w
+    v.row(item.key, ui.Box { style, h: .Hug, gap: 20.0, align: .Center, pad: ui.Insets { left: 22.0, top: 18.0, right: 22.0, bottom: if divider { 17.0 } else { 18.0 } } }) { mut v =>
+        v.col("text", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            wrapped(mut v, "title", item.title, text_w, graft.theme.ui_semibold(), t.text)
+            if item.settings_link { settings_line(t, mut v, item.detail) } else if !item.detail.is_empty() { wrapped(mut v, "detail", item.detail, text_w, graft.theme.ui_font(), t.text_secondary) }
+            v.row("place", ui.Box { h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                graft.kit.line_w(mut v, "text", item.place, .Hug, graft.theme.ui_font(), t.text_muted)
+                if !item.keys.is_empty() { graft.kit.kbd_chord(mut v, t, "keys", item.keys) }
+            }
+        }
+        graft.kit.button_w(mut v, t, "go", item.button, graft.kit.pt(button_w), kind, item.enabled, item.msg.clone())
+    }
+    if divider { graft.kit.h_line(mut v, "${item.key}-line", t.border_muted) }
+}
+
+/// `text` followed by an underlined link to the settings.
+fn settings_line(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, text: str) {
+    v.row("detail", ui.Box { h: graft.kit.pt(16.0) }) { mut v =>
+        graft.kit.line_w(mut v, "text", text, .Hug, graft.theme.ui_font(), t.text_secondary)
+        v.stack("settings", ui.Box { w: graft.kit.pt(v.measure_text("Settings", graft.theme.ui_font())), h: graft.kit.pt(17.0) }) { mut v =>
+            v.on_click(.Changes(.OpenIntegrations))
+            v.describe(0, "Settings")
+            graft.kit.line(mut v, "label", "Settings", graft.theme.ui_font(), t.link)
+            v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.h_line(mut v, "line", t.link) }
+        }
+    }
+}

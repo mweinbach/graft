@@ -1,0 +1,649 @@
+/// What `AppState` can answer and change on its own; nothing here touches the host.
+namespace graft
+
+pub fn AppState.is_dark(s: AppState) -> bool {
+    match s.store.prefs.theme {
+        .Dark => true
+        .Light => false
+        .System => s.system_dark
+    }
+}
+
+pub fn AppState.selected_repo(s: AppState) -> Option<view graft.git.Repository> {
+    let .Some(id) = s.store.selected_repo_id else { return .None }
+    for i in 0..s.store.repositories.len() {
+        if s.store.repositories[i].id == id { return s.store.repositories.get_view(i) }
+    }
+    .None
+}
+
+/// Whether a repository is selected, and whether its folder is there too.
+pub fn AppState.has_repo(s: AppState) -> bool { s.selected_repo() is .Some(_) }
+
+pub fn AppState.has_present_repo(s: AppState) -> bool { s.selected_repo() is .Some(r) && !r.missing }
+
+pub fn AppState.active_repo_path(s: AppState) -> Option<str> {
+    if s.active_worktree_path is .Some(p) { return .Some(p.clone()) }
+    if s.selected_repo() is .Some(r) { .Some(r.path.clone()) } else { .None }
+}
+
+/// `active_repo_path` when the selected repository's folder exists.
+pub fn AppState.present_repo_path(s: AppState) -> Option<str> {
+    if s.has_present_repo() { s.active_repo_path() } else { .None }
+}
+
+pub fn AppState.current_branch_name(s: AppState) -> str {
+    if s.status.current_branch is .Some(b) { return b.clone() }
+    if s.status.is_detached { "detached HEAD" } else { "main" }
+}
+
+pub fn AppState.active_pr(s: AppState) -> Option<view graft.git.PullRequest> {
+    let .Some(branch) = s.status.current_branch else { return .None }
+    for i in 0..s.pull_requests.len() {
+        if s.pull_requests[i].head_ref == branch { return s.pull_requests.get_view(i) }
+    }
+    .None
+}
+
+/// The chosen editor, or the first one installed.
+pub fn AppState.selected_editor(s: AppState) -> Option<view graft.git.ExternalEditor> {
+    for i in 0..s.editors.len() {
+        if s.editors[i].id == s.store.prefs.selected_editor_id { return s.editors.get_view(i) }
+    }
+    s.editors.get_view(0)
+}
+
+pub fn AppState.selected_shell(s: AppState) -> Option<view graft.git.ExternalShell> {
+    for i in 0..s.shells.len() {
+        if s.shells[i].id == s.store.prefs.selected_shell_id { return s.shells.get_view(i) }
+    }
+    s.shells.get_view(0)
+}
+
+pub fn AppState.send_bg(mut s: AppState, move cmd: BgCommand) { let _ = s.try_send_bg(move cmd) }
+
+/// Queue `cmd` and return its sequence number, or 0 without a worker.
+pub fn AppState.send_bg_tracked(mut s: AppState, move cmd: BgCommand) -> u64 { s.try_send_bg(move cmd) ?? 0 }
+
+/// Queue `cmd` for the worker, tagged with the repository generation and a fresh number.
+/// Commands whose stale replies must be dropped also store that number in their `pending_*` slot.
+pub fn AppState.try_send_bg(mut s: AppState, move cmd: BgCommand) -> Option<u64> {
+    if !s.worker_up { return .None }
+    let seq = s.next_request_seq
+    s.next_request_seq += 1
+    match cmd {
+        .LoadWorkingDiff { .. } => s.pending_working_diff_seq = seq
+        .LoadCommitFileDiff { .. } => s.pending_commit_diff_seq = seq
+        .LoadStashFileDiff { .. } => s.pending_stash_diff_seq = seq
+        .LoadConflictPreview { .. } => s.pending_conflict_preview_seq = seq
+        .SearchCommits { .. } => s.pending_search_seq = seq
+        .LoadMoreCommits { .. } => s.pending_more_commits_seq = seq
+        .CompareBranch { .. } => s.pending_compare_seq = seq
+        .PreviewMerge { .. } => s.pending_merge_preview_seq = seq
+        .PreviewRebase { .. } => s.pending_merge_preview_seq = seq
+        .LoadCommitDetails { .. } => s.pending_commit_details_seq = seq
+        .UndoLastCommit { .. } => s.pending_undo_seq = seq
+        .StashAll { .. } => s.pending_stash_seq = seq
+        .RestoreStash { .. } => s.pending_stash_seq = seq
+        .DropStash { .. } => s.pending_stash_seq = seq
+        .GenerateCommitMessage { .. } => s.pending_commit_msg_seq = seq
+        .CreateCommit { .. } => s.pending_commit_seq = seq
+        .LoadStashFiles { .. } => s.pending_stash_files_seq = seq
+        .LoadReflog { .. } => s.pending_reflog_seq = seq
+        .LoadFileHistory { .. } => s.pending_file_history_seq = seq
+        .ListRemotes { .. } => s.pending_remotes_seq = seq
+        .RefreshRepo { .. } => s.pending_refresh_seq = seq
+        _ => ()
+    }
+    s.outbox.push(BgRequest { generation: s.repo_generation, seq, cmd: move cmd })
+    .Some(seq)
+}
+
+/// Put `text` on the clipboard and say so with `toast` (empty for silence).
+pub fn AppState.copy_text(mut s: AppState, text: str, toast: str) {
+    s.effects.push(.Copy(text.clone()))
+    if !toast.is_empty() { s.push_toast(toast, false) }
+}
+
+pub fn AppState.open_url(mut s: AppState, url: str) { s.effects.push(.OpenUrl(url.clone())) }
+
+pub fn AppState.open_path_in_editor(mut s: AppState, target: str) {
+    let editor: Option<graft.git.ExternalEditor> = if s.selected_editor() is .Some(e) { .Some(e.to_owned()) } else { .None }
+    let shell: Option<graft.git.ExternalShell> = if s.selected_shell() is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let .Some(editor) = move editor else {
+        s.push_toast("No external editor configured. Choose one in Preferences → Integrations.", true)
+        return
+    }
+    s.effects.push(.OpenInEditor { editor: move editor, shell: move shell, target: target.clone() })
+}
+
+pub fn AppState.open_path_in_shell(mut s: AppState, target: str) {
+    let shell: Option<graft.git.ExternalShell> = if s.selected_shell() is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let .Some(shell) = move shell else {
+        s.push_toast("No shell configured. Choose one in Preferences → Integrations.", true)
+        return
+    }
+    s.effects.push(.OpenInShell { shell: move shell, target: target.clone() })
+}
+
+/// The account that can act on the selected repository's host.
+pub fn AppState.account_for_selected_repo(s: AppState) -> Option<view graft.git.GitAccount> {
+    let .Some(r) = s.selected_repo() else { return .None }
+    match r.host {
+        .Origin { host, .. } => s.account_for_origin(host)
+        .GitHub { enterprise_host, .. } => s.account_for_host(enterprise_host)
+        .Other => .None
+    }
+}
+
+/// The Origin account whose endpoint is on `host`; never a GitHub one.
+pub fn AppState.account_for_origin(s: AppState, host: str) -> Option<view graft.git.GitAccount> {
+    let .Some(target) = extract_host(host) else { return .None }
+    for i in 0..s.store.accounts.len() {
+        if s.store.accounts[i].is_origin() && extract_host(s.store.accounts[i].endpoint) == .Some(target.clone()) { return s.store.accounts.get_view(i) }
+    }
+    .None
+}
+
+/// The GitHub account for `enterprise_host`, or for github.com without one.
+pub fn AppState.account_for_host(s: AppState, enterprise_host: Option<str>) -> Option<view graft.git.GitAccount> {
+    let want: Option<str> = if enterprise_host is .Some(h) { extract_host(h) } else { .None }
+    if enterprise_host is .Some(_) && want is .None { return .None }
+    for i in 0..s.store.accounts.len() {
+        let a = s.store.accounts.get_view(i)
+        if a is .Some(acc) && !acc.is_origin() && acc.is_enterprise == want.is_some() && (!acc.is_enterprise || extract_host(acc.endpoint) == want) { return a }
+    }
+    .None
+}
+
+/// The lower-case host of a URL, an authority or a bare host name, without user, port or path.
+pub fn extract_host(url_or_host: str) -> Option<str> {
+    let s = url_or_host.trim()
+    let from: u64 = 0
+    if s.contains("://") { from = (s.find("://") ?? 0) + 3 }
+    let host_from = from
+    let to = from
+    while to < s.len() && !(s.byte(to) == '/' || s.byte(to) == '?' || s.byte(to) == '#') {
+        if s.byte(to) == '@' { host_from = to + 1 }
+        to += 1
+    }
+    let bracketed = host_from < to && s.byte(host_from) == '['
+    if bracketed { host_from += 1 }
+    let end = host_from
+    while end < to && s.byte(end) != (if bracketed { ']' } else { ':' }) { end += 1 }
+    let host = s[host_from..end].trim()
+    if host.is_empty() { .None } else { .Some(graft.git.lower(host)) }
+}
+
+/// Lines of context to load around changes in `path`.
+pub fn AppState.context_lines_for(s: AppState, path: str) -> u32 { s.diff_context_by_file.lookup(path) ?? s.diff_context_lines }
+
+pub fn AppState.push_toast(mut s: AppState, message: str, is_error: bool) {
+    let id = s.next_toast_id
+    s.next_toast_id += 1
+    s.toasts.push(ToastNotice { id, message: message.clone(), is_error, expires_at: s.clock_secs + 4.0 })
+    if s.toasts.len() > 4 { let _ = s.toasts.remove(0) catch { NotFound { .. } => return } }
+}
+
+pub fn AppState.save_prefs(mut s: AppState) {
+    if !s.fixture_mode && s.bootstrapped { s.effects.push(.SaveStore) }
+}
+
+pub fn AppState.set_tab(mut s: AppState, tab: SidebarTab) {
+    if s.active_tab == tab { return }
+    s.tab_direction = if tab == .History { 1 } else { -1 }
+    s.active_tab = tab
+    s.diff_options_open = false
+    s.diff_search_match_index = 0
+}
+
+pub fn AppState.toggle_foldout(mut s: AppState, target: Foldout) {
+    s.context_menu = .None
+    s.diff_options_open = false
+    if s.foldout == target {
+        s.foldout = .None
+        return
+    }
+    s.foldout = target
+    s.foldout_selected_index = 0
+    s.foldouts_ui = graft.foldouts.Local {}
+    match target {
+        .Repositories => s.repo_filter.set("")
+        .Branches => {
+            s.branch_filter.set("")
+            s.pr_filter.set("")
+        }
+        .Worktrees => s.worktree_filter.set("")
+        .None => ()
+    }
+}
+
+/// Close the dialog and forget what it was working on.
+pub fn AppState.dismiss_dialog(mut s: AppState) {
+    if s.dialog is .Preferences { .. } {
+        s.clear_modal_fields()
+        s.remote_url_input.set("")
+    }
+    s.dialog = .None
+    s.merge_preview = .None
+    s.pending_discard_selection = .None
+    s.conflict_preview_path = .None
+    s.conflict_preview_text = ""
+    s.conflict_preview_loading = false
+    s.branch_dialogs_ui = graft.dialogs.branch.Local {}
+    s.extra_dialogs_ui = graft.dialogs.extras.Local {}
+    s.info_dialogs_ui = graft.dialogs.info.Local {}
+}
+
+/// Close the topmost overlay; false when there was none.
+pub fn AppState.close_overlays(mut s: AppState) -> bool {
+    if s.context_menu is .Some(_) {
+        s.context_menu = .None
+    } else if s.dialog != .None {
+        s.dismiss_dialog()
+    } else if s.foldout != .None {
+        s.foldout = .None
+    } else if s.diff_options_open {
+        s.diff_options_open = false
+    } else if s.diff_search_open {
+        s.diff_search_open = false
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn AppState.open_preferences(mut s: AppState, tab: SettingsTab) {
+    s.foldout = .None
+    s.diff_options_open = false
+    s.modal_textarea.clear()
+    s.modal_field_3.set("")
+    if tab == .Git {
+        s.modal_field_1.set(s.store.prefs.git_user_name)
+        s.modal_field_2.set(s.store.prefs.git_user_email)
+        s.modal_field_3.set(s.store.prefs.default_branch_name)
+        s.remote_url_input.set(s.store.prefs.clone_base_dir)
+    } else if tab == .Ai {
+        s.model_filter.set("")
+        if s.opencode_models.is_empty() && !s.loading_opencode_models { s.request_opencode_models() }
+    }
+    s.dialog = .Preferences { tab }
+}
+
+pub fn AppState.select_repository(mut s: AppState, repo_id: str) {
+    s.store.selected_repo_id = .Some(repo_id.clone())
+    s.active_worktree_path = .None
+    s.reset_repo_scoped_state()
+    s.save_prefs()
+    s.request_refresh()
+    s.request_github_metadata()
+}
+
+pub fn AppState.switch_worktree(mut s: AppState, path: str) {
+    s.active_worktree_path = .Some(path.clone())
+    s.reset_repo_scoped_state()
+    s.request_refresh()
+    s.request_github_metadata()
+}
+
+/// Forget everything about the repository shown so far, so replies about it are stale.
+/// Built from a fresh state, keeping what belongs to the app rather than to a repository.
+pub fn AppState.reset_repo_scoped_state(mut s: AppState) {
+    if s.dialog is .Preferences { .. } {
+        s.clear_modal_fields()
+        s.remote_url_input.set("")
+    }
+    s.repo_generation += 1
+    s.diff_revision += 1
+    s.status_revision += 1
+    s.history_revision += 1
+    s.foldout = .None
+    s.dialog = .None
+    s.context_menu = .None
+    s.drag = .None
+    s.progress = .None
+    s.banner = .None
+    s.status = graft.git.WorkingTreeStatus {}
+    s.branches.clear()
+    s.worktrees.clear()
+    s.commits.clear()
+    s.tags.clear()
+    s.remotes.clear()
+    s.pull_requests.clear()
+    s.autocomplete_items.clear()
+    s.commit_graph.clear()
+    s.reflog_entries.clear()
+    s.file_history_commits.clear()
+    s.selected_change_paths.clear()
+    s.selected_commit_shas.clear()
+    s.force_large_paths.clear()
+    s.collapsed_changes_dirs.clear()
+    s.collapsed_history_dirs.clear()
+    s.diff_context_by_file.clear()
+    s.active_change_path = .None
+    s.active_diff = .None
+    s.diff_context_lines = 3
+    s.diff_options_open = false
+    s.diff_search_open = false
+    s.diff_search.set("")
+    s.diff_search_match_index = 0
+    s.commit_details = .None
+    s.active_commit_file = .None
+    s.commit_file_diff = .None
+    s.viewing_stash = false
+    s.active_stash_file = .None
+    s.active_stash_index = 0
+    s.commit_summary.set("")
+    s.commit_description.clear()
+    s.co_authors.clear()
+    s.co_authors_input.set("")
+    s.show_co_authors = false
+    s.changes_filter.set("")
+    s.show_changes_filter = false
+    s.history_filter.set("")
+    s.history_search_active = .None
+    s.undo_commit = .None
+    s.commit_in_flight = false
+    s.undo_in_flight = false
+    s.stash_in_flight = false
+    s.amend_mode = false
+    s.commit_error = .None
+    s.generating_commit_message = false
+    s.commit_msg_snapshot = .None
+    s.compare_mode = false
+    s.compare_data = .None
+    s.merge_preview = .None
+    s.pending_discard_selection = .None
+    s.conflict_preview_path = .None
+    s.conflict_preview_text = ""
+    s.conflict_preview_loading = false
+    s.has_more_commits = false
+    s.loading_more_commits = false
+    s.history_loading = !s.fixture_mode
+    s.last_auto_fetch_secs = s.clock_secs
+    s.repo_gitignore_cache = ""
+    s.repo_user_name_cache = ""
+    s.repo_user_email_cache = ""
+    s.repo_settings_loaded = false
+    s.pending_conflict_preview_seq = 0
+    s.pending_search_seq = 0
+    s.pending_more_commits_seq = 0
+    s.pending_compare_seq = 0
+    s.pending_merge_preview_seq = 0
+    s.pending_commit_details_seq = 0
+    s.pending_undo_seq = 0
+    s.pending_stash_seq = 0
+    s.pending_commit_msg_seq = 0
+    s.pending_commit_seq = 0
+    s.pending_stash_files_seq = 0
+    s.pending_reflog_seq = 0
+    s.pending_file_history_seq = 0
+    s.pending_remotes_seq = 0
+    s.pending_refresh_seq = 0
+    s.changes_ui = graft.changes.Local {}
+    s.history_ui = graft.history.Local {}
+    s.diff_ui = graft.diff_view.Local {}
+}
+
+pub fn AppState.rebuild_commit_graph(mut s: AppState) {
+    s.commit_graph = graft.git.compute_commit_graph(s.commits)
+    s.history_revision += 1
+}
+
+/// Reload the repository from disk and watch it; no network.
+pub fn AppState.request_refresh(mut s: AppState) {
+    if s.fixture_mode { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let default_branch = if s.selected_repo() is .Some(r) { r.default_branch.clone() } else { "main" }
+    s.send_bg(.RefreshRepo { repo_path: repo_path.clone(), default_branch: move default_branch, all_branches: s.store.prefs.history_all_branches })
+    s.send_bg(.WatchRepo { repo_path: move repo_path })
+}
+
+/// Ask GitHub or Origin for pull requests, completions and the mirror state.
+pub fn AppState.request_github_metadata(mut s: AppState) {
+    if s.fixture_mode { return }
+    let account: Option<graft.git.GitAccount> = if s.account_for_selected_repo() is .Some(a) { .Some(a.to_owned()) } else { .None }
+    let .Some(account) = move account else { return }
+    let named: Option<graft.git.OwnerRepo> = if s.selected_repo() is .Some(r) { r.owner_repo() } else { .None }
+    let .Some(name) = move named else { return }
+    s.send_bg(.FetchPullRequests { account: account.clone(), owner: name.owner.clone(), repo: name.name.clone() })
+    s.send_bg(.FetchAutocomplete { account: account.clone(), owner: name.owner.clone(), repo: name.name.clone() })
+    let origin_id: Option<str> = if s.selected_repo() is .Some(r) && r.is_origin() { .Some(r.id.clone()) } else { .None }
+    if move origin_id is .Some(repo_id) {
+        s.send_bg(.FetchOriginRepoMeta { account: move account, repo_id: repo_id.clone(), owner: name.owner.clone(), repo: name.name.clone() })
+    }
+}
+
+pub fn AppState.clear_modal_fields(mut s: AppState) {
+    s.modal_field_1.set("")
+    s.modal_field_2.set("")
+    s.modal_field_3.set("")
+    s.modal_textarea.clear()
+}
+
+pub fn AppState.change_index(s: AppState, path: str) -> Option<u64> {
+    for i in 0..s.status.files.len() {
+        if s.status.files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+pub fn AppState.commit_index(s: AppState, sha: str) -> Option<u64> {
+    for i in 0..s.commits.len() {
+        if s.commits[i].sha == sha { return .Some(i) }
+    }
+    .None
+}
+
+/// Show `path` from the working tree and load its diff.
+pub fn AppState.select_change_file(mut s: AppState, path: str) {
+    let switched = s.viewing_stash || !(s.active_change_path is .Some(p) && p == path)
+    s.viewing_stash = false
+    s.active_change_path = .Some(path.clone())
+    s.selected_change_paths.clear()
+    let _ = s.selected_change_paths.insert(path.clone())
+    s.diff_search_match_index = 0
+    if s.fixture_mode { return }
+    if switched {
+        s.diff_context_lines = 3
+        s.active_stash_file = .None
+        s.active_diff = .None
+        s.diff_revision += 1
+    }
+    s.load_working_diff(path)
+}
+
+/// Ask for the working tree diff of `path` with the current options.
+pub fn AppState.load_working_diff(mut s: AppState, path: str) {
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let .Some(i) = s.change_index(path) else { return }
+    s.send_bg(.LoadWorkingDiff {
+        repo_path: move repo_path
+        file: s.status.files[i].clone()
+        hide_whitespace: s.store.prefs.hide_whitespace_changes
+        context_lines: s.context_lines_for(path)
+        force_large: s.force_large_paths.contains(path)
+    })
+}
+
+/// Select a commit: alone, added to or removed from the selection, or as a range from the first.
+pub fn AppState.select_commit(mut s: AppState, sha: str, additive: bool, range_extend: bool) {
+    let prev = s.selected_commit_shas.clone()
+    if range_extend && !s.selected_commit_shas.is_empty() {
+        if s.commit_index(s.selected_commit_shas[0]) is .Some(a) && s.commit_index(sha) is .Some(b) {
+            s.selected_commit_shas.clear()
+            for i in std.num.min(a, b)..=std.num.max(a, b) { s.selected_commit_shas.push(s.commits[i].sha.clone()) }
+        }
+    } else if additive {
+        if s.selected_commit_shas.contains(sha) {
+            if s.selected_commit_shas.len() > 1 { s.selected_commit_shas.retain { x => x != sha } }
+        } else {
+            s.selected_commit_shas.push(sha.clone())
+        }
+    } else {
+        s.selected_commit_shas = [sha.clone()]
+    }
+    if s.fixture_mode { return }
+    if s.selected_commit_shas != prev {
+        s.commit_details = .None
+        s.active_commit_file = .None
+        s.commit_file_diff = .None
+        s.commit_summary_expanded = false
+    }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let commits: Vec<graft.git.Commit> = []
+    for c in s.commits { if s.selected_commit_shas.contains(c.sha) { commits.push(c.clone()) } }
+    if !commits.is_empty() { s.send_bg(.LoadCommitDetails { repo_path: move repo_path, commits: move commits }) }
+}
+
+/// Files with at least one line included in the next commit.
+pub fn AppState.selected_file_count(s: AppState) -> u64 {
+    let n: u64 = 0
+    for f in s.status.files { if !f.selection.is_none() { n += 1 } }
+    n
+}
+
+pub fn AppState.can_commit(s: AppState) -> bool {
+    (s.selected_file_count() > 0 || s.amend_mode)
+        && !s.commit_summary.value.trim().is_empty()
+        && !s.commit_in_flight
+        && s.has_present_repo()
+}
+
+pub fn AppState.trigger_commit(mut s: AppState) {
+    if !s.can_commit() { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let req = graft.git.CommitRequest {
+        summary: s.commit_summary.value.clone()
+        description: s.commit_description.text.clone()
+        co_authors: s.co_authors.clone()
+        amend: s.amend_mode
+        files: s.status.files.clone()
+    }
+    if s.fixture_mode {
+        s.undo_commit = .Some(graft.git.UndoCommitInfo {
+            sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+            short_sha: "a1b2c3d"
+            summary: req.summary.clone()
+            body: req.description.clone()
+            co_authors: req.co_authors.clone()
+            timestamp: 1796140800
+        })
+        s.commit_summary.set("")
+        s.commit_description.clear()
+        s.co_authors.clear()
+        s.amend_mode = false
+        s.push_toast("Committed changes", false)
+        return
+    }
+    s.commit_error = .None
+    if s.try_send_bg(.CreateCommit { repo_path: move repo_path, req: move req }) is .Some(_) { s.commit_in_flight = true }
+}
+
+pub fn AppState.request_opencode_models(mut s: AppState) {
+    if s.fixture_mode || s.loading_opencode_models { return }
+    s.opencode_models_error = .None
+    let repo_path = s.active_repo_path()
+    if s.try_send_bg(.FetchOpenCodeModels { repo_path: move repo_path }) is .Some(_) {
+        s.loading_opencode_models = true
+    } else {
+        s.push_toast("Background worker is unavailable.", true)
+    }
+}
+
+/// Ask OpenCode to write a commit message for the included files.
+pub fn AppState.trigger_generate_commit_message(mut s: AppState) {
+    if s.generating_commit_message || s.selected_file_count() == 0 { return }
+    s.commit_error = .None
+    if s.fixture_mode {
+        s.commit_summary.set("Highlight inline word diffs in virtual rows")
+        s.commit_description.set("Compute UTF-8 safe word ranges in diff_view and tint added/removed tokens.")
+        return
+    }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let model = s.store.prefs.opencode_model.clone()
+    if model.trim().is_empty() { model = graft.git.DEFAULT_OPENCODE_MODEL.clone() }
+    let request = BgCommand.GenerateCommitMessage { repo_path: move repo_path, files: s.status.files.clone(), branch: s.current_branch_name(), model: move model }
+    if s.try_send_bg(move request) is .Some(_) {
+        s.commit_msg_snapshot = .Some((s.commit_summary.value.clone(), s.commit_description.text.clone()))
+        s.generating_commit_message = true
+    } else {
+        s.push_toast("Background worker is unavailable.", true)
+    }
+}
+
+/// Open the command palette, or close it when it is open.
+pub fn AppState.toggle_command_palette(mut s: AppState) {
+    s.context_menu = .None
+    s.diff_options_open = false
+    s.foldout = .None
+    if s.dialog is .CommandPalette { .. } {
+        s.dialog = .None
+    } else {
+        s.palette_query.set("")
+        s.palette_ui = graft.palette.Local {}
+        s.dialog = .CommandPalette { selected_index: 0 }
+    }
+}
+
+/// Edit the field `id` names.
+pub fn AppState.apply_field(mut s: AppState, id: FieldId, change: ui.FieldChange) {
+    let _ = match id {
+        .CommitSummary => s.commit_summary.apply_change(change)
+        .CoAuthors => s.co_authors_input.apply_change(change)
+        .ChangesFilter => s.changes_filter.apply_change(change)
+        .HistoryFilter => s.history_filter.apply_change(change)
+        .RepoFilter => s.repo_filter.apply_change(change)
+        .BranchFilter => s.branch_filter.apply_change(change)
+        .WorktreeFilter => s.worktree_filter.apply_change(change)
+        .CloneFilter => s.clone_filter.apply_change(change)
+        .Modal1 => s.modal_field_1.apply_change(change)
+        .Modal2 => s.modal_field_2.apply_change(change)
+        .Modal3 => s.modal_field_3.apply_change(change)
+        .DiffSearch => s.diff_search.apply_change(change)
+        .PrFilter => s.pr_filter.apply_change(change)
+        .MergeFilter => s.merge_filter.apply_change(change)
+        .PaletteQuery => s.palette_query.apply_change(change)
+        .RemoteName => s.remote_name_input.apply_change(change)
+        .RemoteUrl => s.remote_url_input.apply_change(change)
+        .ModelFilter => s.model_filter.apply_change(change)
+    }
+}
+
+/// Replace the text of the field `id` names.
+pub fn AppState.set_field(mut s: AppState, id: FieldId, text: str) {
+    match id {
+        .CommitSummary => s.commit_summary.set(text)
+        .CoAuthors => s.co_authors_input.set(text)
+        .ChangesFilter => s.changes_filter.set(text)
+        .HistoryFilter => s.history_filter.set(text)
+        .RepoFilter => s.repo_filter.set(text)
+        .BranchFilter => s.branch_filter.set(text)
+        .WorktreeFilter => s.worktree_filter.set(text)
+        .CloneFilter => s.clone_filter.set(text)
+        .Modal1 => s.modal_field_1.set(text)
+        .Modal2 => s.modal_field_2.set(text)
+        .Modal3 => s.modal_field_3.set(text)
+        .DiffSearch => s.diff_search.set(text)
+        .PrFilter => s.pr_filter.set(text)
+        .MergeFilter => s.merge_filter.set(text)
+        .PaletteQuery => s.palette_query.set(text)
+        .RemoteName => s.remote_name_input.set(text)
+        .RemoteUrl => s.remote_url_input.set(text)
+        .ModelFilter => s.model_filter.set(text)
+    }
+}
+
+/// Edit the text area `id` names, queueing the clipboard work the edit asks for.
+pub fn AppState.apply_area(mut s: AppState, id: AreaId, change: graft.kit.AreaChange) {
+    let selected = match id {
+        .CommitDescription => s.commit_description.selected()
+        .ModalText => s.modal_textarea.selected()
+    }
+    if change is .Copy | .Cut && !selected.is_empty() { s.effects.push(.Copy(move selected)) }
+    if change is .AskPaste { s.effects.push(.Paste(id)) }
+    match id {
+        .CommitDescription => s.commit_description.apply(change)
+        .ModalText => s.modal_textarea.apply(change)
+    }
+}

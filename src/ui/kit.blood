@@ -1,0 +1,529 @@
+/// Graft's widgets: text lines, buttons, fields, badges and floating panels.
+/// Every widget draws into `ui.View<graft.Msg>` and takes the theme it is drawn with.
+namespace graft.kit
+
+/// A keyboard shortcut with no modifier held.
+pub fn no_mods() -> ui.Mods { ui.Mods {} }
+
+pub fn pt(v: f32) -> ui.Sizing { .Fixed { pt: v } }
+
+pub fn ink(mut v: ui.View<graft.Msg>, font: ui.Font, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font, color: .Some(color), text_trim: .Cap })
+}
+
+/// A plain fill, optionally rounded.
+pub fn fill(mut v: ui.View<graft.Msg>, color: ui.Color, radius: f32 = 0.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color), radius })
+}
+
+/// Centred text on a filled box `h` points tall; `st` carries the fill, border, padding and font.
+/// A bare text node paints no background, so the box is a row around it.
+fn pill(mut v: ui.View<graft.Msg>, key: str, label: str, w: ui.Sizing, h: f32, st: ui.Style) {
+    let style = v.style(st)
+    v.row(key, ui.Box { style, w, h: pt(h), align: .Center, justify: .Center }) { mut v =>
+        let ts = v.style(ui.Style { font: st.font, color: st.color, text_align: .Some(.Center), text_trim: .Cap })
+        v.text_box("label", label, if w is .Hug { .Hug } else { .Fill }, .Fill, ts)
+    }
+}
+
+/// Text as wide as its content; it wraps when its parent is narrower.
+pub fn text(mut v: ui.View<graft.Msg>, key: str, s: str, font: ui.Font, color: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.text(key, s, st)
+}
+
+/// One line that fills its parent and ends in "…" when it does not fit.
+pub fn line(mut v: ui.View<graft.Msg>, key: str, s: str, font: ui.Font, color: ui.Color) {
+    line_w(mut v, key, s, .Fill, font, color)
+}
+
+/// `line` with an explicit width; `.Fixed` and `.Fill` cut the text, `.Hug` never does.
+pub fn line_w(mut v: ui.View<graft.Msg>, key: str, s: str, w: ui.Sizing, font: ui.Font, color: ui.Color) {
+    let st = v.style(ui.Style { font, color: .Some(color) })
+    v.text_box(key, s, w, pt(font.line_height), st)
+}
+
+/// Wrapped text across the parent's width.
+pub fn para(mut v: ui.View<graft.Msg>, key: str, s: str, font: ui.Font, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font { trim_line_height: false, ..font }, color: .Some(color) })
+    v.text_box(key, s, .Fill, .Hug, st)
+}
+
+/// One of `graft.icons`, `size` points square.
+pub fn icon(mut v: ui.View<graft.Msg>, key: str, glyph: str, size: f32, color: ui.Color) {
+    let font = ui.Font { align: .Center, ..graft.theme.face(graft.theme.FACE_ICONS, size, size) }
+    let st = v.style(ui.Style { font, color: .Some(color), inherit_hover: true })
+    v.text_box(key, glyph, pt(size), pt(size), st)
+    v.decorative()
+}
+
+/// Empty space along a row or column.
+pub fn grow(mut v: ui.View<graft.Msg>, key: str) { v.spacer(key, .Fill, .Fill) }
+
+pub fn gap_w(mut v: ui.View<graft.Msg>, key: str, w: f32) { v.spacer(key, pt(w), pt(0.0)) }
+
+pub fn gap_h(mut v: ui.View<graft.Msg>, key: str, h: f32) { v.spacer(key, pt(0.0), pt(h)) }
+
+pub fn h_line(mut v: ui.View<graft.Msg>, key: str, color: ui.Color) {
+    let style = fill(mut v, color)
+    v.rect(key, ui.Box { style, w: .Fill, h: pt(1.0) })
+}
+
+pub fn v_line(mut v: ui.View<graft.Msg>, key: str, color: ui.Color) {
+    let style = fill(mut v, color)
+    v.rect(key, ui.Box { style, w: pt(1.0), h: .Fill })
+}
+
+/// The hairline between groups in menus and dialogs.
+pub fn divider(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str) {
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { mut v => h_line(mut v, "line", t.border) }
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind {
+    Primary
+    Secondary
+    Danger
+}
+
+fn button_style(t: graft.theme.Theme, kind: ButtonKind, enabled: bool) -> ui.Style {
+    let base = ui.Style {
+        radius: graft.theme.RADIUS
+        text_align: .Some(.Center)
+        text_trim: .Cap
+        pad: ui.Insets.xy(12.0, 0.0)
+        opacity: if enabled { 1.0 } else { 0.5 }
+    }
+    match kind {
+        .Primary => ui.Style {
+            bg: .Some(t.accent)
+            hover_bg: .Some(if enabled { t.accent_hover } else { t.accent })
+            pressed_bg: .Some(if enabled { graft.theme.mix(t.accent_hover, ui.Color.from_rgb(0, 1.0), 0.1) } else { t.accent })
+            color: .Some(t.text_on_accent)
+            font: graft.theme.ui_semibold()
+            ..base
+        }
+        .Secondary => ui.Style {
+            bg: .Some(t.secondary_btn_bg)
+            hover_bg: .Some(if enabled { t.secondary_btn_hover_bg } else { t.secondary_btn_bg })
+            pressed_bg: .Some(if enabled { graft.theme.mix(t.secondary_btn_hover_bg, t.text, 0.08) } else { t.secondary_btn_bg })
+            border_w: if t.dark { 0.5 } else { 1.0 }
+            border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.2) } else { t.border })
+            shadow_blur: 2.0
+            shadow_dy: 1.0
+            shadow_alpha: if t.dark { 0.4 } else { 0.04 }
+            color: .Some(t.text)
+            font: graft.theme.ui_medium()
+            ..base
+        }
+        .Danger => ui.Style {
+            bg: .Some(t.danger_bg)
+            hover_bg: .Some(if !enabled { t.danger_bg } else if t.dark { graft.theme.mix(t.danger_bg, t.bg, 0.25) } else { graft.theme.mix(t.danger_bg, t.danger, 0.05) })
+            border_w: 1.0
+            border: .Some(t.danger_border)
+            color: .Some(t.danger)
+            font: graft.theme.ui_semibold()
+            ..base
+        }
+    }
+}
+
+/// A 26-point push button. A disabled one is dimmed and sends nothing.
+pub fn button_w(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, w: ui.Sizing, kind: ButtonKind, enabled: bool, move msg: graft.Msg) {
+    let look = button_style(t, kind, enabled)
+    if enabled {
+        let st = v.style(look)
+        v.button_box(key, label, w, pt(graft.theme.CONTROL_H), st, move msg)
+    } else {
+        pill(mut v, key, label, w, graft.theme.CONTROL_H, look)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+/// `button_w` as wide as its label.
+pub fn button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, kind: ButtonKind, enabled: bool, move msg: graft.Msg) {
+    button_w(mut v, t, key, label, .Hug, kind, enabled, move msg)
+}
+
+/// A square icon button named `label` for screen readers.
+pub fn icon_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, glyph: str, label: str, size: f32, active: bool, move msg: graft.Msg) {
+    let rest = if active { t.box_selected_bg } else { ui.Color.clear() }
+    let style = v.style(ui.Style {
+        radius: graft.theme.RADIUS_SM
+        bg: .Some(rest)
+        hover_bg: .Some(if active { t.box_selected_bg } else { t.hover_overlay })
+        pressed_bg: .Some(graft.theme.mix(t.hover_overlay, t.text, 0.08))
+    })
+    v.row(key, ui.Box { style, w: pt(size), h: pt(size), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if active { ui.SELECTED } else { 0 }, label)
+        icon(mut v, "glyph", glyph, 16.0, if active { t.text } else { t.text_secondary })
+    }
+}
+
+/// Text that acts as a link.
+pub fn link(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, font: ui.Font, move msg: graft.Msg) {
+    let st = v.style(ui.Style { font, color: .Some(t.link), hover_color: .Some(graft.theme.mix(t.link, t.text, 0.3)), bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.button_box(key, label, .Hug, pt(font.line_height), st, move msg)
+}
+
+@derive(Copy, Eq)
+pub enum Check {
+    Off
+    On
+    Mixed
+}
+
+pub fn Check.of(on: bool) -> Check { if on { .On } else { .Off } }
+
+/// The 14-point box alone, for rows that are themselves the control.
+pub fn check_mark(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, state: Check) {
+    let on = state != .Off
+    let style = v.style(ui.Style {
+        radius: graft.theme.RADIUS_SM
+        bg: .Some(if on { t.accent } else { t.raised_bg })
+        border_w: 1.0
+        border: .Some(if on { t.accent } else { t.border_contrast })
+    })
+    v.row(key, ui.Box { style, w: pt(14.0), h: pt(14.0), align: .Center, justify: .Center }) { mut v =>
+        match state {
+            .Off => ()
+            .On => icon(mut v, "check", graft.icons.CHECK, 10.0, t.text_on_accent)
+            .Mixed => {
+                let bar = fill(mut v, t.text_on_accent, 1.0)
+                v.rect("bar", ui.Box { style: bar, w: pt(8.0), h: pt(2.0) })
+            }
+        }
+    }
+}
+
+/// A 20-point target around `check_mark`.
+pub fn checkbox(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, state: Check, move msg: graft.Msg) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover_overlay) })
+    v.row(key, ui.Box { style, w: pt(20.0), h: pt(20.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if state == .On { ui.CHECKED } else { 0 }, label)
+        check_mark(mut v, t, "box", state)
+    }
+}
+
+/// A checkbox and its label; the whole row is the control.
+pub fn checkbox_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, on: bool, move msg: graft.Msg) {
+    v.row(key, ui.Box { h: .Hug, gap: 11.0, align: .Center, pad: ui.Insets.xy(3.0, 2.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        check_mark(mut v, t, "box", Check.of(on))
+        para(mut v, "label", label, graft.theme.ui_font(), t.text)
+    }
+}
+
+pub fn radio_dot(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, on: bool) {
+    let style = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(if on { t.accent } else { t.raised_bg })
+        border_w: 1.0
+        border: .Some(if on { t.accent } else { t.border_contrast })
+    })
+    v.row(key, ui.Box { style, w: pt(14.0), h: pt(14.0), align: .Center, justify: .Center }) { mut v =>
+        if on {
+            let dot = fill(mut v, t.text_on_accent, 3.0)
+            v.rect("dot", ui.Box { style: dot, w: pt(6.0), h: pt(6.0) })
+        }
+    }
+}
+
+/// A radio choice with an optional explanation under it (`hint` empty for none).
+pub fn radio_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, hint: str, on: bool, move msg: graft.Msg) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.box_hover_bg) })
+    v.row(key, ui.Box { style, h: .Hug, gap: 8.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        radio_dot(mut v, t, "dot", on)
+        v.col("body", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            line(mut v, "label", label, if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, t.text)
+            if !hint.is_empty() { para(mut v, "hint", hint, graft.theme.sm(), t.text_secondary) }
+        }
+    }
+}
+
+fn frame_style(t: graft.theme.Theme) -> ui.Style {
+    ui.Style {
+        radius: graft.theme.RADIUS
+        bg: .Some(t.raised_bg)
+        border_w: 1.0
+        border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.14) } else { graft.theme.mix(t.border, t.border_contrast, 0.35) })
+    }
+}
+
+/// The rounded box the field `key` sits in, which shows when that field has the keyboard.
+pub fn field_frame(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str) -> ui.StyleId {
+    let focus_for = field_at(v.scope_id(), key)
+    v.style(ui.Style { focus_for, ..frame_style(t) })
+}
+
+/// The text of a single-line field `h` points tall whose box is drawn around it. `ui` makes the caret
+/// as tall as the field's inside, so the padding keeps it to one line of text.
+pub fn field_ink(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, f: ui.TextField, h: f32) -> ui.StyleId {
+    let clear = ui.Color.clear()
+    v.style(ui.Style {
+        font: graft.theme.ui_font()
+        color: .Some(if f.value.is_empty() { t.text_muted } else { t.text })
+        caret_ink: .Some(t.text)
+        bg: .Some(clear)
+        hover_bg: .Some(clear)
+        pressed_bg: .Some(clear)
+        pad: ui.Insets.xy(0.0, std.num.max((h - 18.0) / 2.0, 0.0))
+    })
+}
+
+fn bare_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, f: ui.TextField, id: graft.FieldId, submit: Option<graft.Msg>) {
+    let style = field_ink(mut v, t, f, graft.theme.CONTROL_H)
+    v.text_field(key, placeholder, f, ui.FieldSpec { w: .Fill, h: .Fill, style }, { move change => .Field { id, change: move change } })
+    if submit is .Some(msg) { v.on_key(.Enter, no_mods(), msg.clone()) }
+}
+
+/// A 26-point text field. The text field itself has `key` inside a row named `"$key-frame"`,
+/// so its focus id is `parent.child("$key-frame").child(key)`; `field_at` builds it.
+pub fn input(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, f: ui.TextField, id: graft.FieldId) {
+    input_with(mut v, t, key, placeholder, f, id, .None) { mut _v => {} }
+}
+
+/// `input` that sends `submit` on Return and draws `trailing` inside the box, right of the text.
+pub fn input_with(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, f: ui.TextField, id: graft.FieldId, submit: Option<graft.Msg>, trailing: |mut ui.View<graft.Msg>| -> ()) {
+    let style = field_frame(mut v, t, key)
+    v.row("$key-frame", ui.Box { style, h: pt(graft.theme.CONTROL_H), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 } }) { mut v =>
+        bare_field(mut v, t, key, placeholder, f, id, submit)
+        trailing(mut v)
+    }
+}
+
+/// `input` led by a magnifying glass.
+pub fn search(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, f: ui.TextField, id: graft.FieldId, submit: Option<graft.Msg>) {
+    let style = field_frame(mut v, t, key)
+    v.row("$key-frame", ui.Box { style, h: pt(graft.theme.CONTROL_H), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        icon(mut v, "glass", graft.icons.SEARCH, 12.0, t.text_muted)
+        bare_field(mut v, t, key, placeholder, f, id, submit)
+    }
+}
+
+/// The focus id of the field `input`, `input_with` or `search` drew as `key` in `parent`.
+pub fn field_at(parent: ui.Id, key: str) -> ui.Id { parent.child("$key-frame").child(key) }
+
+/// A field's label above `body`.
+pub fn form_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, body: |mut ui.View<graft.Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+        line(mut v, "label", label, graft.theme.ui_semibold(), t.text)
+        body(mut v)
+    }
+}
+
+pub fn hint(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, s: str) {
+    para(mut v, key, s, graft.theme.sm(), t.text_muted)
+}
+
+/// A pill with a count in it.
+pub fn badge(mut v: ui.View<graft.Msg>, key: str, value: str, bg: ui.Color, fg: ui.Color) {
+    let one = value.len() < 2
+    pill(mut v, key, value, if one { pt(16.0) } else { .Hug }, 16.0, ui.Style { font: graft.theme.xs(), color: .Some(fg), bg: .Some(bg), radius: 8.0, pad: ui.Insets.xy(if one { 0.0 } else { 5.0 }, 0.0) })
+}
+
+/// One keycap.
+pub fn kbd(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str) {
+    let one = label.next_grapheme(0) >= label.len()
+    pill(mut v, key, label, if one { pt(18.0) } else { .Hug }, 18.0, ui.Style { font: graft.theme.sm_medium(), color: .Some(t.text_secondary), bg: .Some(t.box_alt_bg), border_w: 1.0, border: .Some(t.border), radius: graft.theme.RADIUS_SM, pad: ui.Insets.xy(if one { 0.0 } else { 4.0 }, 0.0) })
+}
+
+/// One keycap per key of a chord.
+pub fn kbd_chord(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, keys: [str]) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        for k in 0..keys.len() { kbd(mut v, t, "k$k", keys[k]) }
+    }
+}
+
+const AVATAR_COLORS: [u32; 8] = [0x0969da, 0x1f883d, 0x8250df, 0xcf222e, 0x9a6700, 0x0550ae, 0x1b7c83, 0xbc4c00]
+
+/// The first letters of the first two words of `name`, or "?".
+pub fn initials(name: str) -> str {
+    let out = ""
+    let taken: u64 = 0
+    let fresh = true
+    for c in name.chars() {
+        if c == ' ' || c == '\t' {
+            fresh = true
+        } else if fresh {
+            fresh = false
+            if taken < 2 { out.push_char(c); taken += 1 }
+        }
+    }
+    if out.is_empty() { "?" } else { out.upper() }
+}
+
+@overflow(wrap)
+fn avatar_color(name: str) -> ui.Color {
+    let hash: u32 = 2166136261
+    for i in 0..name.len() {
+        hash = (hash ^ name.byte(i).to_u32()) * 16777619
+    }
+    ui.Color.from_rgb(AVATAR_COLORS[(hash % 8).to_u64()], 1.0)
+}
+
+/// A circle with `name`'s initials, coloured by its name.
+pub fn avatar(mut v: ui.View<graft.Msg>, key: str, name: str, size: f32) {
+    let font = graft.theme.face(graft.theme.FACE_SEMIBOLD, std.num.max(size * 0.42, 7.5), size)
+    pill(mut v, key, initials(name), pt(size), size, ui.Style { font, color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), bg: .Some(avatar_color(name)), radius: size * 0.5, pad: ui.Insets.zero() })
+}
+
+/// The well that holds `segment`s.
+pub fn segmented(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, w: ui.Sizing, body: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(if t.dark { t.layer_01 } else { t.layer_02 }), border_w: 1.0, border: .Some(t.border_muted) })
+    v.row(key, ui.Box { style, w, h: pt(24.0), gap: 2.0, align: .Center, pad: ui.Insets.all(2.0) }) { mut v => body(mut v) }
+}
+
+/// One choice in a `segmented` well.
+pub fn segment(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, w: ui.Sizing, active: bool, move msg: graft.Msg) {
+    let st = v.style(ui.Style {
+        radius: graft.theme.RADIUS_SM
+        font: if active { graft.theme.ui_medium() } else { graft.theme.ui_font() }
+        color: .Some(if active { t.text } else { t.text_secondary })
+        hover_color: .Some(t.text)
+        bg: .Some(if active { t.raised_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active { t.raised_bg } else { t.hover_overlay })
+        pressed_bg: .Some(if active { t.raised_bg } else { t.hover_overlay })
+        border_w: if active { 0.5 } else { 0.0 }
+        border: .Some(if active { t.border_contrast } else { ui.Color.clear() })
+        pad: ui.Insets.xy(9.0, 0.0)
+        text_align: .Some(.Center)
+        text_trim: .Cap
+    })
+    v.button_box(key, label, w, .Fill, st, move msg)
+    v.describe(ui.SELECTABLE | (if active { ui.SELECTED } else { 0 }), "")
+}
+
+/// `path` cut from the front ("…/src/main.rs") until it is at most `w` wide, so the file name stays.
+pub fn fit_path(mut v: ui.View<graft.Msg>, path: str, w: f32, font: ui.Font) -> str {
+    if v.measure_text(path, font) <= w { return path.clone() }
+    let room = w - v.measure_text("…", font)
+    let used: f32 = 0.0
+    let at = path.len()
+    while at > 0 {
+        let prev = path.prev_grapheme(at)
+        used += v.measure_text(path[prev..at], font)
+        if used > room { break }
+        at = prev
+    }
+    "…${path[at..path.len()]}"
+}
+
+/// A repository path `w` points wide: the directory in `dir_ink`, the file name in `name_ink`.
+pub fn path_line(mut v: ui.View<graft.Msg>, key: str, path: str, w: f32, font: ui.Font, dir_ink: ui.Color, name_ink: ui.Color) {
+    let shown = fit_path(mut v, path, w, font)
+    let cut = shown.len() - graft.git.base_name(shown).len()
+    v.row(key, ui.Box { w: pt(w), h: pt(font.line_height), align: .Center }) { mut v =>
+        if cut > 0 { line_w(mut v, "dir", shown[0..cut], .Hug, font, dir_ink) }
+        line(mut v, "name", shown[cut..shown.len()], ui.Font { face: if font.face == graft.theme.FACE_REGULAR { graft.theme.FACE_MEDIUM } else { font.face }, ..font }, name_ink)
+    }
+}
+
+/// Raised surfaces: `floating` for menus and toasts, `overlay` for dialogs.
+pub fn floating(t: graft.theme.Theme, radius: f32) -> ui.Style {
+    ui.Style {
+        overlay: true
+        blocks_input: true
+        radius
+        bg: .Some(t.raised_bg)
+        border_w: 0.5
+        border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.16) } else { t.wash(ui.Color.from_rgb(0, 1.0), 0.12) })
+        shadow_blur: 16.0
+        shadow_dy: 8.0
+        shadow_alpha: if t.dark { 0.3 } else { 0.08 }
+    }
+}
+
+pub fn overlay(t: graft.theme.Theme, radius: f32) -> ui.Style {
+    ui.Style { shadow_blur: 32.0, shadow_dy: 16.0, ..floating(t, radius) }
+}
+
+/// Fixed-height rows of which only the visible ones are declared.
+/// `scroll` is the caller's own offset in points; `on_scroll` receives the new one.
+/// `height` is the space the list gets, so the caller must know it (window height less its
+/// other parts). `row` is called with each visible index, inside a parent of exactly `row_h`.
+pub fn rows(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, count: u64, row_h: f32, height: f32, scroll: f32, on_scroll: |f32| -> graft.Msg, row: |mut ui.View<graft.Msg>, u64| -> ()) {
+    let total = count.to_f32() * row_h
+    let y = clamp_scroll(scroll, total, height)
+    let first = std.f32.floor(y / row_h).to_u64()
+    let last = std.num.min(count, first + std.f32.ceil(height / row_h).to_u64() + 1)
+    let style = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { style, w: .Fill, h: pt(height) }) { mut v =>
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first, end: last, anchor: first, top: first.to_f32() * row_h - y, sticky: .None, count }) { mut v =>
+            for i in first..last {
+                v.stack_ix(i, ui.Box { w: .Fill, h: pt(row_h) }) { mut v => row(mut v, i) }
+            }
+        }
+        scroll_thumb(mut v, t, y, total, height)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => {
+                let to = clamp_scroll(y + dy, total, height)
+                if to == y { .Pass } else { .Send(on_scroll(to)) }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// `y` kept inside a list of `total` points shown `height` points at a time.
+pub fn clamp_scroll(y: f32, total: f32, height: f32) -> f32 {
+    std.num.clamp(y, 0.0, std.num.max(total - height, 0.0))
+}
+
+/// The offset nearest `y` at which row `index` is fully visible.
+pub fn scroll_to(y: f32, index: u64, row_h: f32, height: f32) -> f32 {
+    let top = index.to_f32() * row_h
+    if top < y { top } else if top + row_h > y + height { top + row_h - height } else { y }
+}
+
+/// The thin scroll position bar over the right edge of a `height`-point viewport.
+pub fn scroll_thumb(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, y: f32, total: f32, height: f32) {
+    if total <= height + 0.5 || height <= 0.0 { return }
+    let h = std.num.max(height * height / total, 24.0)
+    let top = (height - h) * y / (total - height)
+    v.row("thumb-layer", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: -3.0, y: top, w: 5.0, h }, pin_x: .End, radius: 2.5, fill: t.wash(t.text, 0.22) })
+    }
+}
+
+/// `s` with tabs widened to the next multiple of four columns, for monospaced text.
+pub fn expand_tabs(s: str) -> str {
+    if !s.contains("\t") { return s.clone() }
+    let out = ""
+    let col: u64 = 0
+    for c in s.chars() {
+        if c == '\t' {
+            let n = 4 - col % 4
+            for _i in 0..n { out.push(" ") }
+            col += n
+        } else {
+            out.push_char(c)
+            col += 1
+        }
+    }
+    out
+}
+
+/// Makes the node just closed open a context menu where it is right-clicked. `menu` builds its items.
+/// A node that takes input this way also takes the wheel, so rows inside a scroller go through `rows`.
+pub fn right_click(mut v: ui.View<graft.Msg>, menu: || -> Vec<graft.ContextMenuItem>) {
+    v.on_input { move e =>
+        if e.kind is .Down { button: .Right, .. } {
+            .Send(.OpenMenu(graft.ContextMenuState { x: e.rect.x + e.x, y: e.rect.y + e.y, items: menu() }))
+        } else {
+            .Pass
+        }
+    }
+}
+
+/// One menu row. `shortcut` may be empty.
+pub fn menu_item(label: str, shortcut: str, enabled: bool, move action: graft.ContextMenuAction, danger: bool = false) -> graft.ContextMenuItem {
+    .Action { label: label.clone(), shortcut: if shortcut.is_empty() { .None } else { .Some(shortcut.clone()) }, danger, enabled, action: move action }
+}

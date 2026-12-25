@@ -1,0 +1,92 @@
+/// Publishing the selected repository to GitHub or Origin.
+namespace graft.dialogs.repo
+
+fn publish_account(s: graft.AppState, account_idx: u64) -> Option<view graft.git.GitAccount> {
+    if s.store.accounts.is_empty() { return .None }
+    s.store.accounts.get_view(std.num.min(account_idx, s.store.accounts.len() - 1))
+}
+
+/// The typed name, or the repository's own while the field is empty.
+fn publish_name(s: graft.AppState) -> str {
+    let typed = s.modal_field_1.value.trim()
+    if typed.is_empty() && s.selected_repo() is .Some(r) { r.name.clone() } else { typed }
+}
+
+fn can_publish(s: graft.AppState) -> bool {
+    !s.store.accounts.is_empty() && s.has_present_repo() && s.progress is .None && valid_repo_name(publish_name(s)) && valid_owner(s.modal_field_3.value.trim())
+}
+
+fn publish(mut s: graft.AppState) {
+    let .PublishRepository { private, account_idx } = s.dialog else { return }
+    if !can_publish(s) { return }
+    let account: Option<graft.git.GitAccount> = if publish_account(s, account_idx) is .Some(a) { .Some(a.to_owned()) } else { .None }
+    let .Some(account) = move account else { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let org = s.modal_field_3.value.trim()
+    let opts = graft.git.PublishRepoOptions {
+        name: publish_name(s)
+        description: s.modal_field_2.value.trim()
+        private
+        org: if org.is_empty() { .None } else { .Some(move org) }
+    }
+    s.send_bg(.PublishRepo { account: move account, repo_path: move repo_path, opts: move opts })
+    s.dialog = .None
+}
+
+fn account_label(a: graft.git.GitAccount) -> str { "@${a.login} (${a.provider_label()})" }
+
+fn publish_dialog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, private: bool, account_idx: u64) {
+    let accounts = s.store.accounts
+    let chosen = publish_account(s, account_idx)
+    let origin = chosen is .Some(a) && a.is_origin()
+    let forge = if chosen is .Some(b) { b.forge.display_name() } else { "GitHub" }
+    let owner_label = if origin { "Namespace" } else { "Organization" }
+    let repo_name = if s.selected_repo() is .Some(r) { r.name.clone() } else { "" }
+    let enabled = can_publish(s)
+    let room = graft.shell.dialog_w(v, 500.0) - 40.0
+    graft.shell.dialog(mut v, t, "Publish repository", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Publish this repository to $forge.")
+        if accounts.len() > 1 {
+            graft.kit.form_field(mut v, t, "account", "Account") { mut v => account_pills(s, t, mut v, std.num.min(account_idx, accounts.len() - 1), room) }
+        } else if chosen is .Some(only) {
+            graft.kit.hint(mut v, t, "account", "Publishing as ${account_label(only)}")
+        }
+        graft.kit.form_field(mut v, t, "name", "Name") { mut v => graft.kit.input(mut v, t, "field", repo_name, s.modal_field_1, .Modal1) }
+        name_problem(mut v, t, publish_name(s))
+        if !origin {
+            graft.kit.form_field(mut v, t, "description", "Description") { mut v => graft.kit.input(mut v, t, "field", "Description (optional)", s.modal_field_2, .Modal2) }
+        }
+        graft.kit.form_field(mut v, t, "owner", owner_label) { mut v =>
+            graft.kit.input(mut v, t, "field", if origin { "Personal namespace (optional org)" } else { "Personal account (optional org)" }, s.modal_field_3, .Modal3)
+        }
+        if !valid_owner(s.modal_field_3.value.trim()) { graft.dialogs.settings.problem(mut v, t, "owner-problem", "$owner_label cannot contain '/', '\\', '..', '?', '#', whitespace, or control characters.") }
+        graft.kit.checkbox_row(mut v, t, "private", if origin { "Private (only invited members; unchecked = internal to namespace)" } else { "Keep this code private" }, private, .RepoDialog(.TogglePrivate))
+        if s.selected_repo() is .Some(repo) && repo.remote_url is .Some(_) { graft.kit.para(mut v, "has-remote", "This repository already has a configured remote URL.", graft.theme.sm(), t.warning) }
+        if accounts.is_empty() { graft.kit.hint(mut v, t, "nobody", "Sign in to GitHub or Origin to publish this repository.") }
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "publish", "Publish Repository", .Primary, enabled, .RepoDialog(.Publish))
+    }
+}
+
+/// One pill per account, as many to a row as fit in `room`.
+fn account_pills(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, chosen: u64, room: f32) {
+    let accounts = s.store.accounts
+    let widths: Vec<f32> = []
+    for i in 0..accounts.len() {
+        let font = if i == chosen { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }
+        widths.push(std.num.min(v.measure_text(account_label(accounts[i]), font) + 38.0, room))
+    }
+    graft.dialogs.settings.flow(mut v, "pills", room, 6.0, widths) { mut v, i =>
+        let a = accounts[i]
+        let on = i == chosen
+        let label = account_label(a)
+        let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, border_w: 1.0, border: .Some(if on { t.accent } else { t.border }), bg: .Some(if on { t.box_selected_bg } else { t.box_alt_bg }), hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg }) })
+        v.row("account-$i", ui.Box { style, w: graft.kit.pt(widths[i]), h: graft.kit.pt(26.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.on_click(.RepoDialog(.PickAccount(i)))
+            v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+            graft.kit.icon(mut v, "glyph", if a.is_origin() { graft.icons.ORIGIN } else if a.is_enterprise { graft.icons.SERVER } else { graft.icons.GLOBE }, 12.0, if on { t.accent } else { t.text_secondary })
+            graft.kit.line(mut v, "label", label, if on { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }, t.text)
+        }
+    }
+}

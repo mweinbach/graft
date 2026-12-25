@@ -1,0 +1,82 @@
+/// Names and paths typed into the repository dialogs.
+namespace graft.dialogs.repo
+
+const BAD_NAME: str = "Repository name cannot be '.' or '..', end with '.' or a space, contain '/', '\\', ':', control characters, or use a reserved Windows name."
+
+fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) { return true }
+    }
+    false
+}
+
+/// Names Windows keeps for devices, with or without an extension.
+fn windows_device(name: str) -> bool {
+    let base = std.text.ascii_upper_str(name[0..graft.git.find_at(name, ".", 0) ?? name.len()].clone())
+    if base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" { return true }
+    base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.byte(3) >= '1' && base.byte(3) <= '9'
+}
+
+fn valid_repo_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.contains(":")
+        && !name.ends_with(".") && !name.ends_with(" ") && !has_control(name) && !windows_device(name)
+}
+
+fn valid_owner(org: str) -> bool {
+    !org.contains("/") && !org.contains("\\") && !org.contains("?") && !org.contains("#") && !org.contains("..") && !graft.dialogs.settings.has_blank(org)
+}
+
+/// Says what is wrong with `name`, unless it is empty or fine.
+fn name_problem(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, name: str) {
+    if !name.is_empty() && !valid_repo_name(name) { graft.dialogs.settings.problem(mut v, t, "name-problem", BAD_NAME) }
+}
+
+/// `typed` without surrounding space and with a leading `~` replaced by `home`.
+fn expand_home(home: str, typed: str) -> str {
+    let path = typed.trim()
+    if home.is_empty() || !(path == "~" || path.starts_with("~/")) { return path }
+    let at: u64 = 1
+    while at < path.len() && path.byte(at) == '/' { at += 1 }
+    if at == path.len() { home.clone() } else { std.path.join(home, path[at..path.len()].clone()) }
+}
+
+fn trim_slashes(path: str) -> str {
+    let all = path.trim()
+    let end = all.len()
+    while end > 0 && (all.byte(end - 1) == '/' || all.byte(end - 1) == '\\') { end -= 1 }
+    if end == 0 && !all.is_empty() { "/" } else { all[0..end].clone() }
+}
+
+/// A folder name made from `name`: no separators, spaces or dots at the ends.
+fn folder_name(name: str) -> str {
+    let out = ""
+    for c in name.trim().chars() {
+        let one = std.text.from_scalar(c)
+        out.push(if graft.dialogs.settings.has_blank(one) || one == "/" || one == "\\" || one == ":" { "-" } else { one })
+    }
+    let cut = std.text.trim_matches(out, "-.")
+    if cut.is_empty() { "repository" } else { cut }
+}
+
+/// The last part of a clone URL without `.git`, as a folder name.
+fn repo_name_from_url(url: str) -> str {
+    let all = url.trim()
+    let end: u64 = 0
+    while end < all.len() && all.byte(end) != '?' && all.byte(end) != '#' { end += 1 }
+    while end > 0 && (all.byte(end - 1) == '/' || all.byte(end - 1) == '\\' || all.byte(end - 1) == ':') { end -= 1 }
+    let from = end
+    while from > 0 && all.byte(from - 1) != '/' && all.byte(from - 1) != '\\' && all.byte(from - 1) != ':' { from -= 1 }
+    let name = all[from..end].clone()
+    if name.ends_with(".git") { name = name[0..name.len() - 4].clone() }
+    folder_name(name.replace("..", "-"))
+}
+
+/// Whether `url` is Cursor's own `https://cursor.com/codebase/…` address of an Origin repository.
+fn is_cursor_codebase(url: str) -> bool {
+    let link = url.trim()
+    if !graft.git.lower(link).starts_with("https://") || graft.extract_host(link) != .Some("cursor.com") { return false }
+    let slash = graft.git.find_at(link, "/", 8) ?? link.len()
+    if link[8..slash].contains("?") || link[8..slash].contains("#") { return false }
+    link[slash..link.len()].starts_with("/codebase/")
+}

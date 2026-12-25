@@ -1,0 +1,99 @@
+/// Pieces the branch and commit dialogs share.
+namespace graft.dialogs.branch
+
+/// Why a field's text won't do, in red.
+pub fn error_line(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, message: str) {
+    graft.kit.para(mut v, key, message, graft.theme.sm(), t.danger)
+}
+
+/// A shaded line that names what the dialog acts on.
+pub fn chip_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, glyph: str, label: str, font: ui.Font) {
+    let style = graft.kit.fill(mut v, t.box_alt_bg, graft.theme.RADIUS_SM)
+    v.row(key, ui.Box { style, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+        graft.kit.icon(mut v, "glyph", glyph, 14.0, t.text_secondary)
+        graft.kit.line(mut v, "label", label, font, t.text)
+    }
+}
+
+/// The question a discard dialog asks, beside a red bin.
+pub fn danger_lead(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, question: str) {
+    v.row("lead", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+        let tile = graft.kit.fill(mut v, t.danger_bg, graft.theme.RADIUS)
+        v.row("tile", ui.Box { style: tile, w: graft.kit.pt(32.0), h: graft.kit.pt(32.0), align: .Center, justify: .Center }) { mut v =>
+            graft.kit.icon(mut v, "bin", graft.icons.TRASH, 16.0, t.danger)
+        }
+        graft.shell.subtitle(mut v, t, question)
+    }
+}
+
+/// How a `boxed_rows` list looks and measures. `gap` is the space between rows of `row_h`.
+@derive(Copy)
+pub struct BoxedList {
+    pub row_h: f32
+    pub gap: f32
+    pub pad: f32
+    pub bg: ui.Color
+    pub border: Option<ui.Color> = .None
+}
+
+/// The height of `count` rows in their box, at most `max`.
+pub fn BoxedList.height(l: BoxedList, count: u64, max: f32) -> f32 {
+    let rows = count.to_f32() * (l.row_h + l.gap) - (if count > 0 { l.gap } else { 0.0 })
+    std.num.min(rows + 2.0 * l.pad, max)
+}
+
+/// A scrolling list in a rounded box `h` points tall; `row` draws each visible row.
+pub fn boxed_rows(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, l: BoxedList, count: u64, h: f32, scroll: f32, on_scroll: |f32| -> graft.Msg, row: |mut ui.View<graft.Msg>, u64| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(l.bg), radius: graft.theme.RADIUS_SM, border: l.border, border_w: if l.border is .Some(_) { 1.0 } else { 0.0 }, clip_children: true })
+    v.col(key, ui.Box { style, h: graft.kit.pt(h), pad: ui.Insets.all(l.pad) }) { mut v =>
+        graft.kit.rows(mut v, t, "rows", count, l.row_h + l.gap, h - 2.0 * l.pad + l.gap, scroll, { y => on_scroll(y) }) { mut v, i =>
+            v.col("row", ui.Box { h: graft.kit.pt(l.row_h), justify: .Center }) { mut v => row(mut v, i) }
+        }
+    }
+}
+
+/// The list of commits a dialog acts on.
+fn commit_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, shas: [str], max_h: f32) {
+    let list = BoxedList { row_h: 22.0, gap: 2.0, pad: 8.0, bg: t.box_alt_bg }
+    boxed_rows(mut v, t, "commits", list, shas.len(), list.height(shas.len(), max_h), s.branch_dialogs_ui.commits_scroll, { y => .BranchDialog(.ScrollCommits(y)) }) { mut v, i =>
+        v.row("commit", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.icon(mut v, "glyph", graft.icons.GIT_COMMIT, 12.0, t.text_secondary)
+            graft.kit.line(mut v, "label", graft.shell.commit_label(s, shas[i]), graft.theme.ui_font(), t.text)
+        }
+    }
+}
+
+/// A branch to pick, ticked while it is the chosen one.
+fn branch_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, name: str, is_remote: bool, on: bool, move msg: graft.Msg) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() }), hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg }) })
+    v.row("branch", ui.Box { style, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), name)
+        if on { graft.kit.icon(mut v, "tick", graft.icons.CHECK, 12.0, t.accent) } else { graft.kit.gap_w(mut v, "tick", 12.0) }
+        graft.kit.line(mut v, "name", name, graft.theme.ui_font(), t.text)
+        if is_remote {
+            graft.kit.pill(mut v, "remote", "remote", .Hug, 16.0, ui.Style { font: graft.theme.sm_semibold(), color: .Some(t.text_muted), bg: .Some(t.box_alt_bg), radius: 4.0, pad: ui.Insets.xy(5.0, 0.0) })
+        }
+    }
+}
+
+/// Cancel, and the button that sends `.Submit`.
+fn confirm(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str, kind: graft.kit.ButtonKind, enabled: bool) {
+    graft.shell.cancel(mut v, t)
+    graft.kit.button(mut v, t, "confirm", label, kind, enabled, .BranchDialog(.Submit))
+}
+
+/// The focus id of the field `key` inside the form field of the same name.
+fn form_field_id(key: str) -> ui.Id { graft.kit.field_at(graft.shell.dialog_body_id().child(key), key) }
+
+/// A labelled one-line field, which submits the dialog on Return when `submits`.
+fn named_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, placeholder: str, f: ui.TextField, id: graft.FieldId, submits: bool = false) {
+    let submit: Option<graft.Msg> = if submits { .Some(.BranchDialog(.Submit)) } else { .None }
+    graft.kit.form_field(mut v, t, key, label) { mut v => graft.kit.input_with(mut v, t, key, placeholder, f, id, submit) { mut _v => {} } }
+}
+
+/// A labelled text area across a dialog `dialog_w` points wide.
+pub fn area_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str, placeholder: str, a: graft.kit.TextArea, dialog_w: f32, min_h: f32) {
+    let w = graft.shell.dialog_w(v, dialog_w) - 40.0
+    graft.kit.form_field(mut v, t, "description", label) { mut v => graft.kit.text_area_box(mut v, t, "text", placeholder, a, .ModalText, w, min_h) }
+}

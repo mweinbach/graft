@@ -1,0 +1,602 @@
+/// Applies worker replies to `AppState`, and does the work that comes with time passing.
+namespace graft
+
+/// Commits the worker sends per History page.
+const COMMIT_PAGE: u64 = 100
+const MAX_COMMAND_LOGS: u64 = 200
+/// The worker's messages after which a rejected push no longer stands.
+const PUSH_SUCCEEDED: str = "Pushed to origin"
+const PULL_SUCCEEDED: str = "Pulled from origin"
+
+/// Expire toasts and start the periodic fetch. The caller sets `clock_secs` first.
+pub fn AppState.tick(mut s: AppState) {
+    let now = s.clock_secs
+    s.toasts.retain { n => n.expires_at > now }
+    s.auto_fetch()
+}
+
+/// Apply one worker reply, unless a newer request or another repository has made it stale.
+pub fn AppState.apply_reply(mut s: AppState, move reply: BgReply) {
+    let seq = reply.seq
+    let same_gen = reply.generation == 0 || reply.generation == s.repo_generation
+    if (!same_gen && repo_scoped(reply.event)) || s.overtaken(reply.event, seq) { return }
+    match move reply.event {
+        .AppBootstrapped { store, editors, shells, warning } => {
+            if move warning is .Some(w) { s.push_toast(w, true) }
+            if !s.bootstrapped { s.adopt_store(move store) }
+            s.editors = move editors
+            s.shells = move shells
+            if !s.store.accounts.any({ a => !a.is_origin() }) { s.send_bg(.DiscoverGitHubAccount) }
+            if !s.store.accounts.any({ a => a.is_origin() }) { s.send_bg(.DiscoverOriginAccount) }
+            s.request_refresh()
+            s.request_github_metadata()
+        }
+        .RepoRefreshed { repo_path, status, branches, worktrees, commits, tags, remotes, gitignore, repo_user_name, repo_user_email, last_fetched_epoch } => {
+            if s.active_repo_path() != .Some(repo_path.clone()) { return }
+            let _ = settle(mut s.pending_refresh_seq, seq)
+            let prev_stash: Option<graft.git.StashEntry> = if s.viewing_stash { s.status.stashes.get_cloned(s.active_stash_index) } else { .None }
+            s.adopt_status(move status)
+            s.branches = move branches
+            s.worktrees = move worktrees
+            s.tags = move tags
+            s.remotes = move remotes
+            if s.pending_more_commits_seq == 0 { s.loading_more_commits = false }
+            if s.history_search_active is .None {
+                if s.pending_search_seq == 0 { s.history_loading = false }
+                s.has_more_commits = commits.len() >= COMMIT_PAGE
+                s.commits = move commits
+                s.rebuild_commit_graph()
+            }
+            s.adopt_repo_settings(move gitignore, move repo_user_name, move repo_user_email)
+            if s.pending_undo_seq == 0 { s.undo_in_flight = false }
+            if s.pending_stash_seq == 0 { s.stash_in_flight = false }
+            s.keep_viewed_stash(prev_stash)
+            if s.foldout == .Worktrees && !s.shows_worktrees() { s.foldout = .None }
+            if last_fetched_epoch is .Some(_) && s.selected_repo_index() is .Some(i) { s.store.repositories[i].last_fetched_epoch = last_fetched_epoch }
+            if s.selected_worktree_is_gone() {
+                s.active_worktree_path = .None
+                s.reset_repo_scoped_state()
+                s.request_refresh()
+                return
+            }
+            s.cache_repo_state(repo_path)
+            s.sync_operation_banner()
+            if !s.undo_in_flight && s.undo_commit is .Some(u) && s.status.head_sha != .Some(u.sha.clone()) { s.undo_commit = .None }
+            s.keep_change_selected()
+            s.keep_commit_selected()
+        }
+        .FsChanged { repo_path } => if s.active_repo_path() == .Some(move repo_path) { s.request_refresh() }
+
+        .WorkingDiffLoaded { path, diff } => {
+            if s.viewing_stash || s.active_change_path != .Some(move path) { return }
+            s.active_diff = .Some(move diff)
+            s.diff_revision += 1
+        }
+        .StashFileDiffLoaded { path, diff } => {
+            if !s.viewing_stash || s.active_stash_file != .Some(move path) { return }
+            s.active_diff = .Some(move diff)
+            s.diff_revision += 1
+        }
+        .CommitFileDiffLoaded { path, diff } => {
+            if s.active_commit_file != .Some(move path) { return }
+            s.commit_file_diff = .Some(move diff)
+            s.diff_revision += 1
+        }
+        .CommitDetailsLoaded { details } => s.show_commit_details(move details)
+        .StashFilesLoaded { stash_ref, files } => s.adopt_stash_files(stash_ref, files)
+
+        .MoreCommitsLoaded { commits, has_more } => {
+            s.pending_more_commits_seq = 0
+            s.loading_more_commits = false
+            s.has_more_commits = has_more
+            let known: Set<str> = []
+            for c in s.commits { let _ = known.insert(c.sha.clone()) }
+            let before = known.len()
+            for c in move commits { if known.insert(c.sha.clone()) { s.commits.push(move c) } }
+            if known.len() > before { s.rebuild_commit_graph() }
+        }
+        .SearchCommitsLoaded { commits } => {
+            s.pending_search_seq = 0
+            s.history_loading = false
+            if s.history_search_active is .None { return }
+            s.commits = move commits
+            s.has_more_commits = false
+            s.rebuild_commit_graph()
+            s.keep_commit_selected()
+        }
+        .BranchCompareLoaded { compare } => {
+            if !s.compare_mode { return }
+            s.compare_data = .Some(move compare)
+            s.history_revision += 1
+        }
+        .MergePreviewLoaded { preview } => s.merge_preview = .Some(move preview)
+        .CommitCreated { undo } => {
+            s.commit_in_flight = false
+            s.pending_commit_seq = 0
+            s.generating_commit_message = false
+            s.commit_msg_snapshot = .None
+            s.pending_commit_msg_seq = 0
+            s.undo_commit = .Some(move undo)
+            s.commit_summary.set("")
+            s.commit_description.clear()
+            s.co_authors.clear()
+            s.amend_mode = false
+            s.commit_error = .None
+        }
+        .Progress(progress) => s.progress = move progress
+        .ActionSucceeded { message, refresh } => s.finish_action(message, refresh, seq, same_gen)
+        .ActionFailed { message, push_rejected } => {
+            if same_gen { s.settle_failure(seq) }
+            if push_rejected {
+                s.banner = .PushRejected { branch: s.current_branch_name() }
+            } else {
+                s.push_toast(message, true)
+                if same_gen && message.starts_with("Commit failed:") { s.commit_error = .Some(move message) }
+            }
+        }
+
+        .RepoAdded(repo) => s.adopt_repo(move repo)
+        .AccountDiscovered(account) => s.adopt_account(move account)
+        .RemoteReposLoaded(repos) => {
+            let incoming = move repos
+            incoming.retain { r => s.store.accounts.any({ a => a.id == r.account_id }) }
+            s.remote_repos.retain { old => !incoming.any({ r => r.account_id == old.account_id }) }
+            s.remote_repos.append_move(move incoming)
+        }
+        .PullRequestsLoaded(pulls) => s.pull_requests = move pulls
+        .PullRequestCreated(pr) => {
+            if s.pull_requests.find_index({ p => p.number == pr.number }) is .Some(i) {
+                s.pull_requests[i] = move pr
+            } else {
+                s.pull_requests.insert(0, move pr) catch { NotFound { .. } => return }
+            }
+        }
+        .CheckRunsLoaded { sha, runs } => {
+            let status = worst_check(runs)
+            for pull in mut s.pull_requests {
+                if pull.head_sha == sha {
+                    pull.ci_status = status
+                    pull.checks = runs.clone()
+                }
+            }
+        }
+        .AutocompleteLoaded(items) => s.autocomplete_items = move items
+        .OriginRepoMetaLoaded { repo_id, mirror_status } => {
+            let .Some(i) = s.store.repositories.find_index({ r => r.id == repo_id }) else { return }
+            if s.store.repositories[i].origin_mirror_status == mirror_status { return }
+            s.store.repositories[i].origin_mirror_status = move mirror_status
+            s.save_prefs()
+        }
+
+        .ReflogLoaded(entries) => {
+            s.pending_reflog_seq = 0
+            s.reflog_entries = move entries
+        }
+        .FileHistoryLoaded { path, commits } => {
+            s.pending_file_history_seq = 0
+            if s.dialog is .FileHistory { path: shown } && shown == path { s.file_history_commits = move commits }
+        }
+        .ConflictPreviewLoaded { path, preview } => {
+            s.pending_conflict_preview_seq = 0
+            s.conflict_preview_loading = false
+            if s.dialog == .MergeConflicts && s.conflict_preview_path == .Some(move path) { s.conflict_preview_text = move preview }
+        }
+        .RemotesLoaded(remotes) => {
+            s.pending_remotes_seq = 0
+            s.remotes = move remotes
+        }
+        .CommandLogsLoaded(logs) => s.add_command_logs(move logs)
+
+        .OpenCodeModelsLoaded(models) => {
+            s.opencode_models = move models
+            s.loading_opencode_models = false
+            s.opencode_models_error = .None
+        }
+        .OpenCodeModelsFailed(message) => {
+            s.loading_opencode_models = false
+            s.opencode_models_error = .Some(move message)
+        }
+        .CommitMessageGenerated(msg) => {
+            s.generating_commit_message = false
+            s.pending_commit_msg_seq = 0
+            let snapshot = std.mem.replace(mut s.commit_msg_snapshot, .None)
+            // Keep what the user typed while the message was being written.
+            let typed = if move snapshot is .Some((summary, description)) {
+                s.commit_summary.value != summary || s.commit_description.text != description
+            } else {
+                false
+            }
+            if typed { return }
+            s.commit_error = .None
+            s.commit_summary.set(msg.summary)
+            s.commit_description.set(msg.description)
+        }
+        .CommitMessageFailed(message) => {
+            s.generating_commit_message = false
+            s.commit_msg_snapshot = .None
+            s.pending_commit_msg_seq = 0
+            s.push_toast(message, true)
+            s.commit_error = .Some(move message)
+        }
+    }
+}
+
+/// Whether `event` is about one repository, so it means nothing once another is shown.
+priv fn repo_scoped(event: BgEvent) -> bool {
+    match event {
+        .AppBootstrapped { .. } => false
+        .RepoAdded(_) => false
+        .AccountDiscovered(_) => false
+        .RemoteReposLoaded(_) => false
+        .ActionSucceeded { .. } => false
+        .ActionFailed { push_rejected, .. } => push_rejected
+        .CommandLogsLoaded(_) => false
+        .OriginRepoMetaLoaded { .. } => false
+        .OpenCodeModelsLoaded(_) => false
+        .OpenCodeModelsFailed(_) => false
+        _ => true
+    }
+}
+
+/// Whether a newer request of the same kind is still out, so `event` answers an old question.
+priv fn AppState.overtaken(s: AppState, event: BgEvent, seq: u64) -> bool {
+    let pending: u64 = match event {
+        // A diff may arrive again without being asked for again, so only older ones are dropped.
+        .WorkingDiffLoaded { .. } => return seq != 0 && seq < s.pending_working_diff_seq
+        .CommitFileDiffLoaded { .. } => return seq != 0 && seq < s.pending_commit_diff_seq
+        .StashFileDiffLoaded { .. } => return seq != 0 && seq < s.pending_stash_diff_seq
+        .ConflictPreviewLoaded { .. } => s.pending_conflict_preview_seq
+        .SearchCommitsLoaded { .. } => s.pending_search_seq
+        .MoreCommitsLoaded { .. } => s.pending_more_commits_seq
+        .BranchCompareLoaded { .. } => s.pending_compare_seq
+        .MergePreviewLoaded { .. } => s.pending_merge_preview_seq
+        .CommitDetailsLoaded { .. } => s.pending_commit_details_seq
+        .CommitMessageGenerated(_) => s.pending_commit_msg_seq
+        .CommitMessageFailed(_) => s.pending_commit_msg_seq
+        .StashFilesLoaded { .. } => s.pending_stash_files_seq
+        .ReflogLoaded(_) => s.pending_reflog_seq
+        .FileHistoryLoaded { .. } => s.pending_file_history_seq
+        .RemotesLoaded(_) => s.pending_remotes_seq
+        _ => return false
+    }
+    pending != 0 && seq != pending
+}
+
+/// Clear `pending` if it was waiting for request `seq`; returns whether it was.
+priv fn settle(mut pending: u64, seq: u64) -> bool {
+    if seq == 0 || seq != pending { return false }
+    pending = 0
+    true
+}
+
+/// Take the store read from disk, keeping repositories and accounts added before it arrived.
+priv fn AppState.adopt_store(mut s: AppState, move store: graft.git.PersistedStore) {
+    let early = std.mem.replace(mut s.store, move store)
+    let merged = false
+    for repo in move early.repositories {
+        if s.store.repositories.any({ r => r.id == repo.id }) { continue }
+        s.store.repositories.push(move repo)
+        merged = true
+    }
+    for account in move early.accounts {
+        if s.store.accounts.any({ a => a.id == account.id }) { continue }
+        s.store.accounts.push(move account)
+        merged = true
+    }
+    if s.store.selected_repo_id is .None && early.selected_repo_id is .Some(id) && s.store.repositories.any({ r => r.id == id }) {
+        s.store.selected_repo_id = .Some(id.clone())
+        merged = true
+    }
+    s.sidebar_width = std.num.clamp(s.store.prefs.sidebar_width.to_f32(), graft.theme.SIDEBAR_MIN_W, graft.theme.SIDEBAR_MAX_W)
+    s.commit_files_width = std.num.clamp(s.store.prefs.commit_files_width.to_f32(), graft.theme.COMMIT_FILES_MIN_W, graft.theme.COMMIT_FILES_MAX_W)
+    s.bootstrapped = true
+    if merged { s.save_prefs() }
+}
+
+/// Take a fresh status, keeping the line selections and the stash file lists already loaded.
+priv fn AppState.adopt_status(mut s: AppState, move status: graft.git.WorkingTreeStatus) {
+    let old = std.mem.replace(mut s.status, move status)
+    let selections: Map<str, graft.git.LineSelection> = []
+    for f in move old.files { selections.insert(f.path.clone(), f.selection.clone()) }
+    for f in mut s.status.files { if selections.get_view(f.path) is .Some(sel) { f.selection = sel.to_owned() } }
+    for stash in mut s.status.stashes {
+        if stash.files_loaded { continue }
+        for prev in old.stashes {
+            if prev.files_loaded && same_stash(prev, stash) {
+                stash.files = prev.files.clone()
+                stash.files_loaded = true
+                break
+            }
+        }
+    }
+    s.diff_revision += 1
+    s.status_revision += 1
+}
+
+/// Whether two entries are one stash; its index and ref name change as others come and go.
+priv fn same_stash(a: graft.git.StashEntry, b: graft.git.StashEntry) -> bool {
+    a.branch_name == b.branch_name && a.message == b.message && a.timestamp == b.timestamp
+}
+
+/// Stop showing a stash that is gone: `prev` is the entry that was on screen.
+priv fn AppState.keep_viewed_stash(mut s: AppState, prev: Option<graft.git.StashEntry>) {
+    let n = s.status.stashes.len()
+    if n == 0 {
+        s.active_stash_index = 0
+        s.active_stash_file = .None
+        if !s.viewing_stash { return }
+        s.viewing_stash = false
+    } else {
+        let clamped = s.active_stash_index >= n
+        if clamped { s.active_stash_index = n - 1 }
+        if !s.viewing_stash { return }
+        if !clamped && prev is .Some(p) && same_stash(p, s.status.stashes[s.active_stash_index]) { return }
+        s.active_stash_file = .None
+    }
+    s.active_diff = .None
+    s.diff_revision += 1
+}
+
+/// Remember the repository's ignore file and identity, filling an open settings dialog the first time.
+priv fn AppState.adopt_repo_settings(mut s: AppState, move gitignore: str, move user_name: str, move user_email: str) {
+    if !s.repo_settings_loaded && s.dialog is .RepositorySettings { .. } {
+        s.modal_field_2.set(user_name)
+        s.modal_field_3.set(user_email)
+        s.modal_textarea.set(gitignore)
+    }
+    s.repo_gitignore_cache = move gitignore
+    s.repo_user_name_cache = move user_name
+    s.repo_user_email_cache = move user_email
+    s.repo_settings_loaded = true
+}
+
+priv fn AppState.selected_worktree_is_gone(s: AppState) -> bool {
+    let .Some(active) = s.active_worktree_path else { return false }
+    !s.worktrees.any({ w => w.path == active })
+}
+
+priv fn AppState.selected_repo_index(s: AppState) -> Option<u64> {
+    let .Some(id) = s.store.selected_repo_id else { return .None }
+    s.store.repositories.find_index { r => r.id == id }
+}
+
+/// Keep what the repository list shows about the refreshed repository.
+priv fn AppState.cache_repo_state(mut s: AppState, repo_path: str) {
+    let by_path = s.store.repositories.find_index { r => r.path == repo_path }
+    let .Some(i) = (if by_path is .Some(_) { by_path } else { s.selected_repo_index() }) else { return }
+    s.store.repositories[i].cached_dirty = !s.status.files.is_empty()
+    s.store.repositories[i].cached_branch = s.status.current_branch.clone() ?? ""
+    s.store.repositories[i].cached_ahead = s.status.ahead_behind.ahead
+    s.store.repositories[i].cached_behind = s.status.ahead_behind.behind
+}
+
+/// Show an unfinished merge, rebase, cherry-pick or revert in the banner, and clear what no longer holds.
+priv fn AppState.sync_operation_banner(mut s: AppState) {
+    match s.status.operation {
+        .Merging { conflicts, .. } => s.banner = operation_banner("Merge", "committing the merge", conflicts.len())
+        .Rebasing { conflicts, .. } => s.banner = operation_banner("Rebase", "continuing the rebase", conflicts.len())
+        .CherryPicking { conflicts, .. } => s.banner = operation_banner("Cherry-pick", "continuing the cherry-pick", conflicts.len())
+        .Reverting { conflicts } => s.banner = operation_banner("Revert", "continuing the revert", conflicts.len())
+        .None | .Bisecting => {
+            let over = match s.banner {
+                .OperationInProgress { .. } => true
+                .PushRejected { branch } => s.status.current_branch != .Some(branch.clone())
+                _ => false
+            }
+            if over { s.banner = .None }
+        }
+    }
+}
+
+priv fn operation_banner(name: str, next: str, conflicts: u64) -> Banner {
+    let subtitle = if conflicts == 0 {
+        "No conflicted files."
+    } else {
+        "Resolve $conflicts conflicted file${if conflicts == 1 { "" } else { "s" }} before $next."
+    }
+    .OperationInProgress { title: "$name in progress", subtitle: move subtitle, conflict_count: conflicts }
+}
+
+/// Keep the Changes tab on a file that still exists, and reload its diff.
+priv fn AppState.keep_change_selected(mut s: AppState) {
+    let paths: Set<str> = []
+    for f in s.status.files { let _ = paths.insert(f.path.clone()) }
+    s.selected_change_paths.retain { p => paths.contains(p) }
+    if s.viewing_stash { return }
+    if s.active_change_path is .Some(p) && paths.contains(p) {
+        let shown = p.clone()
+        s.load_working_diff(shown)
+        return
+    }
+    if s.status.files.is_empty() {
+        s.active_change_path = .None
+        s.active_diff = .None
+        return
+    }
+    let path = s.status.files[0].path.clone()
+    let _ = s.selected_change_paths.insert(path.clone())
+    s.active_change_path = .Some(path.clone())
+    s.load_working_diff(path)
+}
+
+/// Keep a commit selected, loading the details again when the selection had to change.
+priv fn AppState.keep_commit_selected(mut s: AppState) {
+    let before = s.selected_commit_shas.len()
+    let known: Set<str> = []
+    for c in s.commits { let _ = known.insert(c.sha.clone()) }
+    s.selected_commit_shas.retain { sha => known.contains(sha) }
+    if !s.selected_commit_shas.is_empty() && s.selected_commit_shas.len() == before { return }
+    s.commit_details = .None
+    s.active_commit_file = .None
+    s.commit_file_diff = .None
+    if s.selected_commit_shas.is_empty() {
+        if !s.commits.is_empty() {
+            let first = s.commits[0].sha.clone()
+            s.select_commit(first, false, false)
+        }
+        return
+    }
+    if s.fixture_mode { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let commits = s.commits.filter { c => s.selected_commit_shas.contains(c.sha) }
+    s.send_bg(.LoadCommitDetails { repo_path: move repo_path, commits: move commits })
+}
+
+/// Show `details` if they are about the selected commits, and load the diff of the shown file.
+priv fn AppState.show_commit_details(mut s: AppState, move details: graft.git.CommitDetails) {
+    if details.commits.is_empty() || details.commits.len() != s.selected_commit_shas.len() { return }
+    if details.commits.any({ c => !s.selected_commit_shas.contains(c.sha) }) { return }
+    let at: Option<u64> = if s.active_commit_file is .Some(p) { details.files.find_index { f => f.path == p } } else { .None }
+    if at is .None {
+        s.commit_file_diff = .None
+        s.active_commit_file = if details.files.is_empty() { .None } else { .Some(details.files[0].path.clone()) }
+    }
+    if !details.files.is_empty() && s.active_repo_path() is .Some(repo_path) {
+        let file = details.files[at ?? 0].clone()
+        let context_lines = s.context_lines_for(file.path)
+        s.send_bg(.LoadCommitFileDiff {
+            repo_path: move repo_path
+            commit_shas: [c.sha.clone() for c in details.commits]
+            file: move file
+            hide_whitespace: s.store.prefs.hide_whitespace_history
+            context_lines
+            force_large: false
+        })
+    }
+    s.commit_details = .Some(move details)
+}
+
+/// Fill in the files of a stash, and open its first one when that stash is on screen.
+priv fn AppState.adopt_stash_files(mut s: AppState, stash_ref: str, files: Vec<graft.git.FileChange>) {
+    s.pending_stash_files_seq = 0
+    for stash in mut s.status.stashes {
+        if stash.ref_name == stash_ref {
+            stash.files = files.clone()
+            stash.files_loaded = true
+        }
+    }
+    if !s.viewing_stash || s.active_stash_file is .Some(_) || files.is_empty() { return }
+    if s.active_stash_index >= s.status.stashes.len() || s.status.stashes[s.active_stash_index].ref_name != stash_ref { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    s.active_stash_file = .Some(files[0].path.clone())
+    s.send_bg(.LoadStashFileDiff { repo_path: move repo_path, stash_ref: stash_ref.clone(), file: files[0].clone(), hide_whitespace: s.store.prefs.hide_whitespace_changes })
+}
+
+priv fn AppState.finish_action(mut s: AppState, message: str, refresh: bool, seq: u64, same_gen: bool) {
+    if !message.is_empty() { s.push_toast(message, false) }
+    if !same_gen { return }
+    if settle(mut s.pending_undo_seq, seq) {
+        s.undo_in_flight = false
+        s.restore_undone_message()
+    } else if seq == 0 && s.pending_undo_seq == 0 {
+        s.undo_in_flight = false
+    }
+    if seq == s.pending_stash_seq {
+        s.stash_in_flight = false
+        s.pending_stash_seq = 0
+    }
+    if s.banner is .PushRejected { .. } && (message == PUSH_SUCCEEDED || message == PULL_SUCCEEDED) { s.banner = .None }
+    if refresh { s.request_refresh() }
+}
+
+/// Put the undone commit's message back in the commit box, unless something is there already.
+priv fn AppState.restore_undone_message(mut s: AppState) {
+    let undone = std.mem.replace(mut s.undo_commit, .None)
+    let .Some(info) = move undone else { return }
+    if !s.commit_summary.value.trim().is_empty() { return }
+    s.commit_summary.set(info.summary)
+    s.commit_description.set(info.body)
+    s.co_authors = info.co_authors.clone()
+}
+
+/// Stop waiting for request `seq`, which failed.
+priv fn AppState.settle_failure(mut s: AppState, seq: u64) {
+    if settle(mut s.pending_commit_seq, seq) { s.commit_in_flight = false }
+    if settle(mut s.pending_search_seq, seq) { s.history_loading = false }
+    if settle(mut s.pending_refresh_seq, seq) && s.pending_search_seq == 0 { s.history_loading = false }
+    if settle(mut s.pending_more_commits_seq, seq) { s.loading_more_commits = false }
+    if settle(mut s.pending_conflict_preview_seq, seq) { s.conflict_preview_loading = false }
+    if seq == s.pending_undo_seq {
+        s.undo_in_flight = false
+        s.pending_undo_seq = 0
+    }
+    if seq == s.pending_stash_seq {
+        s.stash_in_flight = false
+        s.pending_stash_seq = 0
+    }
+    let _ = settle(mut s.pending_stash_files_seq, seq)
+    let _ = settle(mut s.pending_reflog_seq, seq)
+    let _ = settle(mut s.pending_file_history_seq, seq)
+    let _ = settle(mut s.pending_remotes_seq, seq)
+}
+
+/// Add and open a repository. One already listed is only re-read, keeping what the user set
+/// on it and what earlier refreshes cached.
+priv fn AppState.adopt_repo(mut s: AppState, move repo: graft.git.Repository) {
+    let .Some(i) = s.store.repositories.find_index({ r => r.id == repo.id }) else {
+        let id = repo.id.clone()
+        s.store.repositories.push(move repo)
+        s.select_repository(id)
+        return
+    }
+    let fresh = move repo
+    let old = s.store.repositories[i].clone()
+    fresh.alias = old.alias.clone()
+    fresh.fork_behavior = old.fork_behavior
+    if fresh.origin_mirror_status is .None { fresh.origin_mirror_status = old.origin_mirror_status.clone() }
+    if fresh.last_fetched_epoch is .None { fresh.last_fetched_epoch = old.last_fetched_epoch }
+    fresh.cached_dirty = old.cached_dirty
+    fresh.cached_branch = old.cached_branch.clone()
+    fresh.cached_ahead = old.cached_ahead
+    fresh.cached_behind = old.cached_behind
+    s.store.repositories[i] = move fresh
+    s.save_prefs()
+}
+
+/// Add or update an account, and load what it gives access to in the selected repository.
+priv fn AppState.adopt_account(mut s: AppState, move account: graft.git.GitAccount) {
+    let id = account.id.clone()
+    if s.store.accounts.find_index({ a => a.id == id }) is .Some(i) {
+        s.store.accounts[i] = move account
+    } else {
+        s.store.accounts.push(move account)
+    }
+    s.save_prefs()
+    if s.pull_requests.is_empty() && s.account_for_selected_repo() is .Some(a) && a.id == id { s.request_github_metadata() }
+}
+
+/// Put new entries, oldest first, on top of the command log and number them.
+priv fn AppState.add_command_logs(mut s: AppState, move entries: Vec<graft.git.GitCommandLog>) {
+    let id: u64 = if s.command_logs.is_empty() { 0 } else { s.command_logs[0].id }
+    let old = std.mem.replace(mut s.command_logs, move entries)
+    for e in mut s.command_logs {
+        id += 1
+        e.id = id
+    }
+    s.command_logs.reverse()
+    s.command_logs.append_move(move old)
+    s.command_logs.truncate(MAX_COMMAND_LOGS)
+}
+
+/// The worst result across `runs`, as GitHub sums them up.
+priv fn worst_check(runs: Vec<graft.git.CheckRun>) -> Option<graft.git.CheckStatus> {
+    for status in [graft.git.CheckStatus.Failure, .Pending, .Cancelled, .Neutral, .Skipped, .Success] {
+        if runs.any({ r => r.status == status }) { return .Some(status) }
+    }
+    .None
+}
+
+/// Fetch once the interval set in Preferences has passed since the last time.
+priv fn AppState.auto_fetch(mut s: AppState) {
+    let interval = s.store.prefs.background_fetch_interval_secs
+    if !s.store.prefs.background_fetch_enabled || interval == 0 || s.fixture_mode || s.progress is .Some(_) || !s.worker_up { return }
+    let .Some(repo_path) = s.present_repo_path() else { return }
+    if s.selected_repo() is .Some(r) && r.remote_url is .None { return }
+    if s.clock_secs < s.last_auto_fetch_secs {
+        s.last_auto_fetch_secs = s.clock_secs
+        return
+    }
+    if s.clock_secs - s.last_auto_fetch_secs < interval.to_f64() { return }
+    s.last_auto_fetch_secs = s.clock_secs
+    s.send_bg(.Fetch { repo_path: move repo_path })
+}

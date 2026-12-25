@@ -1,0 +1,163 @@
+/// The AI tab: which OpenCode model writes commit messages.
+namespace graft.dialogs.settings
+
+/// A model choice as it is stored: `provider/model#variant`.
+struct ModelRef {
+    provider: str
+    model: str
+    variant: Option<str>
+}
+
+/// Reads `provider/model#variant`; a model id may itself contain slashes.
+fn parse_model(spec: str) -> ModelRef {
+    let all = spec.trim()
+    let slash = graft.git.find_at(all, "/", 0)
+    let provider = if slash is .Some(i) { all[0..i].clone() } else { "" }
+    let tail = if slash is .Some(i) { all[i + 1..all.len()].clone() } else { all.clone() }
+    let hash = tail.len()
+    for i in 0..tail.len() { if tail.byte(i) == '#' { hash = i } }
+    let variant: Option<str> = if hash + 1 < tail.len() { .Some(tail[hash + 1..tail.len()].clone()) } else { .None }
+    ModelRef { provider: move provider, model: tail[0..hash].clone(), variant: move variant }
+}
+
+/// What choosing `m` stores: its least thoughtful variant, which is enough for commit messages.
+fn model_choice(m: graft.git.OpenCodeModelInfo) -> str {
+    if m.variants.contains("low") { "${m.key()}#low" } else if m.variants.contains("none") { "${m.key()}#none" } else { m.key() }
+}
+
+fn tag_w(mut v: ui.View<graft.Msg>, label: str) -> f32 { v.measure_text(label, graft.theme.xs()) + 10.0 }
+
+fn provider_tag(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, provider: str, bg: ui.Color) {
+    let style = v.style(ui.Style { radius: 4.0, bg: .Some(bg), border_w: 1.0, border: .Some(t.border_muted) })
+    let w = tag_w(mut v, provider)
+    v.row("provider", ui.Box { style, w: graft.kit.pt(w), h: graft.kit.pt(16.0), align: .Center, justify: .Center }) { mut v =>
+        graft.kit.line_w(mut v, "label", provider, .Hug, graft.theme.xs(), t.text_muted)
+    }
+}
+
+fn chip_font(on: bool) -> ui.Font { if on { graft.theme.sm_semibold() } else { graft.theme.sm() } }
+
+/// The chosen model with its variants; `w` is the card's width.
+fn current_model(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, spec: str, w: f32) {
+    let chosen = parse_model(spec)
+    let known = s.opencode_models.find_index { m => m.provider_id == chosen.provider && m.model_id == chosen.model }
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(t.box_alt_bg), border_w: 1.0, border: .Some(t.border) })
+    let room = w - 20.0
+    v.col("current", ui.Box { style, h: .Hug, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        let custom = spec != graft.git.DEFAULT_OPENCODE_MODEL
+        v.row("top", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let name = if known is .Some(i) { s.opencode_models[i].name } else { chosen.model }
+            let font = graft.theme.ui_semibold()
+            let taken = (if custom { v.measure_text("Reset default", graft.theme.sm_semibold()) + 6.0 } else { 0.0 }) + (if chosen.provider.is_empty() { 0.0 } else { tag_w(mut v, chosen.provider) + 6.0 })
+            let name_w = std.num.min(v.measure_text(name, font) + 1.0, std.num.max(room - taken, 20.0))
+            graft.kit.line_w(mut v, "name", name, graft.kit.pt(name_w), font, t.text)
+            if !chosen.provider.is_empty() { provider_tag(mut v, t, chosen.provider, t.box_bg) }
+            graft.kit.grow(mut v, "gap")
+            if custom { graft.kit.link(mut v, t, "reset", "Reset default", graft.theme.sm_semibold(), .Settings(.PickModel(graft.git.DEFAULT_OPENCODE_MODEL.clone()))) }
+        }
+        graft.kit.line(mut v, "spec", spec, graft.theme.mono_sm(), t.text_muted)
+        if known is .Some(i) && !s.opencode_models[i].variants.is_empty() { variants(mut v, t, s.opencode_models[i], chosen.variant, room) }
+    }
+}
+
+fn variants(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, m: graft.git.OpenCodeModelInfo, chosen: Option<str>, room: f32) {
+    let key = m.key()
+    let names: Vec<str> = []
+    if !m.variants.contains("default") { names.push("default") }
+    for x in m.variants { names.push(x.clone()) }
+    let current = chosen.clone() ?? "default"
+    let widths: Vec<f32> = [v.measure_text("Reasoning:", graft.theme.sm())]
+    for x in names { widths.push(v.measure_text(x, chip_font(x == current)) + 14.0) }
+    flow(mut v, "variants", room, 5.0, widths) { mut v, i =>
+        if i == 0 {
+            graft.kit.line_w(mut v, "label", "Reasoning:", .Hug, graft.theme.sm(), t.text_muted)
+            return
+        }
+        let name = names[i - 1]
+        let on = name == current
+        let spec = if name == "default" && !m.variants.contains("default") { key.clone() } else { "$key#$name" }
+        let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(if on { t.accent } else { t.border }), bg: .Some(if on { t.box_selected_bg } else { t.box_bg }), hover_bg: .Some(if on { t.box_selected_bg } else { t.hover_overlay }), font: chip_font(on), color: .Some(if on { t.text } else { t.text_secondary }), text_align: .Some(.Center), text_trim: .Cap, pad: ui.Insets.zero() })
+        v.button_box("variant-$name", name, graft.kit.pt(widths[i]), graft.kit.pt(20.0), style, .Settings(.PickModel(spec)))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), name)
+    }
+}
+
+/// Indices into `opencode_models` that match the filter, at most 120.
+fn matching_models(s: graft.AppState) -> Vec<u64> {
+    let query = graft.git.lower(s.model_filter.value.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.opencode_models.len() {
+        let m = s.opencode_models[i]
+        if out.len() < 120 && (graft.git.lower(m.name).contains(query) || graft.git.lower(m.provider_id).contains(query) || graft.git.lower(m.model_id).contains(query)) { out.push(i) }
+    }
+    out
+}
+
+const LIST_H: f32 = 210.0
+const MODEL_ROW_H: f32 = 37.0
+
+/// The bordered well around a dialog's list, `h` points tall.
+pub fn list_well(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, h: f32, body: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.box_bg), border_w: 1.0, border: .Some(t.border) })
+    v.col("list", ui.Box { style, h: graft.kit.pt(h), pad: ui.Insets.all(4.0) }) { mut v => body(mut v) }
+}
+
+fn model_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, spec: str) {
+    let found = matching_models(s)
+    let chosen = parse_model(spec)
+    list_well(mut v, t, LIST_H) { mut v =>
+        if found.is_empty() {
+            v.col("empty", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                if !s.opencode_models.is_empty() {
+                    graft.kit.hint(mut v, t, "text", "No models match your filter.")
+                } else if s.loading_opencode_models {
+                    graft.kit.hint(mut v, t, "text", "Loading models from OpenCode…")
+                } else if s.opencode_models_error is .Some(e) {
+                    problem(mut v, t, "error", e)
+                    graft.kit.hint(mut v, t, "text", "Make sure OpenCode is running, then click Refresh.")
+                } else {
+                    graft.kit.hint(mut v, t, "text", if s.model_filter.value.trim().is_empty() { "No chat models available." } else { "No models match your filter." })
+                }
+            }
+            return
+        }
+        graft.kit.rows(mut v, t, "models", found.len(), MODEL_ROW_H, LIST_H - 8.0, s.settings_ui.model_scroll, { y => .Settings(.ScrollModels(y)) }) { mut v, i =>
+            let m = s.opencode_models[found[i]]
+            model_row(mut v, t, m, m.provider_id == chosen.provider && m.model_id == chosen.model)
+        }
+    }
+}
+
+fn model_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, m: graft.git.OpenCodeModelInfo, on: bool) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() }), hover_bg: .Some(if on { t.box_selected_bg } else { t.hover_overlay }) })
+    v.row("model", ui.Box { style, h: graft.kit.pt(MODEL_ROW_H - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Settings(.PickModel(model_choice(m))))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), m.name)
+        if on { graft.kit.icon(mut v, "mark", graft.icons.CHECK, 12.0, t.accent) } else { graft.kit.gap_w(mut v, "mark", 12.0) }
+        v.col("text", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            graft.kit.line(mut v, "name", m.name, if on { graft.theme.ui_medium() } else { graft.theme.ui_font() }, t.text)
+            graft.kit.line(mut v, "key", m.key(), graft.theme.sm(), t.text_muted)
+        }
+        provider_tag(mut v, t, m.provider_id, t.box_alt_bg)
+    }
+}
+
+fn ai_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let spec = if s.store.prefs.opencode_model.trim().is_empty() { graft.git.DEFAULT_OPENCODE_MODEL } else { s.store.prefs.opencode_model }
+    v.col("ai", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        v.row("title", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "label", "Commit messages", .Hug, graft.theme.ui_semibold(), t.text)
+            let pill = v.style(ui.Style { radius: 9.0, bg: .Some(t.success_bg), border_w: 1.0, border: .Some(t.success_border) })
+            v.row("read-only", ui.Box { style: pill, w: .Hug, h: graft.kit.pt(18.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+                graft.kit.line_w(mut v, "label", "Read-only", .Hug, graft.theme.xs(), t.success)
+            }
+        }
+        graft.kit.hint(mut v, t, "about", "Generate commit summaries and descriptions using your local OpenCode service. Read-only: sends only the selected diff with no tools, shell access, or file edits.")
+        current_model(s, t, mut v, spec, w)
+        v.row("find", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.search(mut v, t, "filter", "Filter models…", s.model_filter, .ModelFilter, .None)
+            graft.kit.button(mut v, t, "refresh", if s.loading_opencode_models { "Refreshing…" } else { "Refresh" }, .Secondary, !s.loading_opencode_models, .Settings(.RefreshModels))
+        }
+        model_list(s, t, mut v, spec)
+    }
+}

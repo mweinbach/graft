@@ -1,0 +1,15 @@
+namespace graft.git
+
+fn gitignore_len(name: str) -> u64 { if gitignore_template_content(.Some(name.clone())) is .Some(text) { text.len() } else { 0 } }
+
+fn license_len(name: str) -> u64 { if license_template_content(.Some(name.clone())) is .Some(text) { text.len() } else { 0 } }
+
+test "every template on offer has its text, and None has none" {
+    let ignores: Vec<u64> = [0, 25, 62, 89, 63, 51, 43, 99, 75]
+    for i in 0..ignores.len() { assert gitignore_len(gitignore_templates()[i]) == ignores[i] }
+    let licenses: Vec<u64> = [0, 1078, 10847, 35149, 1507]
+    for i in 0..licenses.len() { assert license_len(license_templates()[i]) == licenses[i] }
+    assert gitignore_templates().len() == ignores.len() && license_templates().len() == licenses.len()
+    assert gitignore_template_content(.None) is .None && license_template_content(.None) is .None
+    assert gitignore_template_content(.Some("Rust")) == .Some("/target\n**/*.rs.bk\n*.pdb\n")
+}

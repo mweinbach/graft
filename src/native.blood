@@ -1,0 +1,18 @@
+/// Host features from `native/graft_mac.m`: the menu bar, right clicks, waking the UI and watching files.
+namespace graft
+
+pub shareable extern service Native {
+    fn wake_fd() -> i32 = "graft_wake_fd"
+    fn wake_signal() = "graft_wake_signal"
+    fn wake_drain() = "graft_wake_drain"
+    fn attach_window(host: u64) = "graft_attach_window"
+    fn title_bar(rgb: u32) = "graft_title_bar"
+    fn menu_set(spec: [u8]) -> i32 = "graft_menu_set"
+    fn menu_take() -> u32 = "graft_menu_take"
+    fn watch_start(paths: [u8]) -> i32 = "graft_watch_start"
+    fn watch_stop() = "graft_watch_stop"
+    fn watch_take(mut out: [u8], mut lost: i32) -> u64 = "graft_watch_take"
+    fn system_dark() -> i32 = "graft_system_dark"
+    fn resource_dir(mut out: [u8]) -> u64 = "graft_resource_dir"
+    fn exit(code: i32) = "graft_exit"
+}

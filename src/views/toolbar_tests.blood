@@ -1,0 +1,162 @@
+namespace graft.toolbar
+
+priv fn demo() -> graft.AppState {
+    let s = graft.AppState {}
+    s.load_demo_fixture(true)
+    s
+}
+
+priv fn ends(f: Frames) -> [f32; 5] { [f.repo.end(), f.worktree.end(), f.branch.end(), f.sync.end(), f.arrow.end()] }
+
+test "segments are full width at 1280 and give way together when the window narrows" {
+    assert ends(frames_for(260.0, true, 1280.0)) == [260.0, 425.0, 710.0, 945.0, 979.0]
+    // The original's own dividers at these widths.
+    assert ends(frames_for(260.0, true, 1150.0)) == [260.0, 404.5, 652.0, 854.0, 888.0]
+    assert ends(frames_for(260.0, true, 1050.0)) == [234.0, 383.5, 640.0, 850.0, 884.0]
+    assert ends(frames_for(260.0, true, 900.0)) == [193.5, 318.5, 530.0, 700.0, 734.0]
+}
+
+test "nothing shrinks below its minimum or past the quick actions" {
+    for i in 0..33 {
+        let sidebar = 200.0 + i.to_f32() * 10.0
+        for worktrees in [true, false] {
+            let f = frames_for(sidebar, worktrees, 900.0)
+            assert f.arrow.end() <= 734.5
+            assert f.repo.w >= 160.0 && f.branch.w >= 132.0 && f.sync.w >= 112.0 && f.arrow.w == 34.0
+            assert if worktrees { f.worktree.w >= 104.0 } else { f.worktree.w == 0.0 }
+        }
+    }
+}
+
+test "the sync button does what the branch needs next" {
+    let s = demo()
+    assert SyncAction.current(s) == .Push
+    s.status.ahead_behind.behind = 1
+    assert SyncAction.current(s) == .Pull
+    s.status.ahead_behind = graft.git.AheadBehind {}
+    assert SyncAction.current(s) == .Fetch
+    s.status.upstream = .None
+    assert SyncAction.current(s) == .PublishBranch
+    s.status.is_detached = true
+    assert SyncAction.current(s) == .Fetch
+    for i in 0..s.store.repositories.len() { s.store.repositories[i].remote_url = .None }
+    assert SyncAction.current(s) == .PublishRepository
+}
+
+/// Labels joined by "|", "-" for a separator and "(…)" round what is disabled.
+priv fn labels(items: [graft.ContextMenuItem]) -> str {
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Action { label, enabled, .. } => out.push(if enabled { label.clone() } else { "($label)" })
+            .Separator => out.push("-")
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "menus offer what the repository allows" {
+    let s = demo()
+    assert labels(sync_menu(s)) == "Fetch origin|Pull origin|Pull origin with rebase|Force push origin|-|View on GitHub|Create Issue on GitHub|-|Create Pull Request…|Git Command Log…"
+    assert labels(repository_menu(s)) == "Create Alias…|Repository Settings…|New Worktree…|-|View on GitHub|(Open in Terminal)|Show in Finder|(Open in Editor)|Reflog / Recovery…|-|Remove Repository"
+    s.progress = .Some(graft.git.GitProgress {})
+    assert labels(sync_menu(s)).starts_with("(Fetch origin)|(Pull origin)|(Pull origin with rebase)|(Force push origin)|-|View")
+    s.progress = .None
+    s.shells = [graft.git.ExternalShell { id: "ghostty", name: "Ghostty" }]
+    assert labels(repository_menu(s)).contains("|Open in Ghostty|")
+    for r in s.store.repositories { if r.is_origin() { s.store.selected_repo_id = .Some(r.id.clone()) } }
+    let menu = labels(repository_menu(s))
+    assert menu.contains("Origin: Run Repo Doctor|Origin Stack: Restack|Origin Stack: Push|Origin Stack: Sync|-|Remove Repository")
+    assert !labels(sync_menu(s)).contains("Create Issue")
+}
+
+// The rest clicks in the whole window without a screen.
+
+priv fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+priv fn show(mut w: ui.Scene<graft.Msg>, s: graft.AppState) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+}
+
+priv fn open(s: graft.AppState, width: f32) -> ui.Scene<graft.Msg> {
+    let w = ui.Scene.open<graft.Msg>(4096, width, 792.0)
+    w.prefer(.Instant)
+    show(mut w, s)
+    w
+}
+
+priv fn input(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, e: ui.Input) {
+    w.input_with(mut s, e, graft.draw, on)
+    show(mut w, s)
+}
+
+priv fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, x: f32, y: f32) {
+    input(mut w, mut s, .Move { x, y })
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Up { x, y })
+}
+
+priv fn bar_id() -> ui.Id { ui.key("graft-root").child("shell").child("toolbar").child("bar") }
+
+test "segments are drawn where the frames say, at every width" {
+    let s = demo()
+    for width in [900.0f32, 1280.0] {
+        let w = open(s, width)
+        let f = frames(s, width)
+        assert w.rect_of(bar_id().child("worktree")) is .Some(a) && a.x == f.worktree.x && a.w == f.worktree.w
+        assert w.rect_of(bar_id().child("branch")) is .Some(b) && b.x == f.branch.x && b.w == f.branch.w
+        assert w.rect_of(bar_id().child("sync-menu")) is .Some(c) && c.x == f.arrow.x
+        assert w.rect_of(bar_id().child("actions")) is .Some(d) && d.x >= f.arrow.end() && std.f32.abs(d.right() - (width - 8.0)) < 0.5
+    }
+}
+
+test "clicking a segment opens its panel and clicking it again closes it" {
+    let s = demo()
+    let w = open(s, 1280.0)
+    click(mut w, mut s, 300.0, 25.0)
+    assert s.foldout == .Worktrees
+    click(mut w, mut s, 460.0, 25.0)
+    assert s.foldout == .Branches
+    click(mut w, mut s, 460.0, 25.0)
+    assert s.foldout == .None
+}
+
+test "the pull request badge opens the checks, the arrow its menu" {
+    let s = demo()
+    let w = open(s, 1280.0)
+    click(mut w, mut s, 960.0, 25.0)
+    assert s.context_menu is .Some(menu) && menu.x == 779.0 && menu.y == 52.0
+    input(mut w, mut s, .Key { key: .Escape })
+    assert s.context_menu is .None
+    let .Some(pill) = w.rect_of(bar_id().child("branch").child("content").child("pr")) else { assert false; return }
+    click(mut w, mut s, pill.x + pill.w * 0.5, 25.0)
+    assert s.dialog == .PrChecks { pr_number: 42 }
+}
+
+test "pushing queues one push and shows it running" {
+    let s = demo()
+    s.worker_up = true
+    let w = open(s, 1280.0)
+    click(mut w, mut s, 760.0, 25.0)
+    assert s.outbox.len() == 1 && s.outbox[0].cmd is .Push { set_upstream: false, force_with_lease: false, .. }
+    assert s.progress is .Some(p) && p.title == "Pushing origin…"
+    assert w.rect_of(bar_id().child("sync").child("progress").child("done")) is .Some(r) && r.y == 48.0 && r.w == 117.5
+    click(mut w, mut s, 760.0, 25.0)
+    assert s.outbox.len() == 1
+}
+
+test "without a repository the branch, sync and arrow segments do nothing" {
+    let s = graft.AppState {}
+    let w = open(s, 1280.0)
+    let f = frames(s, 1280.0)
+    click(mut w, mut s, f.branch.x + 30.0, 25.0)
+    click(mut w, mut s, f.sync.x + 30.0, 25.0)
+    click(mut w, mut s, f.arrow.x + 15.0, 25.0)
+    assert s.foldout == .None && s.context_menu is .None && s.dialog == .None
+    click(mut w, mut s, 30.0, 25.0)
+    assert s.foldout == .Repositories
+}

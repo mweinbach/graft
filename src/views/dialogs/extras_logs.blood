@@ -1,0 +1,283 @@
+/// The reflog, file history and command log dialogs.
+namespace graft.dialogs.extras
+
+fn empty_list(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, message: str) {
+    let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), border: .Some(t.border_muted), border_w: 1.0, radius: graft.theme.RADIUS })
+    v.row("empty", ui.Box { style, h: .Hug, justify: .Center, pad: ui.Insets.xy(0.0, 32.0) }) { mut v =>
+        graft.kit.line_w(mut v, "text", message, .Hug, graft.theme.ui_font(), t.text_muted)
+    }
+}
+
+/// A small filled label `h` points tall. It keeps its text's width up to `max`.
+fn tag(mut v: ui.View<graft.Msg>, key: str, label: str, h: f32, max: f32, radius: f32, font: ui.Font, ink: ui.Color, bg: ui.Color) {
+    let w = std.num.min(std.f32.ceil(v.measure_text(label, font)) + 12.0, max)
+    graft.kit.pill(mut v, key, label, graft.kit.pt(w), h, ui.Style { font, color: .Some(ink), bg: .Some(bg), radius, pad: ui.Insets.xy(6.0, 0.0) })
+}
+
+fn mini_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, danger: bool, enabled: bool, move msg: graft.Msg) {
+    let bg = if danger { t.danger_bg } else { t.box_alt_bg }
+    let hover = if danger { graft.theme.mix(t.danger_bg, t.danger, 0.14) } else { t.box_hover_bg }
+    graft.kit.pill(mut v, key, label, .Hug, 22.0, ui.Style {
+        font: graft.theme.sm_medium()
+        color: .Some(if danger { t.danger } else { t.text_secondary })
+        bg: .Some(bg)
+        hover_bg: .Some(if enabled { hover } else { bg })
+        border: .Some(if danger { t.danger_border } else { t.border_muted })
+        border_w: 1.0
+        radius: graft.theme.RADIUS_SM
+        pad: ui.Insets.xy(7.0, 0.0)
+        opacity: if enabled { 1.0 } else { 0.5 }
+    })
+    if enabled { v.on_click(move msg) }
+    v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+}
+
+fn when(s: graft.AppState, epoch: i64) -> str { s.time_text(epoch, s.store.prefs.prefer_absolute_dates) }
+
+/// The ink and fill of a reflog action's label.
+fn action_colors(t: graft.theme.Theme, action: str) -> (ui.Color, ui.Color) {
+    let a = graft.git.lower(action)
+    if a.starts_with("commit") { return (t.success, t.success_bg) }
+    if a.starts_with("checkout") { return (t.link, t.co_author_bg) }
+    if a.starts_with("merge") { return (t.status_renamed, t.badge_bg) }
+    if a.starts_with("reset") { return (t.danger, t.danger_bg) }
+    if a.starts_with("rebase") { return (t.warning, t.warning_bg) }
+    (t.text_secondary, t.badge_bg)
+}
+
+fn reflog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let present = s.has_present_repo()
+    graft.shell.dialog(mut v, t, "Reflog & Recovery", 680.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Recover commits, branches, or states lost to reset, rebase, or amend.")
+        if s.reflog_entries.is_empty() {
+            empty_list(mut v, t, "No reflog entries found.")
+        } else {
+            let list = graft.dialogs.branch.BoxedList { row_h: 36.0, gap: 4.0, pad: 0.0, bg: ui.Color.clear() }
+            graft.dialogs.branch.boxed_rows(mut v, t, "entries", list, s.reflog_entries.len(), list.height(s.reflog_entries.len(), 400.0), s.extra_dialogs_ui.scroll, { y => .ExtraDialog(.Scroll(y)) }) { mut v, i => reflog_row(s, t, mut v, s.reflog_entries[i]) }
+        }
+    }, { mut v =>
+        graft.kit.button(mut v, t, "refresh", "Refresh", .Secondary, present, .Send(.LoadReflog { repo_path: s.active_repo_path() ?? "" }))
+        graft.kit.button(mut v, t, "done", "Close", .Primary, true, .CloseDialog)
+    })
+}
+
+fn reflog_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, e: graft.git.ReflogEntry) {
+    let can_mutate = graft.dialogs.branch.can_mutate(s)
+    let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), border: .Some(t.border_muted), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+    v.row("entry", ui.Box { style, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        graft.kit.line_w(mut v, "selector", e.selector, graft.kit.pt(68.0), graft.theme.mono_sm(), t.text_muted)
+        graft.kit.pill(mut v, "sha", e.short_sha, .Hug, 20.0, ui.Style { font: graft.theme.mono_sm(), color: .Some(t.text_secondary), bg: .Some(t.badge_bg), hover_bg: .Some(t.box_hover_bg), radius: graft.theme.RADIUS_SM, pad: ui.Insets.xy(6.0, 0.0) })
+        v.on_click(.CopyText { text: e.sha.clone(), toast: "Copied commit SHA" })
+        v.describe(0, "Copy ${e.short_sha}")
+        let (ink, bg) = action_colors(t, e.action)
+        tag(mut v, "action", e.action, 18.0, 140.0, 9.0, graft.theme.sm_semibold(), ink, bg)
+        graft.kit.line(mut v, "message", e.message, graft.theme.ui_font(), t.text)
+        graft.kit.line_w(mut v, "when", when(s, e.timestamp), .Hug, graft.theme.sm(), t.text_muted)
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+            mini_button(mut v, t, "checkout", "Checkout", false, can_mutate, .ExtraDialog(.Checkout(e.sha.clone())))
+            mini_button(mut v, t, "branch", "Branch", false, can_mutate, .Act(.CreateBranchFromCommit(e.sha.clone())))
+            mini_button(mut v, t, "reset", "Reset", true, can_mutate, .OpenDialog(.ResetConfirm { sha: e.sha.clone(), short_sha: e.short_sha.clone(), summary: e.message.clone(), mode: .Mixed }))
+        }
+    }
+}
+
+fn file_history(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, path: str) {
+    graft.shell.dialog(mut v, t, "File History", 640.0, { mut v =>
+        let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), hover_bg: .Some(t.box_hover_bg), border: .Some(t.border_muted), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+        v.row("path", ui.Box { style, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+            v.on_click(.CopyText { text: path.clone(), toast: "Copied file path" })
+            v.describe(0, "Copy file path")
+            graft.kit.icon(mut v, "glyph", graft.icons.FILE_CODE, 14.0, t.text_secondary)
+            let shown = graft.kit.fit_path(mut v, path, graft.shell.dialog_w(v, 640.0) - 98.0, graft.theme.mono_sm())
+            graft.kit.line(mut v, "name", shown, graft.theme.mono_sm(), t.text)
+            graft.kit.icon(mut v, "copy", graft.icons.COPY, 12.0, t.text_muted)
+        }
+        if s.file_history_commits.is_empty() {
+            empty_list(mut v, t, "No history found for this file.")
+        } else {
+            let list = graft.dialogs.branch.BoxedList { row_h: 46.0, gap: 2.0, pad: 0.0, bg: ui.Color.clear() }
+            graft.dialogs.branch.boxed_rows(mut v, t, "commits", list, s.file_history_commits.len(), list.height(s.file_history_commits.len(), 400.0), s.extra_dialogs_ui.scroll, { y => .ExtraDialog(.Scroll(y)) }) { mut v, i => history_row(s, t, mut v, s.file_history_commits[i]) }
+        }
+    }, { mut v =>
+        graft.kit.button(mut v, t, "done", "Close", .Secondary, true, .CloseDialog)
+    })
+}
+
+fn history_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: graft.git.Commit) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.box_hover_bg), radius: graft.theme.RADIUS_SM })
+    v.row("commit", ui.Box { style, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.ExtraDialog(.OpenCommit(c.sha.clone())))
+        v.describe(0, c.summary)
+        graft.kit.avatar(mut v, "author", c.author_name, 20.0)
+        v.col("body", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            graft.kit.line(mut v, "summary", c.summary, graft.theme.ui_medium(), t.text)
+            graft.kit.line(mut v, "by", "${c.author_name} · ${when(s, c.author_timestamp)}", graft.theme.sm(), t.text_muted)
+        }
+        tag(mut v, "sha", c.short_sha, 20.0, 140.0, graft.theme.RADIUS_SM, graft.theme.mono_sm(), t.text_secondary, t.badge_bg)
+    }
+}
+
+const LOG_GAP: f32 = 6.0
+/// Width of one character of `graft.theme.mono_sm`.
+const LOG_ADVANCE: f32 = 6.6
+
+const LOG_LINE_H: f32 = 15.0
+
+fn lines_h(lines: Vec<str>) -> f32 { lines.len().to_f32() * LOG_LINE_H }
+
+/// The height of the shaded box around `lines`, with the gap above it; 0 when there are none.
+fn box_h(lines: Vec<str>) -> f32 { if lines.is_empty() { 0.0 } else { lines_h(lines) + 12.0 + LOG_GAP } }
+
+/// Breaks `text` where it reaches `room`, so its height is known before it is drawn.
+fn wrap_log(mut v: ui.View<graft.Msg>, text: str, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let flat = graft.kit.expand_tabs(text)
+    let wide: Map<u32, f32> = []
+    for c in flat.chars() {
+        let code: u32 = c
+        if code > 127 && !wide.contains(code) { wide.insert(code, v.measure_text(std.text.from_scalar(code), graft.theme.mono_sm())) }
+    }
+    let lines = graft.kit.wrap(flat, room) { part =>
+        let w: f32 = 0.0
+        for c in part.chars() { w += wide.lookup(c) ?? LOG_ADVANCE }
+        w
+    }
+    for l in lines { out.push(flat[l.start..l.end].clone()) }
+    out
+}
+
+struct LogCard {
+    status: str
+    millis: str
+    command: Vec<str>
+    out: Vec<str>
+    err: Vec<str>
+}
+
+/// The height of the card's first line, which has the command in it.
+fn LogCard.top_h(c: LogCard) -> f32 { std.num.max(lines_h(c.command), 22.0) }
+
+fn LogCard.height(c: LogCard) -> f32 { 16.0 + c.top_h() + box_h(c.out) + box_h(c.err) }
+
+/// Works out how `e` breaks into lines in a card `w` points wide.
+fn log_card(mut v: ui.View<graft.Msg>, e: graft.git.GitCommandLog, w: f32) -> LogCard {
+    let status = if e.exit_code == 0 { "ok" } else { "exit ${e.exit_code}" }
+    let millis = "${e.duration_ms} ms"
+    let sm = graft.theme.sm()
+    let repo = if e.repo_name.is_empty() { 0.0 } else { std.num.min(std.f32.ceil(v.measure_text(e.repo_name, sm)) + 12.0, 140.0) + 8.0 }
+    let used = v.measure_text(status, graft.theme.sm_semibold()) + repo + v.measure_text(millis, sm) + v.measure_text("Copy", graft.theme.sm_medium())
+    // The paddings of the card, the status and the button, the three gaps, and room for rounding.
+    let room = std.num.max(w - 20.0 - 12.0 - 14.0 - 24.0 - 4.0 - used, 60.0)
+    LogCard {
+        command: wrap_log(mut v, e.command, room)
+        out: wrap_log(mut v, e.stdout_preview.trim(), w - 36.0)
+        err: wrap_log(mut v, e.stderr.trim(), w - 36.0)
+        status: move status
+        millis: move millis
+    }
+}
+
+/// Everything a command printed, below the command itself.
+fn log_text(e: graft.git.GitCommandLog) -> str {
+    let text = e.command.clone()
+    for part in [e.stdout_preview.trim().clone(), e.stderr.trim().clone()] { if !part.is_empty() { text.push("\n$part") } }
+    text
+}
+
+fn command_log(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let w = graft.shell.dialog_w(v, 720.0) - 40.0
+    graft.shell.dialog(mut v, t, "Git Command Log", 720.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Recent Git subprocesses executed by Graft (newest first).")
+        if s.command_logs.is_empty() { empty_list(mut v, t, "No git commands recorded yet.") } else { log_list(s, t, mut v, w) }
+    }, { mut v =>
+        graft.kit.button(mut v, t, "clear", "Clear", .Secondary, !s.command_logs.is_empty(), .ClearCommandLogs)
+        graft.kit.button(mut v, t, "refresh", "Refresh", .Secondary, true, .Send(.LoadCommandLogs))
+        graft.kit.button(mut v, t, "done", "Close", .Primary, true, .CloseDialog)
+    })
+}
+
+/// `graft.kit.rows` for cards of different heights.
+fn log_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let cards: Vec<LogCard> = []
+    let total = -LOG_GAP
+    for e in s.command_logs {
+        let card = log_card(mut v, e, w)
+        total += card.height() + LOG_GAP
+        cards.push(move card)
+    }
+    let h = std.num.min(total, 420.0)
+    let y = graft.kit.clamp_scroll(s.extra_dialogs_ui.scroll, total, h)
+    let first: u64 = 0
+    let top = -y
+    while top + cards[first].height() + LOG_GAP <= 0.0 {
+        top += cards[first].height() + LOG_GAP
+        first += 1
+    }
+    let end = first
+    let reach = top
+    while end < cards.len() && reach < h {
+        reach += cards[end].height() + LOG_GAP
+        end += 1
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("commands", ui.Box { style: clip, h: graft.kit.pt(h) }) { mut v =>
+        v.list("list", ui.Box.fill(), ui.ListAt { first, end, anchor: first, top, sticky: .None, count: cards.len() }) { mut v =>
+            let at = top
+            for i in first..end {
+                v.stack_ix(i, ui.Box { h: graft.kit.pt(cards[i].height() + LOG_GAP) }) { mut v => log_row(t, mut v, s.command_logs[i], cards[i], Shown { top: at, view_h: h }) }
+                at += cards[i].height() + LOG_GAP
+            }
+        }
+        graft.kit.scroll_thumb(mut v, t, y, total, h)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => {
+                let to = graft.kit.clamp_scroll(y + dy, total, h)
+                if to == y { .Pass } else { .Send(.ExtraDialog(.Scroll(to))) }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// Where something in the list is: `top` points below the top of a viewport `view_h` tall.
+@derive(Copy)
+struct Shown {
+    top: f32
+    view_h: f32
+}
+
+fn log_row(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, e: graft.git.GitCommandLog, c: LogCard, at: Shown) {
+    let ok = e.exit_code == 0
+    let face = v.style(ui.Style { bg: .Some(t.box_alt_bg), border: .Some(if ok { t.border_muted } else { t.danger_border }), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+    let top_h = c.top_h()
+    let below = at.top + 8.0 + top_h
+    v.col("card", ui.Box { style: face, h: graft.kit.pt(c.height()), gap: LOG_GAP, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.row("top", ui.Box { h: graft.kit.pt(top_h), gap: 8.0, align: .Center }) { mut v =>
+            tag(mut v, "status", c.status, 18.0, 140.0, 9.0, graft.theme.sm_semibold(), if ok { t.success } else { t.danger }, if ok { t.success_bg } else { t.danger_bg })
+            log_lines(mut v, "command", c.command, t.text, Shown { top: at.top + 8.0 + (top_h - lines_h(c.command)) / 2.0, view_h: at.view_h })
+            if !e.repo_name.is_empty() { tag(mut v, "repo", e.repo_name, 18.0, 140.0, graft.theme.RADIUS_SM, graft.theme.sm(), t.text_secondary, t.badge_bg) }
+            graft.kit.line_w(mut v, "millis", c.millis, .Hug, graft.theme.sm(), t.text_muted)
+            mini_button(mut v, t, "copy", "Copy", false, true, .CopyText { text: log_text(e), toast: "Copied command" })
+        }
+        if !c.out.is_empty() { log_box(mut v, "out", c.out, t.text_muted, t.box_bg, t.border_muted, Shown { top: below + LOG_GAP, view_h: at.view_h }) }
+        if !c.err.is_empty() { log_box(mut v, "err", c.err, t.danger, t.danger_bg, t.danger_border, Shown { top: below + box_h(c.out) + LOG_GAP, view_h: at.view_h }) }
+    }
+}
+
+fn log_box(mut v: ui.View<graft.Msg>, key: str, lines: Vec<str>, ink: ui.Color, bg: ui.Color, border: ui.Color, at: Shown) {
+    let style = v.style(ui.Style { bg: .Some(bg), border: .Some(border), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+    v.col(key, ui.Box { style, h: graft.kit.pt(lines_h(lines) + 12.0), pad: ui.Insets.xy(8.0, 6.0) }) { mut v => log_lines(mut v, "text", lines, ink, Shown { top: at.top + 6.0, view_h: at.view_h }) }
+}
+
+/// The lines that are in view, one node each: wrapped text in one node ignores the font's line height.
+fn log_lines(mut v: ui.View<graft.Msg>, key: str, lines: Vec<str>, ink: ui.Color, at: Shown) {
+    let above = std.num.min(std.f32.floor(std.num.max(-at.top, 0.0) / LOG_LINE_H).to_u64(), lines.len())
+    let end = std.num.min(std.f32.ceil(std.num.max(at.view_h - at.top, 0.0) / LOG_LINE_H).to_u64(), lines.len())
+    v.col(key, ui.Box { h: graft.kit.pt(lines_h(lines)) }) { mut v =>
+        graft.kit.gap_h(mut v, "above", above.to_f32() * LOG_LINE_H)
+        for i in above..end { graft.kit.line(mut v, "line-$i", lines[i], graft.theme.mono_sm(), ink) }
+    }
+}

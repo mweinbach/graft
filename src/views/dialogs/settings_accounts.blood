@@ -1,0 +1,173 @@
+/// The Accounts tab: who is signed in, and the ways to sign in.
+namespace graft.dialogs.settings
+
+const GITHUB_API: str = "https://api.github.com"
+const BAD_SERVER: str = "Server URL must use https://"
+
+/// Whether `text` has whitespace or control characters in it, which no URL may.
+pub fn has_blank(text: str) -> bool {
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) || std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+/// The API address `typed` stands for and whether it is an Enterprise server; none when it is unusable.
+fn auth_endpoint(typed: str) -> Option<(str, bool)> {
+    let raw = typed.trim()
+    if raw.is_empty() { return .Some((GITHUB_API.clone(), false)) }
+    if has_blank(raw) { return .None }
+    while raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
+    if !raw.contains("://") {
+        if typed.contains("://") { return .None }
+        raw = "https://$raw"
+    }
+    let at = raw.find("://") ?? 0
+    let scheme = graft.git.lower(raw[0..at].clone())
+    let endpoint = "$scheme${raw[at..raw.len()]}"
+    let host = graft.extract_host(endpoint)?
+    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1"
+    if scheme != "https" && !(scheme == "http" && loopback) { return .None }
+    let enterprise = graft.git.lower(endpoint) != GITHUB_API && !graft.git.is_origin_host(host)
+    .Some((move endpoint, enterprise))
+}
+
+/// Drops the typed token together with its undo history.
+fn forget_token(mut s: graft.AppState) { s.modal_textarea = graft.kit.TextArea {} }
+
+fn sign_in(mut s: graft.AppState) {
+    let token = s.modal_textarea.text.trim()
+    if token.is_empty() { return }
+    let .Some((endpoint, is_enterprise)) = auth_endpoint(s.modal_field_3.value) else { return }
+    s.send_bg(.AuthenticateAccount { endpoint: move endpoint, token: move token, is_enterprise })
+    forget_token(mut s)
+    s.push_toast("Signing in…", false)
+}
+
+fn accounts_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let endpoint_ok = auth_endpoint(s.modal_field_3.value) is .Some(_)
+    let ready = endpoint_ok && !s.modal_textarea.text.trim().is_empty()
+    v.col("accounts", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+        heading(mut v, t, "Signed in")
+        if s.store.accounts.is_empty() { graft.kit.hint(mut v, t, "nobody", "No accounts are signed in yet.") }
+        for a in s.store.accounts { account_card(mut v, t, a) }
+        graft.kit.divider(mut v, t, "between")
+        heading(mut v, t, "Add an account")
+        v.row("github", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            graft.kit.button(mut v, t, "import", "Import from gh CLI", .Secondary, true, .Settings(.ImportGitHub))
+            graft.kit.hint(mut v, t, "hint", "Uses the token gh auth login stored for github.com.")
+        }
+        v.col("origin", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+            v.row("buttons", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                graft.kit.button(mut v, t, "import", "Import from origin CLI", .Secondary, true, .Settings(.ImportOrigin))
+                graft.kit.button(mut v, t, "browser", "Sign in with Origin", .Secondary, true, .Settings(.LoginOrigin))
+            }
+            graft.kit.hint(mut v, t, "hint", "Uses origin auth login, CURSOR_API_KEY, or CURSOR_AUTH_TOKEN.")
+        }
+        graft.kit.form_field(mut v, t, "server", "Server") { mut v => graft.kit.input(mut v, t, "field", GITHUB_API, s.modal_field_3, .Modal3) }
+        problem(mut v, t, "server-problem", if endpoint_ok { "" } else { BAD_SERVER })
+        graft.kit.form_field(mut v, t, "token", "Personal access token") { mut v => secret_field(mut v, t, "field", "Personal access token", "ghp_…", s.modal_textarea, w) }
+        v.row("sign-in", ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            graft.kit.hint(mut v, t, "hint", "Needs the repo, read:org and workflow scopes. For GitHub Enterprise, enter your server's API address. For Origin, enter origin.cursor.com with a Cursor API key or oit_… token.")
+            graft.kit.button(mut v, t, "button", "Sign in with Token", .Primary, ready, .Settings(.SignIn))
+        }
+    }
+}
+
+/// The server of an account without its scheme and API parts.
+fn server_name(endpoint: str) -> str {
+    let out = endpoint.clone()
+    for prefix in ["https://", "http://", "api."] { if out.starts_with(prefix) { out = out[prefix.len()..out.len()].clone() } }
+    if out.ends_with("/api/v3") { out[0..out.len() - 7].clone() } else { out }
+}
+
+fn account_card(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, a: graft.git.GitAccount) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(t.box_alt_bg), border_w: 1.0, border: .Some(t.border_muted) })
+    v.row("account-${a.id}", ui.Box { style, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
+        graft.kit.avatar(mut v, "avatar", a.name, 32.0)
+        v.col("who", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            graft.kit.line(mut v, "name", if a.name.is_empty() { a.login } else { a.name }, graft.theme.ui_semibold(), t.text)
+            graft.kit.line(mut v, "login", "@${a.login} · ${server_name(a.endpoint)}", graft.theme.sm(), t.text_secondary)
+        }
+        let pill = graft.kit.fill(mut v, t.success_bg, 9.0)
+        v.row("provider", ui.Box { style: pill, w: .Hug, h: graft.kit.pt(18.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            graft.kit.icon(mut v, "check", graft.icons.CHECK, 10.0, t.success)
+            graft.kit.line_w(mut v, "label", a.provider_label(), .Hug, graft.theme.sm_semibold(), t.success)
+        }
+        graft.kit.button(mut v, t, "sign-out", "Sign out", .Secondary, true, .Settings(.SignOut(a.id.clone())))
+    }
+}
+
+const SECRET_PAD: f32 = 8.0
+
+fn graphemes(text: view str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() { at = text.next_grapheme(at); n += 1 }
+    n
+}
+
+/// A one-line field that shows a dot per character of `a`. Its text is never drawn, described or copied.
+/// It edits `.ModalText`, the only field state that holds a secret.
+fn secret_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, placeholder: str, a: graft.kit.TextArea, w: f32) {
+    let font = graft.theme.ui_font()
+    let dot = v.measure_text("•", font)
+    let room = w - SECRET_PAD * 2.0
+    let shown = graphemes(a.text) + graphemes(a.composing)
+    let caret = dot * (graphemes(a.text[0..a.caret]) + graphemes(a.composing)).to_f32()
+    let shift = std.num.max(caret + 1.0 - room, 0.0)
+    let base = v.lookup_style(graft.kit.field_frame(mut v, t, key))
+    let style = v.style(ui.Style { border: if a.focused { .Some(t.focus) } else { base.border }, ..base })
+    v.row("$key-frame", ui.Box { style, h: graft.kit.pt(graft.theme.CONTROL_H), pad: ui.Insets.xy(SECRET_PAD, 0.0) }) { mut v =>
+        v.stack(key, ui.Box { style: v.style(ui.Style { clip_children: true }), h: .Fill }) { mut v =>
+            v.describe(0, label)
+            let top = (graft.theme.CONTROL_H - font.line_height) * 0.5
+            if a.focused && a.anchor != a.caret {
+                let from = dot * graphemes(a.text[0..a.start()]).to_f32()
+                let to = dot * graphemes(a.text[0..a.end()]).to_f32()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: from - shift, y: top, w: to - from, h: font.line_height }, fill: t.wash(t.accent, 0.35) })
+            }
+            let text = if shown == 0 { placeholder.clone() } else { "•".repeat(shown) }
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: 0.0 - shift, y: top, w: std.num.max(room, dot * shown.to_f32()) + 8.0, h: font.line_height }, color: if shown == 0 { t.text_muted } else { t.text }, font })
+            if a.focused { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: caret - shift, y: top + 1.0, w: 1.0, h: font.line_height - 2.0 }, fill: t.text }) }
+            v.spacer("fill", .Fill, .Fill)
+        }
+        v.on_input { move e =>
+            let edit: Option<graft.kit.AreaChange> = match e.kind {
+                .Down { button: .Left, clicks } => if clicks > 1 { .Some(.SelectAll) } else { .Some(.Press { at: dot_at(a.text, (e.x + shift) / dot), extend: e.mods.shift }) }
+                .Move => if a.dragging { .Some(.Place { at: dot_at(a.text, (e.x + shift) / dot), extend: true }) } else { .None }
+                .Up { .. } | .Cancel => .Some(.Release)
+                .Focus => .Some(.Focus(true))
+                .Blur => .Some(.Focus(false))
+                .Text { text } => .Some(.Type { text: text.clone(), ns: e.time_ns })
+                .Composing { text, .. } => .Some(.Compose(text.clone()))
+                .Key { key: pressed, .. } => secret_key(pressed, e.mods, e.time_ns)
+                _ => .None
+            }
+            if move edit is .Some(change) { .Send(.Area { id: .ModalText, change: move change }) } else { .Pass }
+        }
+    }
+}
+
+/// The byte offset in `text` of the character edge nearest `x`, counted in characters.
+fn dot_at(text: str, x: f32) -> u64 {
+    let at: u64 = 0
+    let left = x
+    while left >= 0.5 && at < text.len() { at = text.next_grapheme(at); left -= 1.0 }
+    at
+}
+
+/// The edit a key makes. Copy and cut do nothing, and a word is the whole line, so nothing about the secret shows.
+fn secret_key(key: ui.KeyIn, mods: ui.Mods, ns: u64) -> Option<graft.kit.AreaChange> {
+    if key is .Space && !mods.cmd && !mods.ctrl { return .Some(.Type { text: " ", ns }) }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => .Some(.Move { unit: if unit is .Word { .Line } else { unit }, right, extend })
+        .Delete { unit, right } => .Some(.Delete { unit: if unit is .Word { .Line } else { unit }, right })
+        .SelectAll => .Some(.SelectAll)
+        .Paste => .Some(.AskPaste)
+        .Undo => .Some(.Undo)
+        .Redo => .Some(.Redo)
+        _ => .None
+    }
+}

@@ -1,0 +1,304 @@
+/// Commit messages and the model list from the local OpenCode service. Only its stateless endpoints
+/// are called (`/api/info`, `/api/model`, `/api/experimental/generate/text`): no sessions, no tools.
+namespace graft.git
+
+const OPENCODE_URL: str = "http://127.0.0.1:4096"
+const PING_TIMEOUT_MS: u64 = 1500
+const AUTOSTART_TIMEOUT: u64 = 10
+const MODELS_TIMEOUT_MS: u64 = 10000
+const GENERATE_TIMEOUT_MS: u64 = 45000
+const GENERATE_PATH: str = "/api/experimental/generate/text"
+const SIGKILL: i32 = 9
+
+/// The parts of a `provider/model#variant` reference.
+@derive(Eq)
+pub struct ModelRef {
+    pub provider_id: str
+    pub id: str
+    pub variant: Option<str> = .None
+}
+
+/// Reads `provider/model` or `provider/model#variant`. A model id may hold slashes itself.
+pub fn parse_model_ref(spec: str) -> Option<ModelRef> {
+    let parts = spec.trim().split_once("/") catch { std.NotFound { .. } => return .None }
+    let provider_id = parts.before.trim()
+    let id = parts.after.clone()
+    let variant: Option<str> = .None
+    if (try parts.after.rsplit_once("#")) is .Ok(tail) {
+        id = tail.before.clone()
+        variant = filled_trimmed(.Some(tail.after.clone()))
+    }
+    id = id.trim()
+    if provider_id.is_empty() || id.is_empty() { return .None }
+    .Some(ModelRef { provider_id, id, variant })
+}
+
+pub fn format_model_ref(provider_id: str, model_id: str, variant: Option<str>) -> str {
+    if filled_trimmed(variant) is .Some(v) { "$provider_id/$model_id#$v" } else { "$provider_id/$model_id" }
+}
+
+/// Where OpenCode answers, and the password it wants.
+struct OpenCodeService {
+    url: str
+    password: Option<str>
+    from_env: bool
+}
+
+/// The chat models OpenCode offers, OpenCode's own first.
+pub fn list_models(repo: Option<str>) -> Vec<OpenCodeModelInfo> needs { Forge } fails { Error } {
+    let service = ensure_opencode()?
+    let answer = Http.send(opencode_request(service, "/api/model", repo, .None, MODELS_TIMEOUT_MS)) catch { HttpError { message } => fail .OpenCode("Failed to reach OpenCode at ${service.url}: $message") }
+    if !answer.ok() { fail opencode_error(answer.status, opencode_message(answer)) }
+    parse_models_json(answer.body)?
+}
+
+/// Has the model `model_spec` write a commit message for the selected changes in `files`. The command
+/// log records that it was asked, never the prompt or the answer.
+pub fn generate_commit_message(mut g: Session, repo: str, files: Vec<FileChange>, branch: str, model_spec: str) -> GeneratedCommitMessage needs { Forge } fails { Error } {
+    if files.find_index({ f => !f.selection.is_none() }) is .None { fail .InvalidInput("Select at least one changed file to generate a commit message.") }
+    let chosen = parse_model_ref(model_spec)
+    if chosen is .None { chosen = parse_model_ref(DEFAULT_OPENCODE_MODEL) }
+    let .Some(model) = chosen else { fail .InvalidInput("Invalid default OpenCode model reference.") }
+    let prompt = commit_prompt(branch, recent_subjects(mut g, repo), selected_diff(mut g, repo, files, MAX_PROMPT_DIFF_BYTES))
+    let body = std.json.encode(GenerateJson { prompt, model: GenerateModelJson { provider_id: model.provider_id.clone(), id: model.id.clone(), variant: model.variant.clone() } })
+
+    let service = ensure_opencode()?
+    let label = "opencode POST $GENERATE_PATH (${format_model_ref(model.provider_id, model.id, model.variant)})"
+    let place = std.path.file_name(repo) ?? ""
+    let started = std.sys.Clock.now()
+    let sent = try Http.send(opencode_request(service, GENERATE_PATH, .Some(repo.clone()), .Some(body), GENERATE_TIMEOUT_MS))
+    let elapsed = elapsed_ms(started)
+    let answer = match sent {
+        .Ok(got) => got.clone()
+        .Err(e) => {
+            let message = "OpenCode request failed: ${e.message}"
+            g.record_external(place, label, -1, elapsed, "", message)
+            fail .OpenCode(message)
+        }
+    }
+    let trouble = if answer.ok() { "" } else { opencode_message(answer) }
+    g.record_external(place, label, answer.status.to_i32(), elapsed, "", trouble)
+    if !answer.ok() { fail opencode_error(answer.status, trouble) }
+    let reply: GenerateReplyJson = std.json.decode(answer.body) catch { e => fail opencode_error(answer.status, "Unexpected OpenCode response format: ${e.format()}") }
+    parse_commit_message(reply.data.text)?
+}
+
+/// The enabled chat models in OpenCode's answer, each once.
+fn parse_models_json(body: str) -> Vec<OpenCodeModelInfo> fails { Error } {
+    let found: ModelsJson = parse_json(body)?
+    let models: Vec<OpenCodeModelInfo> = []
+    let seen: Set<str> = Set.new()
+    for entry in found.data {
+        let kind = entry.kind.trim()
+        if entry.enabled == .Some(false) || !(kind.is_empty() || std.text.eq_ignore_ascii_case(kind, "chat")) { continue }
+        let model = OpenCodeModelInfo { provider_id: entry.provider_id.trim(), model_id: entry.id.trim(), name: entry.name.trim() }
+        if model.provider_id.is_empty() || model.model_id.is_empty() || !seen.insert(model.key()) { continue }
+        if model.name.is_empty() { model.name = model.model_id.clone() }
+        for variant in entry.variants {
+            let id = variant.id.trim()
+            if !id.is_empty() && !model.variants.contains(id) { model.variants.push(id) }
+        }
+        models.push(model)
+    }
+    models.sort_by { a, b => model_order(a).cmp(model_order(b)) }
+    models
+}
+
+/// Compared field by field, the order the model list is shown in.
+@derive(Eq, Ord)
+struct ModelOrder {
+    provider_rank: u64
+    provider: str
+    after_default: bool
+    after_deepseek: bool
+    name: str
+    id: str
+}
+
+fn model_order(m: OpenCodeModelInfo) -> ModelOrder {
+    let rank: u64 = match m.provider_id {
+        "opencode" => 0
+        "opencode-go" => 1
+        _ => 2
+    }
+    let name = std.text.ascii_lower_str(m.name)
+    ModelOrder {
+        provider_rank: rank
+        provider: if rank == 2 { std.text.ascii_lower_str(m.provider_id) } else { "" }
+        after_default: !DEFAULT_OPENCODE_MODEL.starts_with("${m.key()}#")
+        after_deepseek: !(name.contains("deepseek") || std.text.ascii_lower_str(m.model_id).contains("deepseek"))
+        name
+        id: m.model_id.clone()
+    }
+}
+
+/// The running OpenCode service, started through its CLI when nothing answers.
+fn ensure_opencode() -> OpenCodeService needs { Forge } fails { Error } {
+    let service = discover_opencode()
+    if opencode_answers(service) { return service }
+    if service.from_env { fail .OpenCode("Could not reach OpenCode service at ${service.url} (from OPENCODE_SERVER). Verify it is running.") }
+    let .Some(binary) = find_opencode_binary() else { fail .OpenCode("OpenCode service is not running and the `opencode` CLI was not found. Start OpenCode or install the CLI to generate commit messages.") }
+    let started = start_opencode(binary)
+    let retry = discover_opencode()
+    if opencode_answers(retry) { return retry }
+    if started { fail .OpenCode("OpenCode service at ${retry.url} did not respond after auto-start.") }
+    fail .OpenCode("Could not reach or auto-start the local OpenCode service (tried $binary).")
+}
+
+fn opencode_answers(service: OpenCodeService) -> bool needs { Http } {
+    let answer = Http.send(opencode_request(service, "/api/info", .None, .None, PING_TIMEOUT_MS)) catch { HttpError { .. } => return false }
+    answer.ok()
+}
+
+fn discover_opencode() -> OpenCodeService needs { std.sys.Env, std.sys.Fs } {
+    if env_text("OPENCODE_SERVER") is .Some(url) {
+        let password = env_text("OPENCODE_SERVER_PASSWORD")
+        if password is .None { password = env_text("OPENCODE_TOKEN") }
+        return OpenCodeService { url: trim_end_slashes(url), password, from_env: true }
+    }
+    let password = opencode_config_password()
+    if read_opencode_state() is .Some(state) && filled_trimmed(state.url) is .Some(url) && is_loopback_http_url(url) {
+        if filled_trimmed(state.password) is .Some(own) { password = .Some(own) }
+        return OpenCodeService { url: trim_end_slashes(url), password, from_env: false }
+    }
+    OpenCodeService { url: OPENCODE_URL, password, from_env: false }
+}
+
+/// Whether `url` can only reach this machine, so the password isn't sent anywhere else.
+fn is_loopback_http_url(url: str) -> bool {
+    for c in url.chars() { if c <= 0x20 || (c >= 0x7f && c <= 0x9f) || std.text.is_whitespace(c) { return false } }
+    let .Some(rest) = strip_http_scheme(url) else { return false }
+    let end = rest.skip_bytes(0) { b => b != '/' && b != '?' && b != '#' }
+    let host = after_last_at(rest[0..end].clone())
+    let port: Option<str> = .None
+    if host.starts_with("[") {
+        let close = host.find("]") catch { std.NotFound { .. } => return false }
+        if close + 1 < host.len() {
+            if host.byte(close + 1) != ':' { return false }
+            port = .Some(host[close + 2..].clone())
+        }
+        host = host[1..close].clone()
+    } else if (try host.split_once(":")) is .Ok(parts) {
+        port = .Some(parts.after.clone())
+        host = parts.before.clone()
+    }
+    if port is .Some(digits) && (digits.is_empty() || digits.skip_bytes(0) { b => std.text.is_ascii_digit(b) } < digits.len()) { return false }
+    std.text.eq_ignore_ascii_case(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// What the running service wrote about itself.
+fn read_opencode_state() -> Option<ServiceJson> needs { std.sys.Env, std.sys.Fs } {
+    for path in opencode_files("XDG_STATE_HOME", ".local/state") { if read_service_json(path) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+fn opencode_config_password() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for path in opencode_files("XDG_CONFIG_HOME", ".config") {
+        if read_service_json(path) is .Some(found) && filled_trimmed(found.password) is .Some(password) { return .Some(password) }
+    }
+    .None
+}
+
+/// The places OpenCode may keep a `service.json`, likeliest first.
+fn opencode_files(xdg_variable: str, home_folder: str) -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    if env_text(xdg_variable) is .Some(dir) { paths.push("$dir/opencode/service.json") }
+    if std.sys.home_dir() is .Some(home) {
+        paths.push("$home/$home_folder/opencode/service.json")
+        paths.push("$home/Library/Application Support/opencode/service.json")
+    }
+    paths
+}
+
+fn read_service_json(path: str) -> Option<ServiceJson> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(stat.kind is .File) { return .None }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    (try std.json.decode<ServiceJson>(text)).ok()
+}
+
+fn find_opencode_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let others: Vec<str> = []
+    if std.sys.home_dir() is .Some(home) { others.push("$home/.opencode/bin/opencode") }
+    others.push("/opt/homebrew/bin/opencode")
+    others.push("/usr/local/bin/opencode")
+    find_program("opencode", others)
+}
+
+/// Asks the CLI for `/api/info`, which starts the service. Whether it succeeded in time.
+fn start_opencode(binary: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.Command { args: ["api", "get", "/api/info"], ..std.sys.command(binary) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return false }
+    let ended = (try child.wait_within(AUTOSTART_TIMEOUT * SECOND_NS)).ok() ?? .None
+    // Stops the CLI alone: the service it may have started by now has to live on.
+    if ended is .None { let _ = try std.sys.Process.kill(child.pid().to_u64(), SIGKILL) }
+    let _ = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => return false }
+    if ended is .Some(.Code { code }) { code == 0 } else { false }
+}
+
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } { filled_trimmed(std.sys.Env.var(name)) }
+
+fn opencode_request(service: OpenCodeService, path: str, repo: Option<str>, json: Option<str>, timeout_ms: u64) -> HttpRequest {
+    let headers: Vec<str> = []
+    if service.password is .Some(password) { headers.push("Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("opencode:$password"), .Standard)}") }
+    if repo is .Some(dir) { headers.push("x-opencode-directory: $dir") }
+    HttpRequest { url: "${service.url}$path", headers, json: json.clone(), timeout_ms }
+}
+
+fn opencode_error(status: u16, message: str) -> Error { .OpenCode("HTTP $status: $message") }
+
+/// What a failed answer says went wrong.
+fn opencode_message(answer: HttpResponse) -> str {
+    if json_text(answer.body, "message") is .Some(text) { return text }
+    if json_text(answer.body, "error") is .Some(text) { return text }
+    let value: std.json.Value = std.json.decode(answer.body) ?? std.json.Value.Null
+    if value.get_view("error") is .Some(error) && error.get_view("message") is .Some(message) && filled_trimmed(message.as_str()) is .Some(text) { return text }
+    let body = answer.body.trim()
+    if body.is_empty() { "HTTP ${answer.status}" } else { take_chars(body, 400) }
+}
+
+@derive(std.Json)
+struct ServiceJson {
+    url: Option<str>
+    password: Option<str>
+}
+
+@derive(std.Json)
+struct ModelsJson { data: Vec<ModelJson> = [] }
+
+@derive(std.Json)
+struct ModelJson {
+    id: str = ""
+    @std.Json(rename: "providerID")
+    provider_id: str = ""
+    @std.Json(rename: "type")
+    kind: str = ""
+    name: str = ""
+    enabled: Option<bool>
+    variants: Vec<ModelVariantJson> = []
+}
+
+@derive(std.Json)
+struct ModelVariantJson { id: str = "" }
+
+@derive(std.Json)
+struct GenerateJson {
+    prompt: str
+    model: GenerateModelJson
+}
+
+@derive(std.Json)
+struct GenerateModelJson {
+    @std.Json(rename: "providerID")
+    provider_id: str
+    id: str
+    @std.Json(omit_empty)
+    variant: Option<str>
+}
+
+@derive(std.Json)
+struct GenerateReplyJson { data: GenerateTextJson }
+
+@derive(std.Json)
+struct GenerateTextJson { text: str }

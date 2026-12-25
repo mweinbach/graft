@@ -1,0 +1,145 @@
+/// The dialogs that change commits, tags and uncommitted work.
+namespace graft.dialogs.branch
+
+fn squash_commits(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, target_sha: str, source_shas: [str]) {
+    let shas: Vec<str> = [target_sha.clone()]
+    for sha in source_shas { shas.push(sha.clone()) }
+    graft.shell.dialog(mut v, t, "Squash commits", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Squash ${shas.len()} commits into a single commit.")
+        commit_list(s, t, mut v, shas, 180.0)
+        named_field(mut v, t, "name", "Summary", "Summary", s.modal_field_1, .Modal1)
+        area_field(mut v, t, "Description", "Description (optional)", s.modal_textarea, 500.0, 64.0)
+    }, { mut v =>
+        confirm(mut v, t, "Squash Commits", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn cherry_pick(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, shas: Vec<str>, target_branch: Option<str>) {
+    let target = pick_target(s, target_branch)
+    let locals: Vec<u64> = []
+    for i in 0..s.branches.len() { if s.branches[i].kind == .Local { locals.push(i) } }
+    let title = if shas.len() == 1 { "Cherry-pick commit" } else { "Cherry-pick ${shas.len()} commits" }
+    graft.shell.dialog(mut v, t, title, 520.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Choose the branch to cherry-pick these changes onto.")
+        commit_list(s, t, mut v, shas, 150.0)
+        graft.kit.line(mut v, "target", "Target branch", graft.theme.ui_semibold(), t.text)
+        let list = BoxedList { row_h: 28.0, gap: 1.0, pad: 4.0, bg: t.box_bg, border: .Some(t.border) }
+        boxed_rows(mut v, t, "branches", list, locals.len(), list.height(locals.len(), 160.0), s.branch_dialogs_ui.scroll, { y => .BranchDialog(.Scroll(y)) }) { mut v, i =>
+            let name = s.branches[locals[i]].name
+            branch_row(mut v, t, name, false, name == target, .OpenDialog(.CherryPick { shas: shas.clone(), target_branch: .Some(name.clone()) }))
+        }
+    }, { mut v =>
+        confirm(mut v, t, "Cherry-Pick", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn create_tag(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, target_sha: str, push_to_remote: bool) {
+    let name = s.modal_field_1.value.trim()
+    let error = if name.is_empty() { "" } else { tag_error(s, name) }
+    graft.shell.dialog(mut v, t, "Create tag", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Create a tag on this commit.")
+        chip_row(mut v, t, "commit", graft.icons.TAG, graft.shell.commit_label(s, target_sha), graft.theme.ui_font())
+        named_field(mut v, t, "name", "Name", "v1.0.0", s.modal_field_1, .Modal1)
+        if !error.is_empty() { error_line(mut v, t, "error", error) }
+        area_field(mut v, t, "Description", "Description (optional)", s.modal_textarea, 500.0, 64.0)
+        if default_remote(s) is .Some(remote) {
+            graft.kit.checkbox_row(mut v, t, "push", "Push tag to $remote", push_to_remote, .OpenDialog(.CreateTag { target_sha: target_sha.clone(), push_to_remote: !push_to_remote }))
+        }
+    }, { mut v =>
+        confirm(mut v, t, "Create Tag", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn discard_changes(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, paths: [str], discard_all: bool) {
+    let fresh: Set<str> = []
+    let affected: Vec<str> = []
+    for f in s.status.files {
+        if f.status == .Untracked { let _ = fresh.insert(f.path.clone()) }
+        if discard_all { affected.push(f.path.clone()) }
+    }
+    if !discard_all { for p in paths { affected.push(p.clone()) } }
+    let untracked: u64 = 0
+    for p in affected { if fresh.contains(p) { untracked += 1 } }
+    graft.shell.dialog(mut v, t, "Discard changes", 480.0, { mut v =>
+        danger_lead(mut v, t, if discard_all { "Discard all changes in this repository?" } else { "Discard changes to ${plural(affected.len(), "file")}?" })
+        if !affected.is_empty() {
+            let list = BoxedList { row_h: 15.0, gap: 2.0, pad: 8.0, bg: t.box_alt_bg }
+            boxed_rows(mut v, t, "files", list, affected.len(), list.height(affected.len(), 160.0), s.branch_dialogs_ui.scroll, { y => .BranchDialog(.Scroll(y)) }) { mut v, i =>
+                v.row("file", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    graft.kit.line(mut v, "path", affected[i], graft.theme.mono_sm(), t.text_secondary)
+                    if fresh.contains(affected[i]) { graft.kit.line_w(mut v, "untracked", "untracked", .Hug, graft.theme.sm(), t.warning) }
+                }
+            }
+        }
+        if untracked > 0 { graft.kit.hint(mut v, t, "note", "${plural(untracked, "untracked file")} will be removed and cannot be recovered from Git.") }
+        graft.kit.line(mut v, "final", "This cannot be undone.", graft.theme.ui_medium(), t.danger)
+    }, { mut v =>
+        confirm(mut v, t, if discard_all { "Discard All Changes" } else { "Discard Changes" }, .Danger, can_mutate(s))
+    })
+}
+
+fn confirm_discard_stash(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, index: u64, branch: str) {
+    let msg: graft.Msg = .BranchDialog(.Submit)
+    let found = s.status.stashes.find_index { st => st.index == index && st.branch_name == branch }
+    if found is .Some(i) {
+        let st = s.status.stashes[i]
+        msg = .BranchDialog(.DropStash { index, branch: branch.clone(), message: st.message.clone(), timestamp: st.timestamp })
+    }
+    graft.shell.dialog(mut v, t, "Discard stash", 480.0, { mut v =>
+        danger_lead(mut v, t, "Discard the stashed changes on $branch?")
+        graft.kit.line(mut v, "final", "This cannot be undone.", graft.theme.ui_medium(), t.danger)
+    }, { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "confirm", "Discard Stash", .Danger, !s.stash_in_flight && can_mutate(s) && found is .Some(_), msg.clone())
+    })
+}
+
+fn force_push_confirm(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, branch: str) {
+    graft.shell.dialog(mut v, t, "Force push", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Force push $branch to ${upstream_remote(s, branch) ?? "the remote"}?")
+        chip_row(mut v, t, "branch", graft.icons.ARROW_UP, branch, graft.theme.mono_sm())
+        graft.kit.hint(mut v, t, "lease", "Uses --force-with-lease to overwrite the remote branch only if no new commits have been pushed since your last fetch.")
+    }, { mut v =>
+        confirm(mut v, t, "Force Push", .Danger, command(s) is .Some(_))
+    })
+}
+
+/// Turns the whole card red for a hard reset, so it has its own frame instead of `shell.dialog`.
+fn reset_confirm(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, sha: str, short_sha: str, summary: str, mode: graft.git.ResetMode) {
+    let hard = mode == .Hard
+    let max_h = graft.shell.dialog_max_h(v) - graft.shell.DIALOG_HEADER_H - graft.shell.DIALOG_FOOTER_H
+    graft.shell.modal(mut v, t, "Reset to commit", 500.0) { mut v =>
+        let face = if hard { v.style(ui.Style { bg: .Some(t.danger_bg), border: .Some(t.danger_border), border_w: 1.0, radius: 10.0 }) } else { v.style(ui.Style {}) }
+        v.col("face", ui.Box { style: face, h: .Hug }) { mut v =>
+            graft.shell.dialog_header(mut v, t, "Reset to commit")
+            v.scroll("body", ui.Box { h: .Hug, max_h }) { mut v =>
+                v.col("pad", ui.Box { h: .Hug, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+                    graft.shell.subtitle(mut v, t, "Reset ${s.current_branch_name()} to $short_sha.")
+                    v.row("commit", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        graft.kit.icon(mut v, "glyph", graft.icons.GIT_COMMIT, 14.0, if hard { t.danger } else { t.text_secondary })
+                        graft.kit.line_w(mut v, "sha", short_sha, .Hug, graft.theme.mono_sm(), t.text_secondary)
+                        graft.kit.line(mut v, "summary", summary, graft.theme.ui_font(), t.text)
+                    }
+                    reset_mode(mut v, t, "soft", "Soft", "Keep the changes staged in the index.", mode == .Soft, .ResetConfirm { sha: sha.clone(), short_sha: short_sha.clone(), summary: summary.clone(), mode: .Soft })
+                    reset_mode(mut v, t, "mixed", "Mixed", "Keep the changes in the working directory, unstaged.", mode == .Mixed, .ResetConfirm { sha: sha.clone(), short_sha: short_sha.clone(), summary: summary.clone(), mode: .Mixed })
+                    reset_mode(mut v, t, "hard", "Hard", "Discard all changes and reset the working directory.", hard, .ResetConfirm { sha: sha.clone(), short_sha: short_sha.clone(), summary: summary.clone(), mode: .Hard })
+                    graft.kit.hint(mut v, t, "note", match mode {
+                        .Soft => "Your changes will be kept and remain staged in the index."
+                        .Mixed => "Your changes will be kept in your working directory, unstaged."
+                        .Hard => "All uncommitted changes will be permanently discarded."
+                    })
+                }
+            }
+            if hard {
+                graft.kit.h_line(mut v, "footer-line", t.danger_border)
+                v.row("footer", ui.Box { h: graft.kit.pt(51.0), gap: 8.0, align: .Center, justify: .End, pad: ui.Insets.xy(20.0, 0.0) }) { mut v => confirm(mut v, t, "Reset", .Danger, command(s) is .Some(_)) }
+            } else {
+                graft.shell.dialog_footer(mut v, t) { mut v => confirm(mut v, t, "Reset", .Primary, command(s) is .Some(_)) }
+            }
+        }
+    }
+}
+
+fn reset_mode(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, hint: str, on: bool, move dialog: graft.Dialog) {
+    graft.kit.radio_row(mut v, t, key, label, hint, on, .OpenDialog(move dialog))
+}

@@ -1,0 +1,310 @@
+/// The JSON form of the saved store. Names, order and layout are those the Rust app wrote, so either
+/// app opens the other's file. A key added since the first release may be missing; unknown keys are skipped.
+namespace graft.git
+
+const FORGE_NAMES: [(str, ForgeKind); 2] = [("GitHub", .GitHub), ("Origin", .Origin)]
+const FORK_NAMES: [(str, ForkBehavior); 2] = [("ContributeToParent", .ContributeToParent), ("ForMyOwnPurposes", .ForMyOwnPurposes)]
+const THEME_NAMES: [(str, ThemePreference); 3] = [("Dark", .Dark), ("Light", .Light), ("System", .System)]
+const LAYOUT_NAMES: [(str, DiffLayoutMode); 2] = [("Unified", .Unified), ("Split", .Split)]
+
+/// Reads a store, failing when the text isn't JSON or lacks a value every version wrote.
+fn decode_store(text: str) -> PersistedStore fails { std.json.Bad } {
+    // Reading by key can stop before the end; this checks the whole text.
+    let _ = std.json.Doc.parse(text)?
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    let repositories: Vec<Repository> = []
+    let list = c.field("repositories")?
+    while list.next_elem()? is .Some(item) { repositories.push(read_repository(item)?) }
+    let accounts: Vec<GitAccount> = []
+    list = c.field("accounts")?
+    while list.next_elem()? is .Some(item) { accounts.push(read_account(item)?) }
+    PersistedStore { repositories, selected_repo_id: c.opt_str("selected_repo_id")?, accounts, prefs: read_prefs(c.field("prefs")?)? }
+}
+
+fn read_repository(c: std.json.Cursor) -> Repository fails { std.json.Bad } {
+    Repository {
+        id: read_str(c, "id")?
+        path: read_str(c, "path")?
+        name: read_str(c, "name")?
+        alias: c.opt_str("alias")?
+        host: read_host(c.field("host")?)?
+        remote_url: c.opt_str("remote_url")?
+        is_private: read_bool(c, "is_private")?
+        is_fork: read_bool(c, "is_fork")?
+        parent_full_name: c.opt_str("parent_full_name")?
+        fork_behavior: read_name(c.field("fork_behavior")?, FORK_NAMES)?
+        default_branch: read_str(c, "default_branch")?
+        missing: read_bool(c, "missing")?
+        last_opened_epoch: c.field("last_opened_epoch")?.as_i64()?
+        last_fetched_epoch: c.opt_i64("last_fetched_epoch")?
+        cached_dirty: c.bool_or("cached_dirty", false)?
+        cached_branch: c.str_or("cached_branch", "")?
+        cached_ahead: opt_u32(c, "cached_ahead")? ?? 0
+        cached_behind: opt_u32(c, "cached_behind")? ?? 0
+        origin_mirror_status: c.opt_str("origin_mirror_status")?
+    }
+}
+
+/// `"Other"`, or an object whose one key names the forge.
+fn read_host(c: std.json.Cursor) -> RepoHost fails { std.json.Bad } {
+    if c.kind()? is .Str {
+        let _ = read_name(c, [("Other", true)])?
+        return .Other
+    }
+    if c.get_field("GitHub")? is .Some(at) {
+        return .GitHub { owner: read_str(at, "owner")?, name: read_str(at, "name")?, enterprise_host: at.opt_str("enterprise_host")? }
+    }
+    let at = c.field("Origin")?
+    .Origin { owner: read_str(at, "owner")?, name: read_str(at, "name")?, host: read_str(at, "host")? }
+}
+
+fn read_account(c: std.json.Cursor) -> GitAccount fails { std.json.Bad } {
+    GitAccount {
+        id: read_str(c, "id")?
+        login: read_str(c, "login")?
+        name: read_str(c, "name")?
+        email: read_str(c, "email")?
+        endpoint: read_str(c, "endpoint")?
+        avatar_url: c.opt_str("avatar_url")?
+        token: c.str_or("token", "")?
+        is_enterprise: read_bool(c, "is_enterprise")?
+        forge: if c.get_field("forge")? is .Some(at) { read_name(at, FORGE_NAMES)? } else { .GitHub }
+    }
+}
+
+fn read_prefs(c: std.json.Cursor) -> AppPrefs fails { std.json.Bad } {
+    let repo_prefs: Map<str, RepoUiPrefs> = []
+    let entries = c.field("repo_prefs")?
+    while entries.next_field()? is .Some(entry) {
+        repo_prefs.insert(entry.key_str()?, RepoUiPrefs { last_branch: entry.value.opt_str("last_branch")?, last_worktree: entry.value.opt_str("last_worktree")? })
+    }
+    AppPrefs {
+        theme: read_name(c.field("theme")?, THEME_NAMES)?
+        diff_mode: read_name(c.field("diff_mode")?, LAYOUT_NAMES)?
+        hide_whitespace_changes: read_bool(c, "hide_whitespace_changes")?
+        hide_whitespace_history: read_bool(c, "hide_whitespace_history")?
+        show_diff_checkmarks: read_bool(c, "show_diff_checkmarks")?
+        prefer_absolute_dates: read_bool(c, "prefer_absolute_dates")?
+        confirm_discard_changes: read_bool(c, "confirm_discard_changes")?
+        confirm_discard_changes_permanently: read_bool(c, "confirm_discard_changes_permanently")?
+        confirm_force_push: read_bool(c, "confirm_force_push")?
+        confirm_undo_commit: read_bool(c, "confirm_undo_commit")?
+        confirm_branch_delete: read_bool(c, "confirm_branch_delete")?
+        confirm_stash_overwrite: read_bool(c, "confirm_stash_overwrite")?
+        confirm_repo_removal: read_bool(c, "confirm_repo_removal")?
+        background_fetch_enabled: read_bool(c, "background_fetch_enabled")?
+        background_fetch_interval_secs: c.field("background_fetch_interval_secs")?.as_u64()?
+        selected_editor_id: read_str(c, "selected_editor_id")?
+        selected_shell_id: read_str(c, "selected_shell_id")?
+        default_branch_name: read_str(c, "default_branch_name")?
+        git_user_name: read_str(c, "git_user_name")?
+        git_user_email: read_str(c, "git_user_email")?
+        clone_base_dir: read_str(c, "clone_base_dir")?
+        sidebar_width: read_u32(c.field("sidebar_width")?)?
+        commit_files_width: read_u32(c.field("commit_files_width")?)?
+        repo_prefs
+        changes_tree_view: c.bool_or("changes_tree_view", false)?
+        history_tree_view: c.bool_or("history_tree_view", false)?
+        history_all_branches: c.bool_or("history_all_branches", false)?
+        show_commit_graph: c.bool_or("show_commit_graph", true)?
+        diff_wrap_lines: c.bool_or("diff_wrap_lines", false)?
+        window_width: opt_u32(c, "window_width")?
+        window_height: opt_u32(c, "window_height")?
+        opencode_model: c.str_or("opencode_model", DEFAULT_OPENCODE_MODEL)?
+    }
+}
+
+fn read_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.field(key)?.as_str()? }
+
+fn read_bool(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } { c.field(key)?.as_bool()? }
+
+fn read_u32(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let value = c.as_u64()?
+    if value > std.u32.MAX.to_u64() { fail std.json.Bad { at: c.offset(), expected: "u32", found: .Number } }
+    value.to_u32()
+}
+
+fn opt_u32(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    let .Some(at) = c.opt_field(key)? else { return .None }
+    .Some(read_u32(at)?)
+}
+
+fn read_name<T: std.Copy>(c: std.json.Cursor, names: [(str, T)]) -> T fails { std.json.Bad } {
+    let text = c.as_str()?
+    for entry in names { if entry.0 == text { return entry.1 } }
+    fail std.json.Bad { at: c.offset(), expected: "a known name", found: .Str }
+}
+
+fn encode_store(s: PersistedStore) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_key(mut out, "repositories")
+    out.push_byte('[')
+    for repo in s.repositories { put_repository(mut out, repo) }
+    out.push_byte(']')
+    put_opt_str(mut out, "selected_repo_id", s.selected_repo_id)
+    put_key(mut out, "accounts")
+    out.push_byte('[')
+    for account in s.accounts { put_account(mut out, account) }
+    out.push_byte(']')
+    put_key(mut out, "prefs")
+    put_prefs(mut out, s.prefs)
+    out.push_byte('}')
+    let text = std.text.from_utf8_lossy(out.view_of())
+    std.json.format_pretty(text) ?? text
+}
+
+fn put_repository(mut out: std.bytes.Bytes, r: Repository) {
+    open_object(mut out)
+    put_str(mut out, "id", r.id)
+    put_str(mut out, "path", r.path)
+    put_str(mut out, "name", r.name)
+    put_opt_str(mut out, "alias", r.alias)
+    put_key(mut out, "host")
+    match r.host {
+        .GitHub { owner, name, enterprise_host } => {
+            out.push_str("{\"GitHub\":{")
+            put_str(mut out, "owner", owner)
+            put_str(mut out, "name", name)
+            put_opt_str(mut out, "enterprise_host", enterprise_host)
+            out.push_str("}}")
+        }
+        .Origin { owner, name, host } => {
+            out.push_str("{\"Origin\":{")
+            put_str(mut out, "owner", owner)
+            put_str(mut out, "name", name)
+            put_str(mut out, "host", host)
+            out.push_str("}}")
+        }
+        .Other => out.push_str("\"Other\"")
+    }
+    put_opt_str(mut out, "remote_url", r.remote_url)
+    put_bool(mut out, "is_private", r.is_private)
+    put_bool(mut out, "is_fork", r.is_fork)
+    put_opt_str(mut out, "parent_full_name", r.parent_full_name)
+    put_str(mut out, "fork_behavior", name_of(r.fork_behavior, FORK_NAMES))
+    put_str(mut out, "default_branch", r.default_branch)
+    put_bool(mut out, "missing", r.missing)
+    put_int(mut out, "last_opened_epoch", .Some(r.last_opened_epoch))
+    put_int(mut out, "last_fetched_epoch", r.last_fetched_epoch)
+    put_bool(mut out, "cached_dirty", r.cached_dirty)
+    put_str(mut out, "cached_branch", r.cached_branch)
+    put_u32(mut out, "cached_ahead", .Some(r.cached_ahead))
+    put_u32(mut out, "cached_behind", .Some(r.cached_behind))
+    put_opt_str(mut out, "origin_mirror_status", r.origin_mirror_status)
+    out.push_byte('}')
+}
+
+fn put_account(mut out: std.bytes.Bytes, a: GitAccount) {
+    open_object(mut out)
+    put_str(mut out, "id", a.id)
+    put_str(mut out, "login", a.login)
+    put_str(mut out, "name", a.name)
+    put_str(mut out, "email", a.email)
+    put_str(mut out, "endpoint", a.endpoint)
+    put_opt_str(mut out, "avatar_url", a.avatar_url)
+    put_str(mut out, "token", a.token)
+    put_bool(mut out, "is_enterprise", a.is_enterprise)
+    put_str(mut out, "forge", name_of(a.forge, FORGE_NAMES))
+    out.push_byte('}')
+}
+
+fn put_prefs(mut out: std.bytes.Bytes, p: AppPrefs) {
+    out.push_byte('{')
+    put_str(mut out, "theme", name_of(p.theme, THEME_NAMES))
+    put_str(mut out, "diff_mode", name_of(p.diff_mode, LAYOUT_NAMES))
+    put_bool(mut out, "hide_whitespace_changes", p.hide_whitespace_changes)
+    put_bool(mut out, "hide_whitespace_history", p.hide_whitespace_history)
+    put_bool(mut out, "show_diff_checkmarks", p.show_diff_checkmarks)
+    put_bool(mut out, "prefer_absolute_dates", p.prefer_absolute_dates)
+    put_bool(mut out, "confirm_discard_changes", p.confirm_discard_changes)
+    put_bool(mut out, "confirm_discard_changes_permanently", p.confirm_discard_changes_permanently)
+    put_bool(mut out, "confirm_force_push", p.confirm_force_push)
+    put_bool(mut out, "confirm_undo_commit", p.confirm_undo_commit)
+    put_bool(mut out, "confirm_branch_delete", p.confirm_branch_delete)
+    put_bool(mut out, "confirm_stash_overwrite", p.confirm_stash_overwrite)
+    put_bool(mut out, "confirm_repo_removal", p.confirm_repo_removal)
+    put_bool(mut out, "background_fetch_enabled", p.background_fetch_enabled)
+    put_key(mut out, "background_fetch_interval_secs")
+    out.push_u64(p.background_fetch_interval_secs)
+    put_str(mut out, "selected_editor_id", p.selected_editor_id)
+    put_str(mut out, "selected_shell_id", p.selected_shell_id)
+    put_str(mut out, "default_branch_name", p.default_branch_name)
+    put_str(mut out, "git_user_name", p.git_user_name)
+    put_str(mut out, "git_user_email", p.git_user_email)
+    put_str(mut out, "clone_base_dir", p.clone_base_dir)
+    put_u32(mut out, "sidebar_width", .Some(p.sidebar_width))
+    put_u32(mut out, "commit_files_width", .Some(p.commit_files_width))
+    put_key(mut out, "repo_prefs")
+    put_repo_prefs(mut out, p.repo_prefs)
+    put_bool(mut out, "changes_tree_view", p.changes_tree_view)
+    put_bool(mut out, "history_tree_view", p.history_tree_view)
+    put_bool(mut out, "history_all_branches", p.history_all_branches)
+    put_bool(mut out, "show_commit_graph", p.show_commit_graph)
+    put_bool(mut out, "diff_wrap_lines", p.diff_wrap_lines)
+    put_u32(mut out, "window_width", p.window_width)
+    put_u32(mut out, "window_height", p.window_height)
+    put_str(mut out, "opencode_model", p.opencode_model)
+    out.push_byte('}')
+}
+
+fn put_repo_prefs(mut out: std.bytes.Bytes, prefs: Map<str, RepoUiPrefs>) {
+    out.push_byte('{')
+    let ids = prefs.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(entry) = prefs.get_view(id) else { continue }
+        put_key(mut out, id)
+        out.push_byte('{')
+        put_opt_str(mut out, "last_branch", entry.last_branch)
+        put_opt_str(mut out, "last_worktree", entry.last_worktree)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// Separates a value from the one before it; the first in its list or object needs nothing.
+fn put_comma(mut out: std.bytes.Bytes) {
+    let written = out.view_of()
+    let last = written[written.len() - 1]
+    if last != '{' && last != '[' { out.push_byte(',') }
+}
+
+fn open_object(mut out: std.bytes.Bytes) {
+    put_comma(mut out)
+    out.push_byte('{')
+}
+
+fn put_key(mut out: std.bytes.Bytes, key: str) {
+    put_comma(mut out)
+    std.json.push_str_with(mut out, key, std.json.PutStrOptions {})
+    out.push_byte(':')
+}
+
+fn put_str(mut out: std.bytes.Bytes, key: str, value: str) {
+    put_key(mut out, key)
+    std.json.push_str_with(mut out, value, std.json.PutStrOptions {})
+}
+
+fn put_opt_str(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    if value is .Some(text) { return put_str(mut out, key, text) }
+    put_key(mut out, key)
+    out.push_str("null")
+}
+
+fn put_bool(mut out: std.bytes.Bytes, key: str, value: bool) {
+    put_key(mut out, key)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+fn put_int(mut out: std.bytes.Bytes, key: str, value: Option<i64>) {
+    put_key(mut out, key)
+    if value is .Some(n) { out.push_i64(n) } else { out.push_str("null") }
+}
+
+fn put_u32(mut out: std.bytes.Bytes, key: str, value: Option<u32>) { put_int(mut out, key, if value is .Some(n) { .Some(n.to_i64()) } else { .None }) }
+
+fn name_of<T: std.Copy + std.Eq>(value: T, names: [(str, T)]) -> str {
+    for entry in names { if entry.1 == value { return entry.0.clone() } }
+    ""
+}

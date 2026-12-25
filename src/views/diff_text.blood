@@ -1,0 +1,201 @@
+/// Code as a grid of character columns: measuring, searching, colouring and painting one line.
+namespace graft.diff_view
+
+const TAB: u64 = 4
+/// Longer lines (minified files) are drawn in one colour, so a screenful of them stays cheap.
+const MAX_LEXED: u64 = 8000
+
+/// Whether `c` takes two columns: East Asian wide characters and emoji.
+fn is_wide(c: u32) -> bool {
+    c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd))
+}
+
+/// The end and the column count of the character at byte `i`, which starts at column `col`.
+fn step(text: str, i: u64, col: u64) -> (u64, u64) {
+    let b = text.byte(i)
+    if b == '\t' { return (i + 1, TAB - col % TAB) }
+    if b < 0x80 { return (i + 1, 1) }
+    let c: u32 = std.text.decode_char(text, i).c
+    (text.next_grapheme(i), if is_wide(c) { 2 } else { 1 })
+}
+
+/// The column at which byte `end` of `text` starts.
+fn column_at(text: str, end: u64) -> u64 {
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < end && i < text.len() {
+        let (next, cols) = step(text, i, col)
+        i = next
+        col += cols
+    }
+    col
+}
+
+fn columns_of(text: str) -> u64 { column_at(text, text.len()) }
+
+/// The byte of `text` nearest to `x` columns from its start.
+fn byte_at(text: str, x: f32) -> u64 {
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < text.len() {
+        let (next, cols) = step(text, i, col)
+        if x < col.to_f32() + cols.to_f32() * 0.5 { return i }
+        i = next
+        col += cols
+    }
+    i
+}
+
+fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }
+    true
+}
+
+/// Every place `needle` occurs in `text`, ignoring case, without overlaps.
+fn find_all(text: str, needle: str) -> Vec<graft.git.Span> {
+    let out: Vec<graft.git.Span> = []
+    if needle.is_empty() { return out }
+    if !is_ascii(needle) { return find_folded(text, needle) }
+    let first = std.text.ascii_lower(needle.byte(0))
+    let n = needle.len()
+    let i: u64 = 0
+    while i + n <= text.len() {
+        if std.text.ascii_lower(text.byte(i)) == first && same_ascii(text, i, needle) {
+            out.push(graft.git.Span { start: i, end: i + n })
+            i += n
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn same_ascii(text: str, at: u64, needle: str) -> bool {
+    for k in 1..needle.len() {
+        if std.text.ascii_lower(text.byte(at + k)) != std.text.ascii_lower(needle.byte(k)) { return false }
+    }
+    true
+}
+
+/// `find_all` for text outside ASCII, comparing lower-cased characters.
+fn find_folded(text: str, needle: str) -> Vec<graft.git.Span> {
+    let out: Vec<graft.git.Span> = []
+    let wanted = std.text.lower(needle)
+    let i: u64 = 0
+    while i < text.len() {
+        let folded = ""
+        let j = i
+        while j < text.len() && folded.len() < wanted.len() {
+            let next = text.next_grapheme(j)
+            folded.push(std.text.lower(text[j..next]))
+            j = next
+        }
+        if folded == wanted {
+            out.push(graft.git.Span { start: i, end: j })
+            i = j
+        } else {
+            i = text.next_grapheme(i)
+        }
+    }
+    out
+}
+
+/// The `syntax` language for a file name: its extension, a few well-known names, "generic" for
+/// other code, and nothing for prose and data.
+fn language_of(path: str) -> str {
+    let name = graft.git.base_name(path)
+    if name == "Makefile" || name == "Dockerfile" || name == "Gemfile" || name == "Rakefile" { return "sh" }
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot < 2 { return "" }
+    let ext = std.text.ascii_lower_str(name[dot..name.len()].clone())
+    if syntax.lang_from_name(ext) != .Plain { return ext }
+    match ext {
+        "bats" => "sh"
+        "pyi" | "pyw" | "bzl" | "bazel" => "py"
+        "jsonl" => "json"
+        "hh" => "cpp"
+        "txt" | "log" | "csv" | "tsv" | "lock" | "ini" | "cfg" | "conf" | "config" | "env" | "properties" | "rst" | "adoc" | "po" | "srt" | "vtt" | "eml" => ""
+        "md" | "markdown" | "mdx" | "html" | "htm" | "xml" | "svg" | "xsd" | "plist" | "entitlements" => ""
+        _ => "generic"
+    }
+}
+
+fn tone_color(t: graft.theme.Theme, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Plain | .Space | .Info => t.text
+        .Keyword => t.syn_keyword
+        .StringLit => t.syn_string
+        .Comment => t.syn_comment
+        .Number | .Constant => t.syn_number
+        .Type => t.syn_type
+        .Function => t.syn_function
+        .Property => t.syn_property
+        .Parameter | .Variable => t.syn_variable
+        .Operator => t.syn_operator
+        .Punctuation => t.syn_punctuation
+        .Addition => t.diff_add_text
+        .Deletion => t.diff_del_text
+    }
+}
+
+fn paint_text(mut v: ui.View<graft.Msg>, text: str, x: f32, w: f32, font: ui.Font, color: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: 0.0, w, h: graft.theme.DIFF_LINE_H }, font, color })
+}
+
+/// Paints the ASCII run `text`, whose first character is in column `col` of a line starting at `x0`,
+/// leaving out what falls outside `0..w`.
+fn paint_run(mut v: ui.View<graft.Msg>, text: str, col: u64, x0: f32, w: f32, color: ui.Color) {
+    let step_w = graft.theme.MONO_ADVANCE
+    let x = x0 + col.to_f32() * step_w
+    if x >= w { return }
+    let skip = std.num.min(if x < 0.0 { std.f32.floor(-x / step_w).to_u64() } else { 0 }, text.len())
+    let room = std.f32.ceil((w - x) / step_w).to_u64()
+    let end = std.num.min(text.len(), room)
+    if skip >= end { return }
+    paint_text(mut v, text[skip..end], x + skip.to_f32() * step_w, (end - skip).to_f32() * step_w + 1.0, graft.theme.diff(), color)
+}
+
+/// Paints one line of code on the open node, its column 0 at `x0`, for a node `w` points wide.
+fn paint_code(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, text: str, spans: [syntax.Span], x0: f32, w: f32) {
+    let step_w = graft.theme.MONO_ADVANCE
+    let k: u64 = 0
+    let tone: syntax.Tone = .Plain
+    let run: u64 = 0
+    let run_col: u64 = 0
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < text.len() && x0 + col.to_f32() * step_w < w {
+        while k < spans.len() && spans[k].end <= i { k += 1 }
+        let now: syntax.Tone = if k < spans.len() && spans[k].start <= i { spans[k].tone } else { .Plain }
+        let b = text.byte(i)
+        let plain = b >= 0x20 && b < 0x80
+        if now != tone || !plain {
+            paint_run(mut v, text[run..i], run_col, x0, w, tone_color(t, tone))
+            run = i
+            run_col = col
+            tone = now
+        }
+        let (next, cols) = step(text, i, col)
+        if !plain {
+            if b >= 0x80 {
+                let x = x0 + col.to_f32() * step_w
+                let room = cols.to_f32() * step_w
+                if x + room > 0.0 { paint_text(mut v, text[i..next], x, room * 2.0, graft.theme.diff(), tone_color(t, now)) }
+            }
+            run = next
+            run_col = col + cols
+        }
+        i = next
+        col += cols
+    }
+    paint_run(mut v, text[run..i], run_col, x0, w, tone_color(t, tone))
+}
+
+/// Paints a rounded highlight behind bytes `r` of `text`.
+fn paint_mark(mut v: ui.View<graft.Msg>, text: str, r: graft.git.Span, x0: f32, fill: ui.Color) {
+    if r.start >= r.end || r.end > text.len() || !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end) { return }
+    let from = column_at(text, r.start).to_f32() * graft.theme.MONO_ADVANCE
+    let to = column_at(text, r.end).to_f32() * graft.theme.MONO_ADVANCE
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x0 + from, y: 2.0, w: to - from, h: 16.0 }, radius: 3.0, fill })
+}

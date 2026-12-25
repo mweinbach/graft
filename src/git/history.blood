@@ -1,0 +1,299 @@
+/// Reads the commit log: pages of commits, searches, one file's history, what a commit changed, and how
+/// two branches differ.
+namespace graft.git
+
+/// `git log` records: fields end with 0x1f and records with 0x1e.
+const LOG_FORMAT: str = "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s%x1f%b%x1f%D%x1e"
+const FIELD_END: u8 = 0x1f
+const RECORD_END: u8 = 0x1e
+/// Git's empty tree, the base of a range that reaches back to a root commit.
+const EMPTY_TREE_SHA: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+/// How much of a conflicted file a preview looks at.
+const MAX_CONFLICT_PREVIEW_BYTES: u64 = 262144
+
+/// A page of commits from `rev`, or from HEAD without one.
+pub fn read_commits(mut g: Session, repo: str, rev: Option<str>, skip: u64, limit: u64, search_query: Option<str>) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    read_commits_with_options(mut g, repo, rev, skip, limit, search_query, false)?
+}
+
+/// A page of commits from `rev`, from HEAD without one, or from every branch with `all_branches`.
+///
+/// `search_query` matches the message, the author after `author:`, or a commit's abbreviated SHA.
+pub fn read_commits_with_options(mut g: Session, repo: str, rev: Option<str>, skip: u64, limit: u64, search_query: Option<str>, all_branches: bool) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let start = trimmed(rev)
+    if start is .Some(name) { validate_ref_name(name)? }
+    log_commits(mut g, repo, start, skip, limit, trimmed(search_query), all_branches)?
+}
+
+/// `text` without surrounding blanks, or nothing when that leaves none.
+fn trimmed(text: Option<str>) -> Option<str> {
+    let .Some(t) = text else { return .None }
+    let clean = t.trim()
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+/// `read_commits_with_options` for a `rev` that may also be a range.
+fn log_commits(mut g: Session, repo: str, rev: Option<str>, skip: u64, limit: u64, query: Option<str>, all_branches: bool) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let unpushed = read_unpushed_shas(mut g, repo)?
+    let args: Vec<str> = ["log", LOG_FORMAT, "--skip=$skip", "-n", "$limit"]
+    if all_branches { args.push("--all") }
+    if query is .Some(q) {
+        args.push("--regexp-ignore-case")
+        args.push("--fixed-strings")
+        let author = (q.strip_prefix("author:") ?? "").trim()
+        args.push(if author.is_empty() { "--grep=$q" } else { "--author=$author" })
+    }
+    if rev is .Some(r) {
+        args.push(r.clone())
+        args.push("--")
+    }
+    let output = run_git(mut g, repo, args, DEFAULT_TIMEOUT) catch { e => {
+        if rev.is_none() && is_unborn_repository(mut g, repo) { return [] }
+        fail e
+    } }
+    let commits = parse_commits(output.stdout, unpushed)
+    if commits.is_empty() && skip == 0 && limit > 0 && query is .Some(q) && is_short_sha(q) {
+        let scope: Option<str> = if rev.is_none() && !all_branches { .Some("HEAD") } else { rev.clone() }
+        return lookup_sha_commit(mut g, repo, q, scope, unpushed)?
+    }
+    commits
+}
+
+/// The commits that changed the file at `path`, followed through renames.
+pub fn read_file_history(mut g: Session, repo: str, path: str, limit: u64) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let unpushed = read_unpushed_shas(mut g, repo)?
+    let output = run_git(mut g, repo, ["log", "--follow", LOG_FORMAT, "-n", "$limit", "--", path.clone()], DEFAULT_TIMEOUT) catch { e => {
+        if is_unborn_repository(mut g, repo) { return [] }
+        fail e
+    } }
+    parse_commits(output.stdout, unpushed)
+}
+
+/// Up to `max_lines` lines of a conflicted file, around its first conflict marker.
+pub fn read_conflict_preview(repo: str, path: str, max_lines: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let file = resolve_conflict_file(repo, path)?
+    let bytes = read_head(file, MAX_CONFLICT_PREVIEW_BYTES) catch { e => fail .Io(io_text(e)) }
+    let sample = std.num.min(bytes.len(), 8192)
+    if std.bytes.find_byte(bytes, 0, sample, 0) < sample { return "(binary file)" }
+    let lines = std.text.from_utf8_lossy(bytes).lines()
+    let last_start = lines.len() - std.num.min(lines.len(), max_lines)
+    let start: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].starts_with("<<<<<<<") {
+            start = std.num.min(i - std.num.min(i, max_lines / 2), last_start)
+            break
+        }
+    }
+    std.text.join(lines.slice(start, std.num.min(start + max_lines, lines.len())), "\n")
+}
+
+/// The files that `commits`, newest first, changed between them, with the lines added and deleted.
+pub fn read_commit_details(mut g: Session, repo: str, commits: Vec<Commit>) -> CommitDetails needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if commits.is_empty() { return CommitDetails {} }
+    // One commit is compared with its first parent, or with nothing when it's a root; several span from the
+    // oldest one's parent to the newest.
+    let revs: Vec<str> = if commits.len() == 1 { ["--root", "--diff-merges=first-parent"] } else {
+        let oldest = commits[commits.len() - 1].parent_shas
+        [if oldest.is_empty() { EMPTY_TREE_SHA } else { oldest[0].clone() }]
+    }
+    revs.push(commits[0].sha.clone())
+    let numstat = diff_tree(mut g, repo, "--numstat", revs)?
+    let name_status = diff_tree(mut g, repo, "--name-status", revs)?
+
+    let files = ChangedFiles {}
+    files.read_numstat(numstat)
+    files.read_name_status(name_status)
+    files.list.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let details = CommitDetails { commits: commits.clone(), files: files.list }
+    for file in details.files {
+        details.total_additions = std.u32.saturating_add(details.total_additions, file.additions)
+        details.total_deletions = std.u32.saturating_add(details.total_deletions, file.deletions)
+    }
+    details
+}
+
+fn diff_tree(mut g: Session, repo: str, format: str, revs: Vec<str>) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let args: Vec<str> = ["diff-tree", "--no-commit-id", "-r", format.clone(), "-M", "-C", "-z"]
+    for rev in revs { args.push(rev.clone()) }
+    run_git(mut g, repo, args, DEFAULT_TIMEOUT)?.stdout
+}
+
+/// What HEAD has that `base_branch` doesn't, and the other way round, up to `limit` commits each.
+pub fn compare_branch(mut g: Session, repo: str, base_branch: str, limit: u64) -> BranchCompare needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(base_branch)?
+    BranchCompare {
+        base_branch: base_branch.clone()
+        ahead: log_commits(mut g, repo, .Some("$base_branch..HEAD"), 0, limit, .None, false)?
+        behind: log_commits(mut g, repo, .Some("HEAD..$base_branch"), 0, limit, .None, false)?
+    }
+}
+
+/// The people named by the `Co-authored-by: Name <email>` lines of a commit's `body`.
+pub fn parse_co_authors(body: str) -> Vec<CoAuthor> {
+    let authors: Vec<CoAuthor> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let from = at
+        let end = std.bytes.find_byte(body, from, body.len(), '\n')
+        at = end + 1
+        let colon = std.bytes.find_byte(body, from, end, ':')
+        if colon == end || !body[from..colon].trim().eq_ignore_ascii_case("co-authored-by") { continue }
+        let value = body[colon + 1..end].trim()
+        let open = value.rfind("<") catch { NotFound { .. } => continue }
+        if !value.ends_with(">") { continue }
+        let name = value[0..open].trim()
+        let email = value[open + 1..value.len() - 1].trim()
+        if name.is_empty() || email.is_empty() { continue }
+        authors.push(CoAuthor { name, username: github_username(email), email })
+    }
+    authors
+}
+
+/// The login in the address GitHub gives people who hide theirs, such as `1234+login@users.noreply.github.com`.
+fn github_username(email: str) -> Option<str> {
+    let local = email.strip_suffix("@users.noreply.github.com") ?? ""
+    let plus = std.bytes.rfind_byte(local, '+')
+    let user = if plus is .Some(i) { local[i + 1..].clone() } else { local.clone() }
+    if user.is_empty() { .None } else { .Some(user) }
+}
+
+/// The commits on HEAD that the current branch's upstream doesn't have; none without an upstream.
+fn read_unpushed_shas(mut g: Session, repo: str) -> Set<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let shas: Set<str> = Set.new()
+    let output = run_git_allow_fail(mut g, repo, ["rev-list", "@{u}..HEAD"], DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 { return shas }
+    for line in output.text().lines() {
+        let sha = line.trim()
+        if !sha.is_empty() { let _ = shas.insert(sha) }
+    }
+    shas
+}
+
+/// Whether HEAD names a branch that has no commits yet, rather than being detached or broken.
+fn is_unborn_repository(mut g: Session, repo: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Ok(head) = try run_git_allow_fail(mut g, repo, ["rev-parse", "--verify", "--quiet", "HEAD"], DEFAULT_TIMEOUT) else { return false }
+    if head.exit_code == 0 || !head.stderr.trim().is_empty() { return false }
+    let .Ok(branch) = try run_git_allow_fail(mut g, repo, ["symbolic-ref", "--quiet", "HEAD"], DEFAULT_TIMEOUT) else { return false }
+    let name = branch.text().trim()
+    branch.exit_code == 0 && name.starts_with("refs/heads/") && name.len() > "refs/heads/".len()
+}
+
+/// Whether `query` could be the start of a commit's SHA.
+fn is_short_sha(query: str) -> bool {
+    query.len() >= 4 && query.len() <= 40 && query.skip_bytes(0) { b => std.text.is_ascii_hexdigit(b) } == query.len()
+}
+
+/// The commit whose SHA starts with `prefix`, when it's part of `scope`, a revision or a range.
+fn lookup_sha_commit(mut g: Session, repo: str, prefix: str, scope: Option<str>, unpushed: Set<str>) -> Vec<Commit> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, ["log", "-n", "1", LOG_FORMAT, prefix.clone(), "--"], DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 { return [] }
+    let commits = parse_commits(output.stdout, unpushed)
+    let .Some(target) = scope else { return commits }
+    if commits.is_empty() { return commits }
+    let sha = commits[0].sha.clone()
+    let in_scope = if target.contains("..") {
+        let list = run_git_allow_fail(mut g, repo, ["rev-list", target.clone(), "--"], DEFAULT_TIMEOUT)?
+        list.exit_code == 0 && list.text().contains(sha)
+    } else {
+        run_git_allow_fail(mut g, repo, ["merge-base", "--is-ancestor", sha, target.clone()], DEFAULT_TIMEOUT)?.exit_code == 0
+    }
+    if in_scope { commits } else { [] }
+}
+
+/// The commits in the output of `git log` with `LOG_FORMAT`.
+fn parse_commits(bytes: [u8], unpushed: Set<str>) -> Vec<Commit> {
+    let commits: Vec<Commit> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.bytes.find_byte(bytes, at, bytes.len, RECORD_END)
+        while at < end && bytes[at] == '\n' { at += 1 }
+        if parse_commit(bytes[at..end], unpushed) is .Some(commit) { commits.push(commit) }
+        at = end + 1
+    }
+    commits
+}
+
+/// The commit in one record of the log, or nothing when fields are missing.
+fn parse_commit(record: [u8], unpushed: Set<str>) -> Option<Commit> {
+    let at: u64 = 0
+    let c = Commit { sha: next_field(record, mut at, FIELD_END)?.trim() }
+    if c.sha.is_empty() { return .None }
+    c.short_sha = next_field(record, mut at, FIELD_END)?.trim()
+    for parent in next_field(record, mut at, FIELD_END)?.split(" ") { if !parent.is_empty() { c.parent_shas.push(parent.clone()) } }
+    c.author_name = next_field(record, mut at, FIELD_END)?
+    c.author_email = next_field(record, mut at, FIELD_END)?
+    c.author_timestamp = std.num.parse_i64(next_field(record, mut at, FIELD_END)?.trim()) ?? 0
+    c.committer_name = next_field(record, mut at, FIELD_END)?
+    c.committer_email = next_field(record, mut at, FIELD_END)?
+    c.committer_timestamp = std.num.parse_i64(next_field(record, mut at, FIELD_END)?.trim()) ?? 0
+    c.summary = next_field(record, mut at, FIELD_END)?
+    c.body = next_field(record, mut at, FIELD_END)?.trim_end()
+    for decoration in (next_field(record, mut at, FIELD_END) ?? "").split(", ") {
+        let name = decoration.trim()
+        if name.starts_with("tag: ") { c.tags.push(name["tag: ".len()..].clone()) } else if !name.is_empty() { c.refs.push(name) }
+    }
+    c.co_authors = parse_co_authors(c.body)
+    c.is_unpushed = unpushed.contains(c.sha)
+    .Some(c)
+}
+
+/// The text from `at` up to the next `end` byte or the end of `bytes`, moving `at` past it; nothing once all are read.
+fn next_field(bytes: [u8], mut at: u64, end: u8) -> Option<str> {
+    if at > bytes.len { return .None }
+    let stop = std.bytes.find_byte(bytes, at, bytes.len, end)
+    let text = std.text.from_utf8_lossy(bytes[at..stop])
+    at = stop + 1
+    .Some(text)
+}
+
+/// The files a comparison names, gathered from more than one listing.
+struct ChangedFiles {
+    list: Vec<FileChange> = []
+    by_path: Map<str, u64> = Map.new()
+}
+
+/// The entry of `path`, added when it's new.
+fn ChangedFiles.entry(mut f: ChangedFiles, path: str, old_path: Option<str>) -> u64 {
+    let at = f.by_path.lookup(path) ?? f.list.len()
+    if at == f.list.len() {
+        f.by_path.insert(path.clone(), at)
+        f.list.push(FileChange { path: path.clone() })
+    }
+    if old_path.is_some() { f.list[at].old_path = old_path.clone() }
+    at
+}
+
+/// Adds the line counts of `git diff-tree --numstat -z`.
+fn ChangedFiles.read_numstat(mut f: ChangedFiles, bytes: [u8]) {
+    let at: u64 = 0
+    while next_field(bytes, mut at, 0) is .Some(record) {
+        let tab = std.bytes.find_byte(record, 0, record.len(), '\t')
+        if tab == record.len() { continue }
+        let second = std.bytes.find_byte(record, tab + 1, record.len(), '\t')
+        if second == record.len() { continue }
+        let path = record[second + 1..].clone()
+        let old_path: Option<str> = .None
+        // A rename or a copy leaves the path empty and gives the old and the new one after it.
+        if path.is_empty() {
+            old_path = next_field(bytes, mut at, 0)
+            let .Some(new_path) = next_field(bytes, mut at, 0) else { return }
+            path = new_path
+        }
+        let i = f.entry(path, old_path)
+        f.list[i].additions = std.u32.saturating_add(f.list[i].additions, parse_u32(record[0..tab]) ?? 0)
+        f.list[i].deletions = std.u32.saturating_add(f.list[i].deletions, parse_u32(record[tab + 1..second]) ?? 0)
+    }
+}
+
+/// Adds the kinds of change of `git diff-tree --name-status -z`.
+fn ChangedFiles.read_name_status(mut f: ChangedFiles, bytes: [u8]) {
+    let at: u64 = 0
+    while next_field(bytes, mut at, 0) is .Some(record) {
+        if record.is_empty() { continue }
+        let letter = record.byte(0)
+        let old_path: Option<str> = if letter == 'R' || letter == 'C' { next_field(bytes, mut at, 0) } else { .None }
+        let .Some(path) = next_field(bytes, mut at, 0) else { return }
+        let i = f.entry(path, old_path)
+        f.list[i].status = if letter == 'U' { .Conflicted } else { change_kind(letter) }
+    }
+}

@@ -1,0 +1,539 @@
+/// The Changes tab: file list, stash row and what presses in the tab do.
+/// The commit form is in `changes_commit.blood`, the empty state in `changes_empty.blood`.
+namespace graft.changes
+
+pub enum Msg {
+    /// Include or exclude every file the filter shows.
+    IncludeShown
+    IncludeFolder(str)
+    IncludeFile(str)
+    ToggleTree
+    ToggleFilter
+    ClearFilter
+    CollapseFolder(str)
+    /// A press on a file row; `extend` (Shift) selects up to it, `toggle` (⌘) adds or removes it.
+    Press { path: str, extend: bool, toggle: bool }
+    FileMenu { path: str, x: f32, y: f32 }
+    Scroll(f32)
+    ToggleStash
+    OpenStash
+    Commit
+    Generate
+    ToggleAmend
+    StopAmend
+    ToggleCoAuthors
+    /// Add the co-author typed into the field.
+    AddCoAuthor
+    AddUser(str)
+    RemoveCoAuthor { name: str, email: str }
+    /// Replace the @user or #issue being typed.
+    Complete { in_description: bool, insert: str }
+    DismissError
+    RevealRepo
+    OpenIntegrations
+}
+
+/// State only this view uses.
+pub struct Local {
+    /// Offset of the file list in points.
+    pub scroll: f32 = 0.0
+}
+
+const HEADER_H: f32 = 30.0
+const FILTER_H: f32 = 38.0
+const STASH_H: f32 = 33.0
+const HIDDEN_H: f32 = 24.0
+const UNDO_H: f32 = 52.0
+const PAD: f32 = 10.0
+/// The sidebar's hairline takes the last of the right margin's 10 points.
+const PAD_RIGHT: f32 = 9.0
+const INDENT: f32 = 14.0
+
+/// Draws the tab, `w` by `h` points.
+pub fn sidebar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    let shown = filtered(s)
+    let hidden = hidden_included(s)
+    let stashed = !s.status.stashes.is_empty()
+    let list_h = h - HEADER_H - commit_form_h(s, mut v, w)
+        - (if s.show_changes_filter { FILTER_H } else { 0.0 })
+        - (if stashed { STASH_H } else { 0.0 })
+        - (if hidden > 0 { HIDDEN_H } else { 0.0 })
+        - (if s.undo_commit is .Some(_) { UNDO_H } else { 0.0 })
+    header(s, t, mut v, shown)
+    if s.show_changes_filter { filter_bar(s, t, mut v) }
+    file_list(s, t, mut v, shown, w, std.num.max(list_h, 0.0))
+    if stashed { stash_bar(s, t, mut v) }
+    if hidden > 0 { hidden_notice(t, mut v, hidden) }
+    commit_form(s, t, mut v, w)
+    if s.undo_commit is .Some(info) { undo_bar(s, info, t, mut v) }
+}
+
+fn matches_filter(query: str, path: str) -> bool { query.is_empty() || graft.git.lower(path).contains(query) }
+
+/// Indices of the files the filter shows, whatever the tree has collapsed.
+fn filtered(s: graft.AppState) -> Vec<u64> {
+    let query = graft.git.lower(s.changes_filter.value.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.status.files.len() { if matches_filter(query, s.status.files[i].path) { out.push(i) } }
+    out
+}
+
+/// How many included files the filter hides; they are still committed.
+fn hidden_included(s: graft.AppState) -> u64 {
+    let query = graft.git.lower(s.changes_filter.value.trim())
+    let n: u64 = 0
+    for f in s.status.files { if !f.selection.is_none() && !matches_filter(query, f.path) { n += 1 } }
+    n
+}
+
+/// The checkbox that stands for the files at `indices`.
+fn included(s: graft.AppState, indices: [u64]) -> graft.kit.Check {
+    let all = indices.len() > 0
+    let any = false
+    for k in 0..indices.len() {
+        let selection = s.status.files[indices[k]].selection
+        if !selection.is_all() { all = false }
+        if !selection.is_none() { any = true }
+    }
+    if all { .On } else if any { .Mixed } else { .Off }
+}
+
+fn header(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, shown: Vec<u64>) {
+    let total = s.status.files.len()
+    let label = if shown.len() < total {
+        "${shown.len()} of $total changed files"
+    } else if total == 1 {
+        "1 changed file"
+    } else {
+        "$total changed files"
+    }
+    let tree = s.store.prefs.changes_tree_view
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.col("changes-header", ui.Box { style, h: graft.kit.pt(HEADER_H) }) { mut v =>
+        v.row("row", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: PAD, right: 5.0 } }) { mut v =>
+            if shown.is_empty() {
+                nothing_to_include(t, mut v, total == 0)
+            } else {
+                graft.kit.checkbox(mut v, t, "all", "Include all changed files", included(s, shown), .Changes(.IncludeShown))
+            }
+            graft.kit.line(mut v, "label", label, graft.theme.ui_font(), if total == 0 { t.text } else { t.text_secondary })
+            graft.kit.icon_button(mut v, t, "tree", if tree { graft.icons.LIST_UNORDERED } else { graft.icons.LIST_TREE }, "Toggle file tree view", 24.0, tree, .Changes(.ToggleTree))
+            graft.kit.icon_button(mut v, t, "filter", graft.icons.FILTER, "Filter changed files", 24.0, s.show_changes_filter, .Changes(.ToggleFilter))
+        }
+        graft.kit.h_line(mut v, "line", t.border)
+    }
+    graft.kit.right_click(mut v, { => header_menu(s) })
+}
+
+/// The header's checkbox when it can do nothing: ticked without any changes, empty when the filter hides them all.
+fn nothing_to_include(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, no_files: bool) {
+    let side: f32 = if no_files { 14.0 } else { 20.0 }
+    let dim = v.style(ui.Style { opacity: if no_files { 0.75 } else { 0.5 }, radius: graft.theme.RADIUS_SM, bg: .Some(if no_files { t.border } else { ui.Color.clear() }) })
+    v.row("all-off", ui.Box { style: dim, w: graft.kit.pt(side), h: graft.kit.pt(side), align: .Center, justify: .Center }) { mut v =>
+        v.describe(ui.DISABLED, "Include all changed files")
+        if no_files {
+            graft.kit.icon(mut v, "check", graft.icons.CHECK, 10.0, ui.Color.from_rgb(0xffffff, 1.0))
+        } else {
+            graft.kit.check_mark(mut v, t, "box", .Off)
+        }
+    }
+}
+
+fn filter_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.col("changes-filter", ui.Box { style, h: graft.kit.pt(FILTER_H) }) { mut v =>
+        v.col("pad", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD_RIGHT, top: 6.0 } }) { mut v =>
+            graft.kit.input_with(mut v, t, "field", "Filter changed files", s.changes_filter, .ChangesFilter, .None) { mut v =>
+                if !s.changes_filter.value.is_empty() { round_x(mut v, t, "clear", "Clear filter", 18.0, 11.0, t.text_muted, .Changes(.ClearFilter)) }
+            }
+        }
+        graft.kit.h_line(mut v, "line", t.border)
+    }
+}
+
+/// A round button with a cross in it.
+fn round_x(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, side: f32, glyph: f32, ink: ui.Color, move msg: graft.Msg) {
+    let style = v.style(ui.Style { radius: side * 0.5, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover_overlay) })
+    v.row(key, ui.Box { style, w: graft.kit.pt(side), h: graft.kit.pt(side), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        graft.kit.icon(mut v, "x", graft.icons.X, glyph, ink)
+    }
+}
+
+fn file_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, shown: Vec<u64>, w: f32, h: f32) {
+    let row_h = graft.theme.FILE_ROW_H
+    if !s.store.prefs.changes_tree_view {
+        graft.kit.rows(mut v, t, "files", shown.len(), row_h, h, s.changes_ui.scroll, { y => .Changes(.Scroll(y)) }) { mut v, i =>
+            file_row(s, t, mut v, shown[i], w, "", 0) { dy => scrolled(s, dy, shown.len(), h) }
+        }
+        return
+    }
+    let rows = graft.tree_rows(s.status.files, shown, s.collapsed_changes_dirs)
+    graft.kit.rows(mut v, t, "files", rows.len(), row_h, h, s.changes_ui.scroll, { y => .Changes(.Scroll(y)) }) { mut v, i =>
+        match rows[i] {
+            .Folder { key, display, depth, collapsed, files } => folder_row(s, t, mut v, key, display, depth, collapsed, files)
+            .File { index, name, depth } => file_row(s, t, mut v, index, w, name, depth) { dy => scrolled(s, dy, rows.len(), h) }
+        }
+    }
+}
+
+/// The message that moves a list of `count` rows, `h` points of it visible, by `dy`.
+fn scrolled(s: graft.AppState, dy: f32, count: u64, h: f32) -> graft.Msg {
+    let total = count.to_f32() * graft.theme.FILE_ROW_H
+    let at = graft.kit.clamp_scroll(s.changes_ui.scroll, total, h)
+    .Changes(.Scroll(graft.kit.clamp_scroll(at + dy, total, h)))
+}
+
+fn indent(depth: u64) -> f32 { PAD + std.num.min(depth, 12).to_f32() * INDENT }
+
+fn folder_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, key: str, display: str, depth: u64, collapsed: bool, files: Vec<u64>) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.box_hover_bg) })
+    v.row("folder", ui.Box { style, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: indent(depth), right: PAD_RIGHT } }) { mut v =>
+        v.on_click(.Changes(.CollapseFolder(key.clone())))
+        v.describe(if collapsed { 0 } else { ui.EXPANDED }, display)
+        graft.kit.checkbox(mut v, t, "include", "Include folder $display", included(s, files), .Changes(.IncludeFolder(key.clone())))
+        graft.kit.icon(mut v, "chevron", if collapsed { graft.icons.CHEVRON_RIGHT } else { graft.icons.CHEVRON_DOWN }, 12.0, t.text_secondary)
+        graft.kit.icon(mut v, "glyph", graft.icons.FOLDER, 14.0, t.text_secondary)
+        graft.kit.line(mut v, "name", display, graft.theme.ui_medium(), t.text)
+        graft.kit.line_w(mut v, "count", "${files.len()}", .Hug, graft.theme.xs(), t.text_muted)
+    }
+}
+
+/// One changed file: its full path, or `name` at `depth` in the tree when `name` is not empty.
+fn file_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, index: u64, w: f32, name: str, depth: u64, wheel: |f32| -> graft.Msg) {
+    let file = s.status.files[index]
+    let path = file.path
+    let active = !s.viewing_stash && s.active_change_path is .Some(p) && p == path
+    let selected = !s.viewing_stash && s.selected_change_paths.contains(path)
+    let state = included(s, [index])
+    let ink = if active { t.text_on_accent } else { t.text }
+    let rest = if active { t.box_selected_active_bg } else if selected { t.box_selected_bg } else { ui.Color.clear() }
+    let style = v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(if active || selected { rest } else { t.box_hover_bg }) })
+    let left = indent(depth)
+    v.row("file", ui.Box { style, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left, right: PAD_RIGHT } }) { mut v =>
+        v.on_click(.Changes(.Press { path: path.clone(), extend: false, toggle: false }))
+        v.describe(ui.SELECTABLE | (if active || selected { ui.SELECTED } else { 0 }), path)
+        if active {
+            accent_checkbox(mut v, t, "include", "Include $path", state, .Changes(.IncludeFile(path.clone())))
+        } else {
+            graft.kit.checkbox(mut v, t, "include", "Include $path", state, .Changes(.IncludeFile(path.clone())))
+        }
+        if name.is_empty() {
+            let used = left + (if active { 14.0 } else { 20.0 }) + 8.0 + 8.0 + 16.0 + PAD_RIGHT
+            path_label(mut v, "path", path, std.num.max(w - used, 0.0), if active { graft.theme.wash(ink, 0.72, rest) } else { t.text_secondary }, ink)
+        } else {
+            graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), ink)
+        }
+        graft.kit.icon(mut v, "status", graft.theme.status_icon(file.status), 16.0, if active { ink } else { t.status_color(file.status) })
+    }
+    v.on_input { move e =>
+        let toggle = e.mods.cmd || e.mods.ctrl
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(.Changes(.FileMenu { path: path.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+            .Down { button: .Left, .. } if e.mods.shift || toggle => .Send(.Changes(.Press { path: path.clone(), extend: e.mods.shift, toggle }))
+            // The nearest handler gets the wheel alone, so the row must pass it on to its list.
+            .Wheel { dy, .. } => .Send(wheel(dy))
+            _ => .Pass
+        }
+    }
+}
+
+/// `path` in `w` points, cut from the front, with the file name heavier than its directory.
+fn path_label(mut v: ui.View<graft.Msg>, key: str, path: str, w: f32, dir_ink: ui.Color, name_ink: ui.Color) {
+    let cut = (path.rfind("/") catch { NotFound { .. } => return graft.kit.line_w(mut v, key, path, graft.kit.pt(w), graft.theme.ui_medium(), name_ink) }) + 1
+    let name = path[cut..path.len()].clone()
+    let room = w - v.measure_text(name, graft.theme.ui_medium())
+    let dir = if room > 0.0 { graft.kit.fit_path(mut v, path[0..cut].clone(), room, graft.theme.ui_font()) } else { "" }
+    if room < 0.0 { name = graft.kit.fit_path(mut v, name, w, graft.theme.ui_medium()) }
+    v.row(key, ui.Box { w: graft.kit.pt(w), h: graft.kit.pt(16.0), align: .Center }) { mut v =>
+        if !dir.is_empty() { graft.kit.line_w(mut v, "dir", dir, .Hug, graft.theme.ui_font(), dir_ink) }
+        if !name.is_empty() { graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), name_ink) }
+    }
+}
+
+/// The checkbox of the active row: a white outline, so it stands out from the accent fill.
+fn accent_checkbox(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, state: graft.kit.Check, move msg: graft.Msg) {
+    let ink = t.text_on_accent
+    let base = t.box_selected_active_bg
+    let style = v.style(ui.Style {
+        radius: graft.theme.RADIUS_SM
+        bg: .Some(if state == .Off { ui.Color.clear() } else { graft.theme.wash(ink, 0.18, base) })
+        border_w: 1.0
+        border: .Some(graft.theme.wash(ink, 0.85, base))
+    })
+    v.row(key, ui.Box { style, w: graft.kit.pt(14.0), h: graft.kit.pt(14.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if state == .On { ui.CHECKED } else { 0 }, label)
+        match state {
+            .Off => ()
+            .On => graft.kit.icon(mut v, "check", graft.icons.CHECK, 10.0, ink)
+            .Mixed => {
+                let bar = graft.kit.fill(mut v, ink, 1.0)
+                v.rect("bar", ui.Box { style: bar, w: graft.kit.pt(8.0), h: graft.kit.pt(2.0) })
+            }
+        }
+    }
+}
+
+fn stash_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let open = s.viewing_stash
+    let style = v.style(ui.Style { bg: .Some(if open { t.box_selected_bg } else { t.box_alt_bg }), hover_bg: .Some(if open { t.box_selected_bg } else { t.box_hover_bg }) })
+    v.col("stash-bar", ui.Box { style, h: graft.kit.pt(STASH_H) }) { mut v =>
+        v.on_click(.Changes(.ToggleStash))
+        v.describe(if open { ui.EXPANDED } else { 0 }, "Stashed Changes")
+        graft.kit.h_line(mut v, "line", t.border)
+        v.row("row", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: PAD, right: PAD_RIGHT } }) { mut v =>
+            graft.kit.icon(mut v, "glyph", graft.icons.ARCHIVE, 16.0, t.text_secondary)
+            graft.kit.line_w(mut v, "label", "Stashed Changes", .Hug, graft.theme.ui_semibold(), t.text)
+            graft.kit.badge(mut v, "count", "${s.status.stashes.len()}", if open { t.raised_bg } else { t.badge_bg }, t.badge_text)
+            graft.kit.grow(mut v, "gap")
+            graft.kit.icon(mut v, "chevron", if open { graft.icons.CHEVRON_DOWN } else { graft.icons.CHEVRON_RIGHT }, 12.0, t.text_secondary)
+        }
+    }
+}
+
+/// Says that the filter hides files the next commit will include.
+fn hidden_notice(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, hidden: u64) {
+    let style = graft.kit.fill(mut v, t.warning_bg)
+    v.row("hidden-notice", ui.Box { style, h: graft.kit.pt(HIDDEN_H), gap: 6.0, align: .Center, pad: ui.Insets { left: PAD, right: PAD_RIGHT } }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.icons.ALERT, 12.0, t.warning)
+        graft.kit.line(mut v, "label", "Hidden changes will be committed ($hidden hidden)", graft.theme.sm_semibold(), t.text)
+    }
+}
+
+fn undo_bar(s: graft.AppState, info: graft.git.UndoCommitInfo, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let ready = !s.undo_in_flight && !s.commit_in_flight && s.progress is .None && s.has_present_repo()
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.col("undo-bar", ui.Box { style, h: graft.kit.pt(UNDO_H) }) { mut v =>
+        graft.kit.h_line(mut v, "line", t.border)
+        v.row("row", ui.Box { h: .Fill, gap: PAD, align: .Center, pad: ui.Insets { left: PAD, right: PAD_RIGHT, bottom: 1.0 } }) { mut v =>
+            v.col("info", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                graft.kit.line(mut v, "title", "Committed just now", graft.theme.ui_semibold(), t.text)
+                v.row("commit", ui.Box { h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    graft.kit.line_w(mut v, "sha", info.short_sha, .Hug, graft.theme.mono_sm(), t.text_muted)
+                    graft.kit.line(mut v, "summary", info.summary, graft.theme.sm(), t.text_secondary)
+                }
+            }
+            graft.kit.button(mut v, t, "undo", "Undo", .Secondary, ready, .Act(.UndoCommit))
+        }
+    }
+}
+
+fn header_menu(s: graft.AppState) -> Vec<graft.ContextMenuItem> {
+    let any = !s.status.files.is_empty()
+    let idle = s.has_present_repo() && s.progress is .None
+    [
+        graft.kit.menu_item("Stash All Changes", "", idle && !s.stash_in_flight && any, .StashAllChanges),
+        graft.kit.menu_item("Discard All Changes…", "", idle && any, .DiscardAllChanges, true),
+        .Separator,
+        graft.kit.menu_item("Include All Files", "", any, .IncludeAllFiles),
+        graft.kit.menu_item("Exclude All Files", "", any, .ExcludeAllFiles),
+    ]
+}
+
+/// The menu for several selected files; it acts on those the filter shows.
+fn selection_menu(s: graft.AppState) -> Vec<graft.ContextMenuItem> {
+    let paths: Vec<str> = []
+    for i in filtered(s) {
+        let path = s.status.files[i].path
+        if s.selected_change_paths.contains(path) { paths.push(path.clone()) }
+    }
+    paths.sort()
+    let n = paths.len()
+    let any = !s.status.files.is_empty()
+    let idle = s.has_present_repo() && s.progress is .None
+    [
+        graft.kit.menu_item("Discard $n selected file${if n == 1 { "" } else { "s" }}…", "", idle && n > 0, .DiscardFiles(move paths), true),
+        .Separator,
+        graft.kit.menu_item("Stash All Changes", "", idle && !s.stash_in_flight && any, .StashAllChanges),
+        .Separator,
+        graft.kit.menu_item("Include All Files", "", any, .IncludeAllFiles),
+        graft.kit.menu_item("Exclude All Files", "", any, .ExcludeAllFiles),
+    ]
+}
+
+fn file_menu(s: graft.AppState, path: str) -> Vec<graft.ContextMenuItem> {
+    let present = s.has_present_repo()
+    let idle = present && s.progress is .None
+    let on_disk = false
+    let untracked = false
+    if s.change_index(path) is .Some(i) {
+        on_disk = present && s.status.files[i].status != .Deleted
+        untracked = s.status.files[i].status == .Untracked
+    }
+    let items: Vec<graft.ContextMenuItem> = [
+        graft.kit.menu_item("Open in External Editor", "", on_disk, .OpenFileInEditor(path.clone())),
+        graft.kit.menu_item("Show in Finder", "", on_disk, .RevealFile(path.clone())),
+        .Separator,
+        graft.kit.menu_item("Copy File Path", "", true, .CopyFilePath(path.clone())),
+        graft.kit.menu_item("Copy Relative File Path", "", true, .CopyRelativePath(path.clone())),
+        .Separator,
+        graft.kit.menu_item("View File History…", "", present, .ViewFileHistory(path.clone())),
+    ]
+    if untracked {
+        items.push(.Separator)
+        items.push(graft.kit.menu_item("Ignore File", "", idle, .IgnoreFile(path.clone())))
+        let ext = file_extension(path)
+        if !ext.is_empty() { items.push(graft.kit.menu_item("Ignore Extension", "", idle, .IgnoreExtension(move ext))) }
+    }
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Discard Changes…", "", idle, .DiscardFile(path.clone()), true))
+    items
+}
+
+/// The part of the file name after its last dot; "" for none and for names like ".env".
+fn file_extension(path: str) -> str {
+    let from = (path.rfind("/") catch { NotFound { .. } => return extension_of(path) }) + 1
+    extension_of(path[from..path.len()])
+}
+
+fn extension_of(name: str) -> str {
+    let dot = name.rfind(".") catch { NotFound { .. } => return "" }
+    if dot == 0 { "" } else { name[dot + 1..name.len()].clone() }
+}
+
+/// Include the files at `indices`, or exclude them when they all are already.
+fn flip(mut s: graft.AppState, indices: Vec<u64>) {
+    let include = included(s, indices) != .On
+    for i in indices { s.status.files[i].selection = if include { .All } else { .None } }
+    s.status_revision += 1
+}
+
+fn flip_folder(mut s: graft.AppState, key: str) {
+    let files: Vec<u64> = []
+    for row in graft.tree_rows(s.status.files, filtered(s), s.collapsed_changes_dirs) {
+        if row is .Folder { key: k, files: under, .. } && k == key { files = under.clone() }
+    }
+    flip(mut s, files)
+}
+
+fn collapse_folder(mut s: graft.AppState, key: str) {
+    if !s.collapsed_changes_dirs.remove(key) { let _ = s.collapsed_changes_dirs.insert(key.clone()) }
+    s.status_revision += 1
+}
+
+/// Select every visible file from the active one to `path`; false when `path` is not visible.
+fn select_range(mut s: graft.AppState, path: str) -> bool {
+    let rows = s.visible_changes()
+    let .Some(to) = rows.find_index { i => s.status.files[i].path == path } else { return false }
+    let from = to
+    if s.active_change_path is .Some(active) { from = rows.find_index({ i => s.status.files[i].path == active }) ?? to }
+    s.selected_change_paths.clear()
+    for k in std.num.min(from, to)..=std.num.max(from, to) { let _ = s.selected_change_paths.insert(s.status.files[rows[k]].path.clone()) }
+    s.active_change_path = .Some(path.clone())
+    true
+}
+
+fn first_selected(s: graft.AppState) -> Option<str> {
+    let paths = s.selected_change_paths.items()
+    paths.sort()
+    paths.get_cloned(0)
+}
+
+/// Add `path` to the selection or take it out; the last one stays.
+fn toggle_selected(mut s: graft.AppState, path: str) {
+    if !s.selected_change_paths.contains(path) {
+        let _ = s.selected_change_paths.insert(path.clone())
+        s.active_change_path = .Some(path.clone())
+    } else if s.selected_change_paths.len() == 1 {
+        s.active_change_path = .Some(path.clone())
+    } else {
+        let _ = s.selected_change_paths.remove(path)
+        // With one file left, `press` selects it, which must still see the old active file.
+        if s.selected_change_paths.len() > 1 && s.active_change_path is .Some(p) && p == path { s.active_change_path = first_selected(s) }
+    }
+}
+
+fn press(mut s: graft.AppState, path: str, extend: bool, toggle: bool) {
+    if s.viewing_stash {
+        s.viewing_stash = false
+        s.active_stash_file = .None
+        s.active_diff = .None
+        s.diff_revision += 1
+    }
+    if extend {
+        if !select_range(mut s, path) { s.select_change_file(path) }
+    } else if toggle {
+        toggle_selected(mut s, path)
+    } else {
+        s.select_change_file(path)
+        return
+    }
+    // One selected file shows its diff; several show the multi-file summary.
+    if s.selected_change_paths.len() == 1 && first_selected(s) is .Some(only) { s.select_change_file(only) }
+}
+
+fn open_file_menu(mut s: graft.AppState, path: str, x: f32, y: f32) {
+    let many = !s.viewing_stash && s.selected_change_paths.len() > 1 && s.selected_change_paths.contains(path)
+    if !many { s.select_change_file(path) }
+    let items = if many { selection_menu(s) } else { file_menu(s, path) }
+    s.context_menu = .Some(graft.ContextMenuState { x, y, items: move items })
+}
+
+fn open_stash(mut s: graft.AppState) {
+    if s.stash_in_flight || !s.has_present_repo() { return }
+    let shown: Option<graft.git.StashEntry> = if s.viewed_stash() is .Some(st) { .Some(st.to_owned()) } else { .None }
+    let .Some(stash) = move shown else { return }
+    s.viewing_stash = true
+    s.active_stash_index = s.status.stashes.find_index({ st => st.ref_name == stash.ref_name }) ?? 0
+    s.active_stash_file = .None
+    s.active_diff = .None
+    s.diff_revision += 1
+    if !stash.files_loaded {
+        if !s.fixture_mode && s.active_repo_path() is .Some(repo_path) { s.send_bg(.LoadStashFiles { repo_path: repo_path.clone(), stash_ref: stash.ref_name.clone() }) }
+    } else if !stash.files.is_empty() {
+        s.show_stash_file(stash.ref_name, stash.files[0])
+    }
+}
+
+fn toggle_stash(mut s: graft.AppState) {
+    if !s.viewing_stash {
+        open_stash(mut s)
+        return
+    }
+    s.active_stash_file = .None
+    s.active_diff = .None
+    if !s.fixture_mode { s.diff_revision += 1 }
+    // `viewing_stash` stays set for `select_change_file`, which reloads the diff because of it.
+    if s.active_change_path.clone() is .Some(path) { s.select_change_file(path) } else { s.viewing_stash = false }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .IncludeShown => { let shown = filtered(s); flip(mut s, shown) }
+        .IncludeFolder(key) => flip_folder(mut s, key)
+        .IncludeFile(path) => if s.change_index(path) is .Some(i) { flip(mut s, [i]) }
+        .ToggleTree => {
+            s.store.prefs.changes_tree_view = !s.store.prefs.changes_tree_view
+            s.status_revision += 1
+            s.save_prefs()
+        }
+        .ToggleFilter => {
+            s.show_changes_filter = !s.show_changes_filter
+            if !s.show_changes_filter { s.changes_filter.set("") }
+        }
+        .ClearFilter => s.changes_filter.set("")
+        .CollapseFolder(key) => collapse_folder(mut s, key)
+        .Press { path, extend, toggle } => press(mut s, path, extend, toggle)
+        .FileMenu { path, x, y } => open_file_menu(mut s, path, x, y)
+        .Scroll(y) => s.changes_ui.scroll = y
+        .ToggleStash => toggle_stash(mut s)
+        .OpenStash => open_stash(mut s)
+        .Commit => s.trigger_commit()
+        .Generate => if !s.commit_in_flight && s.has_present_repo() { s.trigger_generate_commit_message() }
+        .ToggleAmend => toggle_amend(mut s)
+        .StopAmend => stop_amend(mut s)
+        .ToggleCoAuthors => s.show_co_authors = !s.show_co_authors
+        .AddCoAuthor => { let typed = s.co_authors_input.value.clone(); add_co_author(mut s, typed) }
+        .AddUser(name) => { add_co_author(mut s, name); cmds.focus(co_author_field()) }
+        .RemoveCoAuthor { name, email } => s.co_authors.retain { c => !(c.name == name && c.email == email) }
+        .Complete { in_description, insert } => {
+            complete(mut s, in_description, insert)
+            cmds.focus(if in_description { description_field() } else { summary_field() })
+        }
+        .DismissError => s.commit_error = .None
+        .RevealRepo => if s.present_repo_path() is .Some(path) { s.effects.push(.Reveal(path.clone())) }
+        .OpenIntegrations => s.open_preferences(.Integrations)
+    }
+}

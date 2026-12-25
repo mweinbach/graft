@@ -1,0 +1,99 @@
+/// Web addresses for the links Graft opens: a repository, commit or new issue on its host.
+namespace graft.git
+
+pub fn web_repo_url(owner: str, repo: str, enterprise_host: Option<str>) -> str {
+    "${web_base(enterprise_host)}/${encode_path_segments(owner)}/${encode_path_segments(repo)}"
+}
+
+pub fn web_commit_url(owner: str, repo: str, sha: str, enterprise_host: Option<str>) -> str {
+    "${web_repo_url(owner, repo, enterprise_host)}/commit/${encode_path_segments(sha)}"
+}
+
+pub fn web_new_issue_url(owner: str, repo: str, enterprise_host: Option<str>) -> str {
+    "${web_repo_url(owner, repo, enterprise_host)}/issues/new"
+}
+
+pub fn origin_web_repo_url(owner: str, repo: str) -> str {
+    "https://cursor.com/codebase/${encode_path_segments(owner)}/${encode_path_segments(repo)}"
+}
+
+pub fn origin_web_commit_url(owner: str, repo: str, sha: str) -> str {
+    "${origin_web_repo_url(owner, repo)}/commit/${encode_path_segments(sha)}"
+}
+
+pub fn origin_web_pull_url(owner: str, repo: str, number: u64) -> str { "${origin_web_repo_url(owner, repo)}/pull/$number" }
+
+pub fn web_repo_url_for_host(host: RepoHost) -> Option<str> {
+    match host {
+        .GitHub { owner, name, enterprise_host } => .Some(web_repo_url(owner, name, enterprise_host))
+        .Origin { owner, name, .. } => .Some(origin_web_repo_url(owner, name))
+        .Other => .None
+    }
+}
+
+pub fn web_commit_url_for_host(host: RepoHost, sha: str) -> Option<str> {
+    match host {
+        .GitHub { owner, name, enterprise_host } => .Some(web_commit_url(owner, name, sha, enterprise_host))
+        .Origin { owner, name, .. } => .Some(origin_web_commit_url(owner, name, sha))
+        .Other => .None
+    }
+}
+
+/// `.None` for Origin, which has no issue tracker.
+pub fn web_new_issue_url_for_host(host: RepoHost) -> Option<str> {
+    match host {
+        .GitHub { owner, name, enterprise_host } => .Some(web_new_issue_url(owner, name, enterprise_host))
+        .Origin { .. } | .Other => .None
+    }
+}
+
+/// `https://host` for an enterprise host the user may have typed as an address or an API endpoint.
+fn web_base(enterprise_host: Option<str>) -> str {
+    let host = if enterprise_host is .Some(typed) { typed.trim() } else { "" }
+    while strip_http_scheme(host) is .Some(rest) { host = rest }
+    host = trim_end_slashes(host)
+    if ends_with_fold(host, "/api/v3") { host = trim_end_slashes(host[0..host.len() - 7]) }
+    if host.is_empty() { "https://github.com" } else { "https://$host" }
+}
+
+/// `text` after a leading `https://` or `http://` in any letter case.
+pub fn strip_http_scheme(text: str) -> Option<str> {
+    for scheme in ["https://", "http://"] { if starts_with_fold(text, scheme) { return .Some(text[scheme.len()..].clone()) } }
+    .None
+}
+
+/// Whether `text` starts with the ASCII `prefix`, ignoring letter case.
+pub fn starts_with_fold(text: str, prefix: str) -> bool {
+    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+}
+
+fn ends_with_fold(text: str, suffix: str) -> bool {
+    text.len() >= suffix.len() && std.bytes.eq_ignore_ascii_case(text, text.len() - suffix.len(), text.len(), suffix)
+}
+
+pub fn trim_end_slashes(text: str) -> str { text[0..text.rskip_bytes(text.len()) { b => b == '/' }].clone() }
+
+/// `segment` as one URL path component, refusing what a server could read as a different path.
+pub fn encode_path_segment(segment: str) -> str fails { Error } {
+    let bad = segment.is_empty() || segment == "." || segment == ".."
+    for c in segment.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { bad = true } }
+    if bad { fail .InvalidInput("invalid path segment: ${std.json.encode(segment)}") }
+    let out = ""
+    std.enc.push_percent(mut out, segment, .Component)
+    out
+}
+
+/// `path` encoded for a URL, keeping its slashes and disarming `.` and `..` segments.
+fn encode_path_segments(path: str) -> str {
+    let out: Vec<str> = []
+    for segment in path.split("/") {
+        let part = ""
+        match segment {
+            "." => part.push("%2E")
+            ".." => part.push(".%2E")
+            _ => std.enc.push_percent(mut part, segment, .Component)
+        }
+        out.push(move part)
+    }
+    std.text.join(out, "/")
+}

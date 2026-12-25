@@ -1,0 +1,375 @@
+/// The background worker: runs each request against git, the forges and OpenCode, and replies.
+namespace graft
+
+/// Lines of a conflicted file, reflog entries and file history commits shown at most.
+const PREVIEW_LINES: u64 = 120
+const LIST_LIMIT: u64 = 100
+
+/// What a lane tells the UI thread.
+pub enum LaneNote {
+    Reply(BgReply)
+    /// The folders to watch from now on.
+    Watch(WatchRoots)
+    /// The request is over; its last reply has been sent.
+    Done(u64)
+}
+
+/// Serve requests from `jobs` until it closes, telling `out` about each.
+pub fn serve(jobs: std.sync.Channel<BgRequest>, out: std.sync.Sink<LaneNote>) needs { graft.git.Forge, Native } {
+    let g = graft.git.Session {}
+    let watched = ""
+    loop {
+        let req = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let generation = req.generation
+        let seq = req.seq
+        if req.cmd is .WatchRepo { repo_path } {
+            if repo_path != watched {
+                watched = repo_path.clone()
+                post(out, .Watch(watch_roots(mut g, repo_path)))
+            }
+        } else {
+            answer(mut g, req.cmd) { move event => post(out, .Reply(BgReply { generation, seq, event: move event })) }
+        }
+        let logs = g.take_logs()
+        if !logs.is_empty() { post(out, .Reply(BgReply { generation: 0, seq: 0, event: .CommandLogsLoaded(move logs) })) }
+        post(out, .Done(seq))
+    }
+}
+
+fn post(out: std.sync.Sink<LaneNote>, move note: LaneNote) needs { Native } {
+    // The channel is only gone when the app is quitting.
+    let _ = out.send(move note)
+    Native.wake_signal()
+}
+
+/// Run `cmd`, sending what it finds; a failure is sent as the event the UI expects for that command.
+pub fn answer(mut g: graft.git.Session, cmd: BgCommand, send: |move BgEvent| -> ()) needs { graft.git.Forge } {
+    run(mut g, cmd, send) catch {
+        e => match cmd {
+            .FetchOpenCodeModels { .. } => send(.OpenCodeModelsFailed(e.message()))
+            .GenerateCommitMessage { .. } => send(.CommitMessageFailed(e.message()))
+            .CreateCommit { .. } => send(.ActionFailed { message: "Commit failed: ${e.message()}", push_rejected: false })
+            // These refresh what is already on screen; a failure must not interrupt the user.
+            .FetchPullRequests { .. } | .FetchAutocomplete { .. } | .FetchOriginRepoMeta { .. } => ()
+            _ => send(.ActionFailed { message: e.message(), push_rejected: e is .PushRejectedNeedsPull { .. } })
+        }
+    }
+}
+
+/// Say that `cmd` worked, with a toast unless `message` is empty, and have the repository read again.
+fn done(message: str, send: |move BgEvent| -> ()) { send(.ActionSucceeded { message: message.clone(), refresh: true }) }
+
+/// The same for work that changed nothing in the repository on screen.
+fn told(message: str, send: |move BgEvent| -> ()) { send(.ActionSucceeded { message: message.clone(), refresh: false }) }
+
+fn run(mut g: graft.git.Session, cmd: BgCommand, send: |move BgEvent| -> ()) needs { graft.git.Forge } fails { graft.git.Error } {
+    match cmd {
+        .BootstrapApp { initial_path, explicit } => bootstrap(mut g, initial_path, explicit, send)
+        .RefreshRepo { repo_path, default_branch, all_branches } => send(refresh_event(mut g, repo_path, default_branch, all_branches)?)
+        .WatchRepo { .. } => ()
+        .LoadCommandLogs => ()
+
+        .LoadWorkingDiff { repo_path, file, hide_whitespace, context_lines, force_large } => {
+            let diff = graft.git.read_working_tree_diff(mut g, repo_path, file, hide_whitespace, context_lines, force_large)?
+            send(.WorkingDiffLoaded { path: file.path.clone(), diff: move diff })
+        }
+        .LoadCommitFileDiff { repo_path, commit_shas, file, hide_whitespace, context_lines, force_large } => {
+            let diff = graft.git.read_commit_file_diff(mut g, repo_path, commit_shas, file, hide_whitespace, context_lines, force_large)?
+            send(.CommitFileDiffLoaded { path: file.path.clone(), diff: move diff })
+        }
+        .LoadStashFileDiff { repo_path, stash_ref, file, hide_whitespace } => {
+            let diff = graft.git.read_stash_file_diff(mut g, repo_path, stash_ref, file, hide_whitespace)?
+            send(.StashFileDiffLoaded { path: file.path.clone(), diff: move diff })
+        }
+        .LoadStashFiles { repo_path, stash_ref } => {
+            let files = graft.git.load_stash_files(mut g, repo_path, stash_ref)?
+            send(.StashFilesLoaded { stash_ref: stash_ref.clone(), files: move files })
+        }
+        .LoadCommitDetails { repo_path, commits } => send(.CommitDetailsLoaded { details: graft.git.read_commit_details(mut g, repo_path, commits)? })
+        .LoadMoreCommits { repo_path, skip, search_query, all_branches } => {
+            let commits = graft.git.read_commits_with_options(mut g, repo_path, .None, skip, COMMIT_PAGE, search_query, all_branches)?
+            let has_more = commits.len() >= COMMIT_PAGE
+            send(.MoreCommitsLoaded { commits: move commits, has_more })
+        }
+        .SearchCommits { repo_path, query } => send(.SearchCommitsLoaded { commits: graft.git.read_commits(mut g, repo_path, .None, 0, COMMIT_PAGE, .Some(query.clone()))? })
+        .CompareBranch { repo_path, base_branch } => send(.BranchCompareLoaded { compare: graft.git.compare_branch(mut g, repo_path, base_branch, COMMIT_PAGE)? })
+        .LoadReflog { repo_path } => send(.ReflogLoaded(graft.git.read_reflog(mut g, repo_path, LIST_LIMIT)?))
+        .LoadFileHistory { repo_path, path } => {
+            let commits = graft.git.read_file_history(mut g, repo_path, path, LIST_LIMIT)?
+            send(.FileHistoryLoaded { path: path.clone(), commits: move commits })
+        }
+        .LoadConflictPreview { repo_path, path } => {
+            let preview = graft.git.read_conflict_preview(repo_path, path, PREVIEW_LINES)?
+            send(.ConflictPreviewLoaded { path: path.clone(), preview: move preview })
+        }
+        .ListRemotes { repo_path } => send(.RemotesLoaded(graft.git.list_remotes(mut g, repo_path)?))
+        .PreviewMerge { repo_path, source_branch } => send(.MergePreviewLoaded { preview: graft.git.preview_merge(mut g, repo_path, source_branch)? })
+        .PreviewRebase { repo_path, base_branch } => send(.MergePreviewLoaded { preview: graft.git.preview_rebase(mut g, repo_path, base_branch)? })
+
+        .CreateCommit { repo_path, req } => {
+            send(.CommitCreated { undo: graft.git.create_commit(mut g, repo_path, req)? })
+            done("Committed changes", send)
+        }
+        .UndoLastCommit { repo_path } => { graft.git.undo_last_commit(mut g, repo_path)?; done("", send) }
+        .RevertCommit { repo_path, sha } => { graft.git.revert_commit(mut g, repo_path, sha)?; done("Reverted commit", send) }
+        .ResetToCommit { repo_path, sha, mode } => { graft.git.reset_to_commit(mut g, repo_path, sha, mode)?; done("Reset to commit", send) }
+        .CheckoutCommit { repo_path, sha } => { graft.git.checkout_commit(mut g, repo_path, sha)?; done("Checked out commit", send) }
+        .CherryPick { repo_path, target_branch, shas } => { graft.git.cherry_pick_commits(mut g, repo_path, target_branch, shas)?; done("Cherry-picked commits", send) }
+        .SquashCommits { repo_path, target_sha, source_shas, summary, description } => {
+            graft.git.squash_commits(mut g, repo_path, target_sha, source_shas, summary, description)?
+            done("Squashed commits", send)
+        }
+        .ReorderCommits { repo_path, moved_shas, before_sha } => { graft.git.reorder_commits(mut g, repo_path, moved_shas, before_sha)?; done("Reordered commits", send) }
+        .RewordCommit { repo_path, sha, summary, description } => { graft.git.reword_commit(mut g, repo_path, sha, summary, description)?; done("Updated commit message", send) }
+        .DropCommit { repo_path, sha } => { graft.git.drop_commit(mut g, repo_path, sha)?; done("Dropped commit", send) }
+        .FixupCommit { repo_path, source_sha, target_sha } => { graft.git.fixup_commit(mut g, repo_path, source_sha, target_sha)?; done("Fixed up commit", send) }
+
+        .CreateBranch { repo_path, name, start_point } => { graft.git.create_branch(mut g, repo_path, name, start_point)?; done("Created branch", send) }
+        .SwitchBranch { repo_path, name, is_remote, stash_first } => { graft.git.switch_branch(mut g, repo_path, name, is_remote, stash_first)?; done("Switched branch", send) }
+        .RenameBranch { repo_path, old_name, new_name } => { graft.git.rename_branch(mut g, repo_path, old_name, new_name)?; done("Renamed branch", send) }
+        .DeleteBranch { repo_path, name, force, delete_remote } => { graft.git.delete_branch(mut g, repo_path, name, force, delete_remote)?; done("Deleted branch", send) }
+        .MergeBranch { repo_path, source_branch, squash } => { graft.git.merge_branch(mut g, repo_path, source_branch, squash)?; done("Merged branch", send) }
+        .RebaseBranch { repo_path, base_branch } => { graft.git.rebase_branch(mut g, repo_path, base_branch)?; done("Rebased branch", send) }
+        .CheckoutPullRequest { repo_path, number, head_ref, head_sha, head_repo_clone_url } => {
+            graft.git.checkout_pull_request(mut g, repo_path, number, head_ref, head_sha, head_repo_clone_url)?
+            done("Checked out pull request", send)
+        }
+        .ContinueOp { repo_path, op } => {
+            stage_resolved_conflicts(mut g, repo_path)?
+            graft.git.continue_operation(mut g, repo_path, op)?
+            done("", send)
+        }
+        .AbortOp { repo_path, op } => { graft.git.abort_operation(mut g, repo_path, op)?; done("", send) }
+        .ResolveConflict { repo_path, path, use_theirs } => { graft.git.resolve_conflict_side(mut g, repo_path, path, use_theirs)?; done("", send) }
+        .ResolveConflictWith { repo_path, path, mode } => { graft.git.resolve_conflict_with(mut g, repo_path, path, mode)?; done("Resolved conflict", send) }
+
+        .DiscardFiles { repo_path, files, permanently } => { graft.git.discard_files(mut g, repo_path, files, permanently)?; done("Discarded changes", send) }
+        .DiscardSelectedLines { repo_path, file, selection } => { graft.git.discard_selected_lines(mut g, repo_path, file, selection)?; done("Discarded selected lines", send) }
+        .DiscardAll { repo_path } => { graft.git.discard_all_changes(mut g, repo_path)?; done("Discarded all changes", send) }
+        .IgnorePattern { repo_path, pattern } => { graft.git.ignore_pattern(repo_path, pattern)?; done("Updated .gitignore", send) }
+        .StashAll { repo_path, branch_name } => { graft.git.stash_all_changes(mut g, repo_path, branch_name)?; done("Stashed changes", send) }
+        .RestoreStash { repo_path, index, drop_after } => { graft.git.restore_stash(mut g, repo_path, index, drop_after)?; done("Restored stash", send) }
+        .DropStash { repo_path, index } => { graft.git.drop_stash(mut g, repo_path, index)?; done("Deleted stash", send) }
+        .CreateTag { repo_path, name, target_sha, message } => { graft.git.create_tag(mut g, repo_path, name, target_sha, message)?; done("Created tag", send) }
+        .DeleteTag { repo_path, name, delete_remote } => { graft.git.delete_tag(mut g, repo_path, name, delete_remote)?; done("Deleted tag", send) }
+        .PushTag { repo_path, remote, tag } => { graft.git.push_tag(mut g, repo_path, remote, tag)?; done("Pushed tag", send) }
+
+        .CreateWorktree { repo_path, target_path, branch_name, create_new_branch, start_point } => {
+            graft.git.create_worktree(mut g, repo_path, target_path, branch_name, create_new_branch, start_point)?
+            done("Created worktree", send)
+        }
+        .RenameWorktree { repo_path, old_path, new_name } => {
+            let at = outside_worktree(mut g, repo_path, old_path)
+            graft.git.rename_worktree(mut g, at, old_path, new_name)?
+            done("Renamed worktree", send)
+        }
+        .DeleteWorktree { repo_path, path, force } => {
+            let at = outside_worktree(mut g, repo_path, path)
+            graft.git.delete_worktree(mut g, at, path, force)?
+            done("Removed worktree", send)
+        }
+        .ToggleLockWorktree { repo_path, path, lock } => {
+            graft.git.set_worktree_locked(mut g, repo_path, path, lock, .None)?
+            done(if lock { "Locked worktree" } else { "Unlocked worktree" }, send)
+        }
+        .PruneWorktrees { repo_path } => done(graft.git.prune_worktrees(mut g, repo_path)?, send)
+
+        .Fetch { repo_path } => {
+            let r = try graft.git.fetch(mut g, repo_path, true, { p => send(.Progress(.Some(p.clone()))) })
+            send(.Progress(.None))
+            r?
+            done("", send)
+        }
+        .Pull { repo_path, rebase } => {
+            let r = try graft.git.pull(mut g, repo_path, rebase, { p => send(.Progress(.Some(p.clone()))) })
+            send(.Progress(.None))
+            r?
+            done(PULL_SUCCEEDED, send)
+        }
+        .Push { repo_path, branch, set_upstream, force_with_lease } => {
+            let r = try graft.git.push(mut g, repo_path, branch, set_upstream, force_with_lease, false, { p => send(.Progress(.Some(p.clone()))) })
+            send(.Progress(.None))
+            r?
+            done(PUSH_SUCCEEDED, send)
+        }
+        .CloneRepo { url, destination, number_folder, token } => {
+            let folder = if number_folder { graft.git.resolve_clone_destination(std.path.parent(destination) ?? "/", graft.git.base_name(destination)) } else { destination.clone() }
+            let r = try graft.git.clone_repository(mut g, url, folder, token, { p => send(.Progress(.Some(p.clone()))) })
+            send(.Progress(.None))
+            send(.RepoAdded(r?))
+            told("Cloned repository", send)
+        }
+        .InitRepo { opts } => {
+            send(.RepoAdded(graft.git.init_repository(mut g, opts)?))
+            told("Created repository", send)
+        }
+        .AddLocalRepo { path } => send(.RepoAdded(graft.git.inspect_local_repository(mut g, path)?))
+        .SaveRepoSettings { repo_path, remote_url, gitignore, user_name, user_email } => {
+            save_repo_settings(mut g, repo_path, remote_url, gitignore, user_name, user_email)?
+            read_repo_again(mut g, repo_path, send)
+            done("", send)
+        }
+        .AddRemote { repo_path, name, url } => { graft.git.add_remote(mut g, repo_path, name, url)?; done("Added remote", send) }
+        .SetRemoteUrl { repo_path, name, url } => { graft.git.set_remote_url(mut g, repo_path, name, url)?; done("Updated remote URL", send) }
+        .RemoveRemote { repo_path, name } => { graft.git.remove_remote(mut g, repo_path, name)?; done("Removed remote", send) }
+
+        .DiscoverGitHubAccount => if graft.git.discover_gh_cli_account(mut g) is .Some(a) { send(.AccountDiscovered(a.clone())) }
+        .DiscoverOriginAccount => if graft.git.discover_origin_cli_account(mut g) is .Some(a) { send(.AccountDiscovered(a.clone())) }
+        .AuthenticateAccount { endpoint, token, is_enterprise } => send(.AccountDiscovered(graft.git.authenticate_token(mut g, endpoint, token, is_enterprise)?))
+        .LoginOriginBrowser { hostname } => {
+            let account = graft.git.login_browser(mut g, hostname)?
+            let login = account.login.clone()
+            send(.AccountDiscovered(move account))
+            told("Signed in to Origin as $login", send)
+        }
+        .PublishRepo { account, repo_path, opts } => {
+            let _ = graft.git.publish_repository(mut g, account, repo_path, opts)?
+            read_repo_again(mut g, repo_path, send)
+            told("Published repository", send)
+        }
+        .FetchRemoteRepos { account } => send(.RemoteReposLoaded(graft.git.list_user_repos(mut g, account)?))
+        .FetchPullRequests { account, owner, repo } => send(.PullRequestsLoaded(graft.git.list_pull_requests(mut g, account, owner, repo)?))
+        .FetchAutocomplete { account, owner, repo } => send(.AutocompleteLoaded(graft.git.fetch_autocomplete_items(mut g, account, owner, repo)?))
+        .FetchCheckRuns { account, owner, repo, sha } => {
+            let runs = graft.git.list_check_runs(mut g, account, owner, repo, sha)?
+            send(.CheckRunsLoaded { sha: sha.clone(), runs: move runs })
+        }
+        .RerunWorkflow { account, owner, repo, run_id, failed_only } => { graft.git.rerun_workflow(account, owner, repo, run_id, failed_only)?; done("Re-ran workflow", send) }
+        .RerunCheckRun { account, owner, repo, check_run_id } => { graft.git.rerequest_check_run(mut g, account, owner, repo, check_run_id)?; done("Re-requested check run", send) }
+        .CreatePullRequest { account, owner, repo, opts } => {
+            let pr = graft.git.create_pull_request(mut g, account, owner, repo, opts)?
+            let number = pr.number
+            send(.PullRequestCreated(move pr))
+            told("Created PR #$number", send)
+        }
+        .FetchOriginRepoMeta { account, repo_id, owner, repo } => {
+            let mirror_status = graft.git.get_repo_mirror_status(mut g, account, owner, repo)?
+            send(.OriginRepoMetaLoaded { repo_id: repo_id.clone(), mirror_status: move mirror_status })
+        }
+        .OriginSyncMirror { account, repo_path } => { let _ = graft.git.sync_mirror(mut g, account, repo_path)?; done("Synced Origin mirror", send) }
+        .OriginPushLocal { account, repo_path } => { let _ = graft.git.push_local(mut g, account, repo_path)?; done("Pushed origin/* branches to Origin /local", send) }
+        .OriginRepoDoctor { account, repo_path } => {
+            let _ = graft.git.run_repo_doctor(mut g, account, repo_path)?
+            read_repo_again(mut g, repo_path, send)
+            done("Updated repository remotes with origin repo doctor", send)
+        }
+        .OriginStackAction { account, repo_path, subcmd } => { let _ = graft.git.stack_action(mut g, account, repo_path, subcmd)?; done("origin stack $subcmd finished", send) }
+        .FetchOpenCodeModels { repo_path } => send(.OpenCodeModelsLoaded(graft.git.list_models(repo_path)?))
+        .GenerateCommitMessage { repo_path, files, branch, model } => send(.CommitMessageGenerated(graft.git.generate_commit_message(mut g, repo_path, files, branch, model)?))
+    }
+}
+
+/// Load the store and the installed apps, listing the repository Graft was started in.
+fn bootstrap(mut g: graft.git.Session, initial_path: Option<str>, explicit: bool, send: |move BgEvent| -> ()) needs { graft.git.Forge } {
+    let loaded = graft.git.load_store(mut g)
+    let store = move loaded.store
+    if initial_path is .Some(p) {
+        let found = try graft.git.inspect_local_repository(mut g, p)
+        if found is .Ok(repo) {
+            if !store.repositories.any({ r => r.id == repo.id }) {
+                let listed = std.mem.replace(mut store.repositories, [repo.clone()])
+                store.repositories.append_move(move listed)
+            }
+            if explicit || store.selected_repo_id is .None { store.selected_repo_id = .Some(repo.id.clone()) }
+        }
+    }
+    send(.AppBootstrapped { store: move store, editors: graft.git.detect_external_editors(), shells: graft.git.detect_external_shells(), warning: loaded.warning.clone() })
+}
+
+/// Everything the Changes and History tabs show about one repository.
+fn refresh_event(mut g: graft.git.Session, repo: str, default_branch: str, all_branches: bool) -> BgEvent needs { graft.git.Forge } fails { graft.git.Error } {
+    let status = graft.git.read_status(mut g, repo)?
+    let branches = graft.git.list_branches(mut g, repo, default_branch)?
+    let worktrees = graft.git.list_worktrees(mut g, repo)?
+    let commits = graft.git.read_commits_with_options(mut g, repo, .None, 0, COMMIT_PAGE, .None, all_branches)?
+    let tags = graft.git.list_tags(mut g, repo)?
+    .RepoRefreshed {
+        repo_path: repo.clone()
+        status: move status
+        branches: move branches
+        worktrees: move worktrees
+        commits: move commits
+        tags: move tags
+        remotes: graft.git.list_remotes(mut g, repo) ?? []
+        gitignore: graft.git.read_gitignore(repo)
+        repo_user_name: graft.git.get_config(mut g, .Some(repo.clone()), "user.name") ?? ""
+        repo_user_email: graft.git.get_config(mut g, .Some(repo.clone()), "user.email") ?? ""
+        last_fetched_epoch: fetch_head_epoch(mut g, repo)
+    }
+}
+
+/// When the repository was last fetched, by Graft or anything else, from the age of `FETCH_HEAD`.
+fn fetch_head_epoch(mut g: graft.git.Session, repo: str) -> Option<i64> needs { graft.git.Forge } {
+    let .Ok(dir) = try graft.git.resolve_git_dir(mut g, repo) else { return .None }
+    let .Ok(st) = try std.sys.Fs.stat(std.path.join(dir, "FETCH_HEAD")) else { return .None }
+    .Some(st.modified.ns / 1000000000)
+}
+
+fn read_repo_again(mut g: graft.git.Session, repo: str, send: |move BgEvent| -> ()) needs { graft.git.Forge } {
+    let found = try graft.git.inspect_local_repository(mut g, repo)
+    if found is .Ok(r) { send(.RepoAdded(r.clone())) }
+}
+
+/// Apply the Repository Settings dialog: origin's URL, `.gitignore` and who commits.
+fn save_repo_settings(mut g: graft.git.Session, repo: str, remote_url: str, gitignore: str, user_name: str, user_email: str) needs { graft.git.Forge } fails { graft.git.Error } {
+    if !remote_url.trim().is_empty() { graft.git.set_origin_url(mut g, repo, remote_url.trim())? }
+    if graft.git.read_gitignore(repo) != gitignore { graft.git.write_gitignore(repo, gitignore)? }
+    save_config(mut g, repo, "user.name", user_name.trim())?
+    save_config(mut g, repo, "user.email", user_email.trim())?
+}
+
+fn save_config(mut g: graft.git.Session, repo: str, key: str, value: str) needs { graft.git.Forge } fails { graft.git.Error } {
+    if value.is_empty() { graft.git.unset_config(mut g, .Some(repo.clone()), key)? } else { graft.git.set_config(mut g, .Some(repo.clone()), key, value)? }
+}
+
+/// Stage text files whose conflicts were settled in an editor; `--continue` refuses unstaged work.
+fn stage_resolved_conflicts(mut g: graft.git.Session, repo: str) needs { graft.git.Forge } fails { graft.git.Error } {
+    let status = graft.git.read_status(mut g, repo)?
+    for f in status.files {
+        if f.status != .Conflicted || f.conflict_markers > 0 { continue }
+        let porcelain = graft.git.run_git(mut g, repo, ["status", "--porcelain=v1", "-z", "--", f.path.clone()], graft.git.DEFAULT_TIMEOUT)?
+        if porcelain.text().starts_with("UU ") && is_text_file(std.path.join(repo, f.path)) {
+            let _ = graft.git.run_git(mut g, repo, ["add", "--", f.path.clone()], graft.git.DEFAULT_TIMEOUT)?
+        }
+    }
+}
+
+/// Whether `path` is a regular file without a NUL byte near its start.
+fn is_text_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
+    if st.kind != .File { return false }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return false }
+    for i in 0..std.num.min(bytes.len(), 8192) { if bytes[i] == 0 { return false } }
+    true
+}
+
+/// Where to run a command that moves or removes the worktree `target`: git cannot do that to the
+/// folder it runs in, so the main worktree stands in for it.
+fn outside_worktree(mut g: graft.git.Session, repo: str, target: str) -> str needs { graft.git.Forge } {
+    if repo != target { return repo.clone() }
+    let all = graft.git.list_worktrees(mut g, repo) ?? []
+    for w in all { if w.is_main { return w.path.clone() } }
+    repo.clone()
+}
+
+/// The folders to watch for `repo`: its own, and the git folders of a linked worktree.
+fn watch_roots(mut g: graft.git.Session, repo: str) -> WatchRoots needs { graft.git.Forge } {
+    let w = WatchRoots { repo: root_at(repo) }
+    let git_dir = graft.git.resolve_git_dir(mut g, repo) ?? ""
+    if git_dir.is_empty() || w.repo.contains(root_at(git_dir).real) { return w }
+    let common = common_git_dir(mut g, repo) ?? ""
+    if !common.is_empty() {
+        let dir = root_at(if common.starts_with("/") { common.clone() } else { std.path.join(repo, common) })
+        // A linked worktree's git folder lies inside the shared one.
+        if dir.contains(root_at(git_dir).real) { w.git_dirs.push(move dir); return w }
+        if !w.repo.contains(dir.real) { w.git_dirs.push(move dir) }
+    }
+    w.git_dirs.push(root_at(git_dir))
+    w
+}
+
+fn common_git_dir(mut g: graft.git.Session, repo: str) -> str needs { graft.git.Forge } fails { graft.git.Error } {
+    graft.git.run_git(mut g, repo, ["rev-parse", "--git-common-dir"], graft.git.DEFAULT_TIMEOUT)?.text().trim().clone()
+}
+
+fn root_at(path: str) -> WatchRoot needs { std.sys.Fs } { WatchRoot { raw: path.clone(), real: std.sys.Fs.resolve(path) ?? path } }

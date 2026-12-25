@@ -1,0 +1,97 @@
+/// What the branch dialogs accept, and what they look up in the repository.
+namespace graft.dialogs.branch
+
+/// Whether the selected repository is there and nothing else is running in it.
+pub fn can_mutate(s: graft.AppState) -> bool { s.has_present_repo() && s.progress is .None }
+
+fn has_local_branch(s: graft.AppState, name: str) -> bool {
+    (s.branches.find_index { b => b.kind == .Local && b.name == name }) is .Some(_)
+}
+
+/// Why Git would refuse `name` as a ref, or "".
+fn ref_error(name: str) -> str {
+    match try graft.git.validate_ref_name(name) {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+/// Why no branch can be called `name`, or "".
+fn branch_error(s: graft.AppState, name: str) -> str {
+    if name.is_empty() { return "Branch name cannot be empty." }
+    worktree_branch_error(s, name, true)
+}
+
+/// Why `name` won't do as a new worktree's branch, or ""; `fresh` when it must not exist yet.
+fn worktree_branch_error(s: graft.AppState, name: str, fresh: bool) -> str {
+    let error = ref_error(name)
+    if error.is_empty() && fresh && has_local_branch(s, name) { "A branch named '$name' already exists." } else { error }
+}
+
+fn tag_error(s: graft.AppState, name: str) -> str {
+    let error = ref_error(name)
+    if error.is_empty() && (s.tags.find_index { tag => tag.name == name }) is .Some(_) { "A tag named '$name' already exists." } else { error }
+}
+
+/// Where a new branch starts: the commit, or the chosen branch when it exists; `.None` leaves it to Git.
+fn start_point(s: graft.AppState, from_commit: Option<str>, use_default_branch: bool) -> Option<str> {
+    if from_commit is .Some(sha) { return .Some(sha.clone()) }
+    if s.status.is_unborn || (s.status.is_detached && !use_default_branch) { return .None }
+    let branch = if use_default_branch { default_branch(s) } else { s.current_branch_name() }
+    if has_local_branch(s, branch) { .Some(move branch) } else { .None }
+}
+
+fn default_branch(s: graft.AppState) -> str {
+    if s.selected_repo() is .Some(r) { r.default_branch.clone() } else { s.store.prefs.default_branch_name.clone() }
+}
+
+/// The branch a cherry-pick goes onto: the chosen one, else the current one.
+fn pick_target(s: graft.AppState, chosen: Option<str>) -> str {
+    if chosen is .Some(b) { b.clone() } else { s.status.current_branch.clone() ?? "" }
+}
+
+/// The remote tags go to: `origin`, else the first one.
+fn default_remote(s: graft.AppState) -> Option<str> {
+    if s.remotes.is_empty() {
+        return if s.selected_repo() is .Some(r) && r.remote_url is .Some(_) { .Some("origin") } else { .None }
+    }
+    let i = s.remotes.find_index { r => r.name == "origin" } ?? 0
+    .Some(s.remotes[i].name.clone())
+}
+
+/// The remote `branch` tracks. Remote names may contain slashes, so the longest match wins.
+fn upstream_remote(s: graft.AppState, branch: str) -> Option<str> {
+    let tracked: Option<str> = .None
+    if (s.branches.find_index { b => b.kind == .Local && b.name == branch }) is .Some(i) { tracked = s.branches[i].upstream.clone() }
+    if tracked is .None && s.current_branch_name() == branch { tracked = s.status.upstream.clone() }
+    let .Some(upstream) = move tracked else { return .None }
+    let best = ""
+    for r in s.remotes { if r.name.len() > best.len() && upstream.starts_with("${r.name}/") { best = r.name.clone() } }
+    if !best.is_empty() { return .Some(move best) }
+    if (s.branches.find_index { b => b.kind == .Remote && b.name == upstream }) is .None { return .None }
+    let .Some(slash) = graft.git.find_at(upstream, "/", 0) else { return .None }
+    if slash == 0 { .None } else { .Some(upstream[0..slash].clone()) }
+}
+
+fn worktree(s: graft.AppState, path: str) -> Option<view graft.git.WorktreeInfo> {
+    let .Some(i) = s.worktrees.find_index { wt => wt.path == path } else { return .None }
+    s.worktrees.get_view(i)
+}
+
+/// Whether `name` is safe as one path component.
+fn is_folder_name(name: str) -> bool {
+    !(name == "." || name.starts_with("-") || name.contains("/") || name.contains("\\") || name.contains(".."))
+}
+
+/// The repository a worktree is made in: the one named, else the selected one.
+fn worktree_repo(s: graft.AppState, repo_id: Option<str>) -> Option<view graft.git.Repository> {
+    if repo_id is .Some(id) && (s.store.repositories.find_index { r => r.id == id }) is .Some(i) { return s.store.repositories.get_view(i) }
+    s.selected_repo()
+}
+
+fn is_selected_repo(s: graft.AppState, repo_id: Option<str>) -> bool { repo_id is .None || s.store.selected_repo_id == repo_id }
+
+/// The folder name offered for `branch`'s worktree.
+fn worktree_folder(repo_name: str, branch: str) -> str { "$repo_name-${graft.git.sanitize_branch_name(branch).replace("/", "-")}" }
+
+fn parent_or_self(path: str) -> str { std.path.parent(path) catch { std.NotFound { .. } => path.clone() } }

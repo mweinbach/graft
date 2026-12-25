@@ -1,0 +1,518 @@
+/// The commit rows: graph lanes, refs, selection, dragging and the right-click menu.
+namespace graft.history
+
+/// A pointer held down on a commit row, and the click it becomes if it stays put.
+pub struct Press {
+    pub index: u64
+    pub sha: str
+    pub additive: bool = false
+    pub range: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub moved: bool = false
+}
+
+const LANE_W: f32 = 12.0
+const MAX_LANES: u64 = 8
+const PILL_MAX_W: f32 = 104.0
+const MAX_PILLS: u64 = 2
+/// How far a press may wander and still be a click.
+const CLICK_SLOP: f32 = 4.0
+
+/// The commits the list picks from.
+priv fn source(s: graft.AppState) -> [graft.git.Commit] {
+    if !s.compare_mode { return s.commits }
+    if s.compare_data is .Some(d) {
+        if s.compare_tab == .Behind { return d.behind }
+        return d.ahead
+    }
+    s.commits[0..0]
+}
+
+/// Indices into `source` of the rows shown. A search reaches past the loaded log, so its results
+/// are shown as Git returned them while the field still holds that query.
+priv fn shown(s: graft.AppState) -> Vec<u64> {
+    let list = source(s)
+    let query = graft.git.lower(s.history_filter.value.trim())
+    let all = s.compare_mode || query.is_empty() || s.history_search_active is .Some(q) && q.trim() == s.history_filter.value.trim()
+    let out = Vec.with_capacity(list.len())
+    for i in 0..list.len() { if all || commit_matches(list[i], query) { out.push(i) } }
+    out
+}
+
+/// Whether the lower-case `query` is in the message, the author or the start of the SHA.
+priv fn commit_matches(c: graft.git.Commit, query: str) -> bool {
+    graft.git.lower(c.summary).contains(query)
+        || graft.git.lower(c.body).contains(query)
+        || graft.git.lower(c.author_name).contains(query)
+        || c.sha.starts_with(query)
+}
+
+priv fn commit_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    let rows = shown(s)
+    if rows.is_empty() {
+        v.row("empty", ui.Box { h: graft.kit.pt(h), align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            graft.kit.text(mut v, "text", empty_text(s), graft.theme.ui_font(), t.text_secondary)
+        }
+        return
+    }
+    let list = source(s)
+    let graph = s.store.prefs.show_commit_graph && !s.compare_mode && !searching(s) && !has_filter(s)
+    let row_h = graft.theme.COMMIT_ROW_H
+    let total = rows.len().to_f32() * row_h
+    let scroll = graft.kit.clamp_scroll(s.history_ui.commits_y, total, h)
+    graft.kit.rows(mut v, t, "commits", rows.len(), row_h, h, scroll, { y => .History(.ScrollCommits(y)) }) { mut v, i =>
+        let c = list[rows[i]]
+        commit_row(s, t, mut v, c, i, rows.len(), w, if graph { s.commit_graph.get_view(i) } else { .None })
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(.History(.Press(Press { index: i, sha: c.sha.clone(), additive: e.mods.cmd || e.mods.ctrl, range: e.mods.shift, x: e.rect.x + e.x, y: e.rect.y + e.y })))
+                .Down { button: .Right, .. } => .Send(.History(.OpenCommitMenu { sha: c.sha.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y }))
+                .Move => match s.history_ui.press {
+                    .Some(p) if p.index == i => .Send(.History(.DragTo { x: e.rect.x + e.x, y: e.rect.y + e.y, row: i.to_f32() + e.y / row_h }))
+                    .Some(_) => .Send(.History(.CancelPress))
+                    .None => .Pass
+                }
+                .Up { button: .Left } => if s.history_ui.press is .Some(_) { .Send(.History(.Release { inside: e.x >= 0.0 && e.x < w && e.y >= 0.0 && e.y < row_h })) } else { .Pass }
+                .Cancel => if s.history_ui.press is .Some(_) { .Send(.History(.CancelPress)) } else { .Pass }
+                .Wheel { dy, .. } => {
+                    let to = graft.kit.clamp_scroll(scroll + dy, total, h)
+                    if to == scroll { .Pass } else { .Send(.History(.ScrollCommits(to))) }
+                }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn empty_text(s: graft.AppState) -> str {
+    if s.history_loading {
+        "Loading commits…"
+    } else if s.compare_mode && s.compare_data is .None && !s.fixture_mode {
+        "Loading comparison…"
+    } else if searching(s) || has_filter(s) {
+        "No commits match filter"
+    } else {
+        "No commits yet"
+    }
+}
+
+/// What the row under the pointer would do with the commits being dragged.
+@derive(Copy)
+priv struct DropMarks {
+    dragged: bool = false
+    squash: bool = false
+    before: bool = false
+    after: bool = false
+}
+
+priv fn drop_marks(s: graft.AppState, sha: str, i: u64, count: u64) -> DropMarks {
+    if s.drag is .HistoryCommits { shas, hover_squash_index, hover_reorder_before, .. } {
+        return DropMarks {
+            dragged: shas.contains(sha)
+            squash: hover_squash_index == .Some(i)
+            before: hover_reorder_before == .Some(i)
+            after: i + 1 == count && hover_reorder_before == .Some(count)
+        }
+    }
+    DropMarks {}
+}
+
+/// Colours of one row: `base` is its fill, which translucent colours blend over.
+@derive(Copy)
+priv struct RowInk {
+    lit: bool
+    base: ui.Color
+    text: ui.Color
+    muted: ui.Color
+}
+
+priv fn commit_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: graft.git.Commit, i: u64, count: u64, w: f32, graph: Option<view graft.git.CommitGraphRow>) {
+    let marks = drop_marks(s, c.sha, i, count)
+    let selected = s.selected_commit_shas.contains(c.sha)
+    let lit = selected || marks.dragged
+    let base = if lit { t.box_selected_active_bg } else { t.box_bg }
+    let ink = RowInk { lit, base, text: if lit { t.text_on_accent } else { t.text }, muted: if lit { graft.theme.mix(base, t.text_on_accent, 0.8) } else { t.text_secondary } }
+    let style = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(if lit { base } else { t.box_hover_bg }), pressed_bg: .Some(if lit { base } else { t.box_hover_bg }), border_w: if marks.squash { 1.0 } else { 0.0 }, border: .Some(t.accent) })
+    v.stack("commit", ui.Box { style, h: .Fill }) { mut v =>
+        v.on_click(.History(.Pick(c.sha.clone())))
+        v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), c.summary)
+        if !marks.squash { edge(mut v, w, t.border_muted, .End) }
+        let x = PAD
+        if graph is .Some(g) { x = 8.0 + rail(mut v, t, g, ink) }
+        if marks.before { bar(mut v, 0.0, 0.0, w, 2.0, t.accent) }
+        if marks.after { bar(mut v, 0.0, graft.theme.COMMIT_ROW_H - 2.0, w, 2.0, t.accent) }
+        let pills = !marks.squash && (!c.refs.is_empty() || !c.tags.is_empty())
+        let room = std.num.max(w - x - PAD_END, 0.0)
+        v.col("text", ui.Box { h: .Fill, gap: if pills { 1.0 } else { 2.0 }, pad: ui.Insets { left: x, right: PAD_END, top: if pills { 4.0 } else { 12.0 } } }) { mut v =>
+            summary_line(mut v, t, c, ink, marks.squash)
+            if pills { pill_line(mut v, t, c, ink) }
+            author_line(s, mut v, c, ink, room)
+        }
+    }
+}
+
+priv fn summary_line(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, c: graft.git.Commit, ink: RowInk, squash: bool) {
+    v.row("summary", ui.Box { h: graft.kit.pt(16.0), gap: 5.0, align: .Center }) { mut v =>
+        graft.kit.line(mut v, "text", c.summary, graft.theme.ui_semibold(), ink.text)
+        if squash {
+            graft.kit.badge(mut v, "squash", "Squash into this commit", t.accent, t.text_on_accent)
+        } else if c.is_unpushed {
+            v.row("unpushed", ui.Box { w: graft.kit.pt(16.0), h: graft.kit.pt(16.0), align: .Center, justify: .Center }) { mut v =>
+                graft.kit.icon(mut v, "arrow", graft.icons.ARROW_UP, 12.0, ink.muted)
+            }
+        }
+    }
+}
+
+priv fn pill_line(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, c: graft.git.Commit, ink: RowInk) {
+    v.row("pills", ui.Box { style: v.style(ui.Style { clip_children: true }), h: graft.kit.pt(16.0), gap: 4.0, align: .Center }) { mut v =>
+        for k in 0..std.num.min(c.refs.len(), MAX_PILLS) { ref_pill(mut v, t, "ref$k", c.refs[k], ink) }
+        for k in 0..std.num.min(c.tags.len(), MAX_PILLS) { tag_pill(mut v, t, "tag$k", c.tags[k], ink) }
+        let hidden = std.num.max(c.refs.len(), MAX_PILLS) + std.num.max(c.tags.len(), MAX_PILLS) - 2 * MAX_PILLS
+        if hidden > 0 {
+            let look = if ink.lit { on_accent(t, ink, 0.14, 0.28, 0.85) } else { PillLook { bg: t.box_alt_bg, border: t.border, text: t.text_muted } }
+            pill(mut v, "more", "+$hidden", "", look)
+        }
+    }
+}
+
+priv fn author_line(s: graft.AppState, mut v: ui.View<graft.Msg>, c: graft.git.Commit, ink: RowInk, room: f32) {
+    let when = time_text(s, c.author_timestamp)
+    let when_w = v.measure_text(when, graft.theme.sm_medium())
+    v.row("author", ui.Box { h: graft.kit.pt(16.0), gap: 6.0, align: .Center }) { mut v =>
+        graft.kit.avatar(mut v, "avatar", c.author_name, 16.0)
+        snug(mut v, "name", c.author_name, room - 28.0 - when_w, graft.theme.sm_medium(), ink.muted)
+        graft.kit.line_w(mut v, "when", when, .Hug, graft.theme.sm_medium(), ink.muted)
+    }
+}
+
+priv fn time_text(s: graft.AppState, epoch: i64) -> str { s.time_text(epoch, s.store.prefs.prefer_absolute_dates) }
+
+@derive(Copy)
+priv struct PillLook {
+    bg: ui.Color
+    border: ui.Color
+    text: ui.Color
+}
+
+priv fn on_accent(t: graft.theme.Theme, ink: RowInk, bg: f32, border: f32, text: f32) -> PillLook {
+    PillLook { bg: graft.theme.mix(ink.base, t.text_on_accent, bg), border: graft.theme.mix(ink.base, t.text_on_accent, border), text: graft.theme.mix(ink.base, t.text_on_accent, text) }
+}
+
+priv fn pill_w(mut v: ui.View<graft.Msg>, label: str, glyph: str) -> f32 {
+    std.num.min(v.measure_text(label, graft.theme.xs()) + (if glyph.is_empty() { 10.0 } else { 23.0 }), PILL_MAX_W)
+}
+
+/// A 16-point rounded label, led by `glyph` unless that is empty.
+priv fn pill(mut v: ui.View<graft.Msg>, key: str, label: str, glyph: str, look: PillLook, glyph_ink: ui.Color = ui.Color.clear()) {
+    let font = graft.theme.xs()
+    let w = pill_w(mut v, label, glyph)
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(look.bg), border_w: if look.border == look.bg { 0.0 } else { 1.0 }, border: .Some(look.border) })
+    v.row(key, ui.Box { style, w: graft.kit.pt(w), h: graft.kit.pt(16.0), gap: 3.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+        if !glyph.is_empty() { graft.kit.icon(mut v, "glyph", glyph, 10.0, glyph_ink) }
+        let text = graft.kit.ink(mut v, font, look.text)
+        v.text_box("label", label, if w < PILL_MAX_W { .Hug } else { .Fill }, .Fill, text)
+    }
+}
+
+/// A branch decoration; the checked-out one arrives as "HEAD -> name".
+priv fn ref_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, name: str, ink: RowInk) {
+    let named = name.starts_with("HEAD -> ")
+    let head = named || name == "HEAD"
+    let look = if ink.lit {
+        on_accent(t, ink, if head { 0.24 } else { 0.14 }, if head { 0.55 } else { 0.28 }, 1.0)
+    } else if head {
+        PillLook { bg: graft.theme.mix(ink.base, t.accent, 0.14), border: graft.theme.mix(ink.base, t.accent, 0.45), text: t.link }
+    } else {
+        PillLook { bg: t.box_alt_bg, border: t.border, text: t.text_secondary }
+    }
+    pill(mut v, key, if named { name[8..name.len()] } else { name }, "", look)
+}
+
+priv fn tag_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, tag: str, ink: RowInk) {
+    let bg = if ink.lit { graft.theme.mix(ink.base, t.text_on_accent, 0.18) } else { t.badge_bg }
+    pill(mut v, key, tag, graft.icons.TAG, PillLook { bg, border: bg, text: ink.text }, if ink.lit { ink.text } else { t.text_secondary })
+}
+
+priv fn bar(mut v: ui.View<graft.Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32 = 0.0) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill, radius })
+}
+
+/// Paint a row's branch lanes and its dot at the left of the open container; returns their width.
+priv fn rail(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, g: graft.git.CommitGraphRow, ink: RowInk) -> f32 {
+    let lanes = std.num.clamp(g.width_lanes, 1, MAX_LANES)
+    let left: f32 = 4.0
+    let width = lanes.to_f32() * LANE_W + 8.0
+    let h = graft.theme.COMMIT_ROW_H
+    let mid = h * 0.5
+    let elbow = mid + 8.0
+    let faded = graft.theme.mix(ink.base, t.text_on_accent, 0.55)
+    for k in 0..g.incoming.len() {
+        let (lane, color) = g.incoming[k]
+        if lane < lanes { bar(mut v, left + lane.to_f32() * LANE_W + 7.0, 0.0, 2.0, mid, if ink.lit { faded } else { t.lane(color) }) }
+    }
+    for k in 0..g.outgoing.len() {
+        let (from, to, color) = g.outgoing[k]
+        if from >= lanes && to >= lanes { continue }
+        let c = if ink.lit { faded } else { t.lane(color) }
+        let x1 = from.to_f32() * LANE_W + 7.0
+        let x2 = to.to_f32() * LANE_W + 7.0
+        if from == to {
+            bar(mut v, left + x1, mid, 2.0, h - mid, c)
+            continue
+        }
+        if from < lanes { bar(mut v, left + x1, mid, 2.0, elbow - mid + 2.0, c) }
+        let start = std.num.min(x1, x2)
+        let end = std.num.min(std.num.max(x1, x2) + 2.0, width)
+        if end > start { bar(mut v, left + start, elbow, end - start, 2.0, c) }
+        if to < lanes { bar(mut v, left + x2, elbow, 2.0, h - elbow, c) }
+    }
+    let dot = if ink.lit { t.text_on_accent } else { t.lane(g.color) }
+    let x = left + std.num.min(g.lane, lanes - 1).to_f32() * LANE_W + 8.0
+    if g.is_merge {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 4.5, y: mid - 4.5, w: 9.0, h: 9.0 }, fill: ink.base, radius: 4.5, border_w: 2.0, border_color: dot })
+    } else {
+        bar(mut v, x - 4.0, mid - 4.0, 8.0, 8.0, dot, 4.0)
+    }
+    width
+}
+
+priv fn can_mutate(s: graft.AppState) -> bool { s.has_present_repo() && s.progress is .None }
+
+/// Whether the list is the current branch's own log, which commits can be moved around in.
+priv fn is_branch_log(s: graft.AppState) -> bool {
+    !s.compare_mode && !s.store.prefs.history_all_branches && !searching(s) && !s.status.is_detached
+}
+
+/// Squash rewrites one unbroken run of the log, so a selection that skips commits cannot be squashed.
+priv fn selection_contiguous(s: graft.AppState) -> bool {
+    if !is_branch_log(s) { return false }
+    let at = positions(s.commits, s.selected_commit_shas)
+    at.len() == s.selected_commit_shas.len() && unbroken(at)
+}
+
+/// Where `shas` are in `list`, in list order.
+priv fn positions(list: [graft.git.Commit], shas: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..list.len() { if shas.contains(list[i].sha) { out.push(i) } }
+    out
+}
+
+priv fn unbroken(at: Vec<u64>) -> bool { at.is_empty() || at[at.len() - 1] - at[0] + 1 == at.len() }
+
+priv fn is_merge(c: graft.git.Commit) -> bool { c.parent_shas.len() > 1 }
+
+priv fn shas_of(list: [graft.git.Commit]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(list[i].sha.clone()) }
+    out
+}
+
+/// Where dragged commits would land: onto a commit to squash, or above row `gap` to reorder.
+@derive(Copy, Eq, Show)
+priv enum Landing {
+    Nowhere
+    Squash(u64)
+    Gap(u64)
+}
+
+/// The landing for `shas` held `row` rows down `list`: the middle half of a row squashes, the
+/// rest moves to the nearest gap. History at or above a merge commit cannot be rewritten.
+priv fn landing(list: [graft.git.Commit], shas: Vec<str>, row: f32) -> Landing {
+    let over = std.f32.floor(row)
+    let fraction = row - over
+    let middle = fraction > 0.25 && fraction < 0.75
+    if middle && over >= 0.0 && over.to_u64() < list.len() {
+        let i = over.to_u64()
+        if is_merge(list[i]) { return .Nowhere }
+        if !shas.contains(list[i].sha) { return .Squash(i) }
+    }
+    let gap = std.num.clamp(std.f32.floor(row + 0.5), 0.0, list.len().to_f32()).to_u64()
+    let inside = gap > 0 && gap < list.len() && shas.contains(list[gap - 1].sha) && shas.contains(list[gap].sha)
+    if inside || !can_move_to(list, shas, gap) { .Nowhere } else { .Gap(gap) }
+}
+
+priv fn can_move_to(list: [graft.git.Commit], shas: Vec<str>, gap: u64) -> bool {
+    let at = positions(list, shas)
+    if at.is_empty() { return false }
+    let first = at[0]
+    let last = at[at.len() - 1]
+    if unbroken(at) && gap >= first && gap <= last + 1 { return false }
+    for i in 0..std.num.min(std.num.max(gap, last + 1), list.len()) { if is_merge(list[i]) { return false } }
+    true
+}
+
+priv fn any_merge(list: [graft.git.Commit], shas: Vec<str>) -> bool {
+    for i in positions(list, shas) { if is_merge(list[i]) { return true } }
+    false
+}
+
+/// The toolbar's branch button at its full width; commits dropped on it are cherry-picked.
+priv fn over_branch_button(s: graft.AppState, x: f32, y: f32) -> bool {
+    let left = std.num.max(s.sidebar_width, 120.0) + (if s.shows_worktrees() { 165.0 } else { 0.0 })
+    x >= left && x <= left + 285.0 && y >= 0.0 && y <= graft.theme.TOOLBAR_H
+}
+
+priv fn begin_press(mut s: graft.AppState, move press: Press) {
+    if is_branch_log(s) && !has_filter(s) && can_mutate(s) {
+        let shas: Vec<str> = []
+        if s.selected_commit_shas.contains(press.sha) {
+            for c in s.commits { if s.selected_commit_shas.contains(c.sha) { shas.push(c.sha.clone()) } }
+        } else {
+            shas.push(press.sha.clone())
+        }
+        if !any_merge(s.commits, shas) {
+            s.drag = .HistoryCommits { shas: move shas, anchor_index: press.index, pointer_x: press.x, pointer_y: press.y, hover_squash_index: .None, hover_reorder_before: .None, hover_branch_target: false }
+        }
+    }
+    s.history_ui.press = .Some(move press)
+}
+
+priv fn drag_to(mut s: graft.AppState, x: f32, y: f32, row: f32) {
+    let taken = std.mem.replace(mut s.history_ui.press, .None)
+    let .Some(press) = move taken else { return }
+    if std.f32.abs(x - press.x) > CLICK_SLOP || std.f32.abs(y - press.y) > CLICK_SLOP { press.moved = true }
+    let moved = press.moved
+    s.history_ui.press = .Some(move press)
+    if !moved { return }
+    let held = std.mem.replace(mut s.drag, .None)
+    if move held is .HistoryCommits { shas, anchor_index, .. } {
+        if !can_mutate(s) || s.status.is_detached || any_merge(s.commits, shas) { return }
+        let at = landing(s.commits, shas, row)
+        let squash: Option<u64> = if at is .Squash(i) { .Some(i) } else { .None }
+        let gap: Option<u64> = if at is .Gap(i) { .Some(i) } else { .None }
+        s.drag = .HistoryCommits { shas: move shas, anchor_index, pointer_x: x, pointer_y: y, hover_squash_index: squash, hover_reorder_before: gap, hover_branch_target: over_branch_button(s, x, y) }
+    }
+}
+
+priv fn release(mut s: graft.AppState, inside: bool) {
+    let taken = std.mem.replace(mut s.history_ui.press, .None)
+    let held = std.mem.replace(mut s.drag, .None)
+    let .Some(press) = move taken else { return }
+    if !press.moved || (held is .None && inside) {
+        pick(mut s, press.sha, press.additive, press.range)
+        return
+    }
+    if move held is .HistoryCommits { shas, hover_squash_index, hover_reorder_before, hover_branch_target, .. } {
+        if !can_mutate(s) || s.status.is_detached || any_merge(s.commits, shas) { return }
+        if hover_branch_target {
+            s.dialog = .CherryPick { shas: move shas, target_branch: .None }
+        } else if hover_squash_index is .Some(i) {
+            if i < s.commits.len() && !is_merge(s.commits[i]) && !shas.contains(s.commits[i].sha) {
+                let target = s.commits[i].clone()
+                ask_squash(mut s, target, move shas)
+            }
+        } else if hover_reorder_before is .Some(gap) {
+            reorder(mut s, move shas, gap)
+        }
+    }
+}
+
+priv fn ask_squash(mut s: graft.AppState, target: graft.git.Commit, move source_shas: Vec<str>) {
+    s.modal_field_1.set(target.summary)
+    s.modal_textarea.clear()
+    s.dialog = .SquashCommits { target_sha: target.sha.clone(), source_shas: move source_shas }
+}
+
+/// Move `shas` to just above row `gap`. The worker wants them oldest first, and the newest commit
+/// they should follow in time: the nearest unmoved row above the gap, or none for the very top.
+priv fn reorder(mut s: graft.AppState, move shas: Vec<str>, gap: u64) {
+    if !can_move_to(s.commits, shas, gap) { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let before: Option<str> = .None
+    for i in 0..std.num.min(gap, s.commits.len()) { if !shas.contains(s.commits[i].sha) { before = .Some(s.commits[i].sha.clone()) } }
+    shas.reverse()
+    s.send_bg(.ReorderCommits { repo_path: move repo_path, moved_shas: move shas, before_sha: move before })
+}
+
+priv fn pick(mut s: graft.AppState, sha: str, additive: bool, range: bool) {
+    let before = s.selected_commit_shas.clone()
+    s.select_commit(sha, additive, range)
+    if s.selected_commit_shas != before {
+        s.commit_summary_expanded = false
+        s.history_ui.description_y = 0.0
+        s.history_ui.files_y = 0.0
+    }
+    load_outside_commits(mut s)
+}
+
+/// `select_commit` only knows the branch log. When a selected commit is a search or comparison
+/// result instead, collect the selection from every list on hand and ask for its details here.
+priv fn load_outside_commits(mut s: graft.AppState) {
+    if s.fixture_mode { return }
+    let outside = false
+    for sha in s.selected_commit_shas { if s.commit_index(sha) is .None { outside = true } }
+    if !outside { return }
+    let found: Vec<graft.git.Commit> = []
+    collect_selected(s.selected_commit_shas, source(s), mut found)
+    collect_selected(s.selected_commit_shas, s.commits, mut found)
+    if s.compare_data is .Some(d) {
+        collect_selected(s.selected_commit_shas, d.behind, mut found)
+        collect_selected(s.selected_commit_shas, d.ahead, mut found)
+    }
+    if found.len() != s.selected_commit_shas.len() { s.selected_commit_shas = shas_of(found) }
+    if found.is_empty() { return }
+    if s.active_repo_path() is .Some(repo_path) { s.send_bg(.LoadCommitDetails { repo_path: repo_path.clone(), commits: move found }) }
+}
+
+priv fn collect_selected(shas: Vec<str>, from: [graft.git.Commit], mut found: Vec<graft.git.Commit>) {
+    for i in 0..from.len() {
+        let c = from[i]
+        if !shas.contains(c.sha) { continue }
+        let known = found.find_index { f => f.sha == c.sha }
+        if known is .None { found.push(c.clone()) }
+    }
+}
+
+/// The parent `sha` could be fixed up into: only for an unpushed commit right above it in the log.
+priv fn fixup_target(s: graft.AppState, sha: str) -> Option<str> {
+    if !is_branch_log(s) { return .None }
+    let .Some(at) = s.commit_index(sha) else { return .None }
+    let c = s.commits[at]
+    if !c.is_unpushed || c.parent_shas.len() != 1 || at + 1 >= s.commits.len() { return .None }
+    let below = s.commits[at + 1].sha
+    if c.parent_shas[0] == below { .Some(below.clone()) } else { .None }
+}
+
+priv fn open_commit_menu(mut s: graft.AppState, sha: str, x: f32, y: f32) {
+    if s.selected_commit_shas.contains(sha) { load_outside_commits(mut s) } else { pick(mut s, sha, false, false) }
+    s.context_menu = .Some(graft.ContextMenuState { x, y, items: commit_menu(s, sha) })
+}
+
+priv fn commit_menu(s: graft.AppState, sha: str) -> Vec<graft.ContextMenuItem> {
+    let free = can_mutate(s)
+    let editable = free && is_branch_log(s)
+    let head = is_branch_log(s) && !s.commits.is_empty() && s.commits[0].sha == sha && !(s.status.head_sha is .Some(h) && h != sha)
+    let list = if s.commit_index(sha) is .Some(_) { s.commits.view_of() } else { source(s) }
+    let parents: u64 = 0
+    for i in 0..list.len() { if list[i].sha == sha { parents = list[i].parent_shas.len() } }
+    let movable = parents < 2 || head
+    let several = free && s.selected_commit_shas.len() > 1 && selection_contiguous(s)
+    let forge = if s.selected_repo() is .Some(r) { r.host.forge_name() } else { "GitHub" }
+    let on_forge = s.selected_repo() is .Some(r) && r.owner_repo() is .Some(_)
+    let items = [
+        graft.kit.menu_item("Amend commit", "", free && head, .AmendCommit)
+        graft.kit.menu_item("Reword Commit…", "", editable && movable, .RewordCommit(sha.clone()))
+        graft.kit.menu_item("Undo commit", "", free && head && s.commits[0].is_unpushed, .UndoCommit)
+    ]
+    if fixup_target(s, sha) is .Some(target) {
+        items.push(graft.kit.menu_item("Fixup into Previous Commit", "", free, .FixupCommit { source_sha: sha.clone(), target_sha: target.clone() }))
+    }
+    items.push(graft.kit.menu_item("Drop Commit…", "", editable && parents > 0 && movable, .DropCommit(sha.clone()), true))
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Reset to commit (mixed)", "", editable, .ResetCommit(sha.clone(), .Mixed)))
+    items.push(graft.kit.menu_item("Reset to commit (soft)", "", editable, .ResetCommit(sha.clone(), .Soft)))
+    items.push(graft.kit.menu_item("Checkout commit", "", free, .CheckoutCommit(sha.clone())))
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Squash selected commits", "", several, .SquashSelectedCommits))
+    items.push(graft.kit.menu_item("Cherry-pick commit", "", free, .CherryPickCommits(s.selected_commit_shas.clone())))
+    items.push(graft.kit.menu_item("Revert commit", "", free, .RevertCommit(sha.clone())))
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Create branch from commit", "", free, .CreateBranchFromCommit(sha.clone())))
+    items.push(graft.kit.menu_item("Create tag on commit", "", free, .CreateTagOnCommit(sha.clone())))
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Copy SHA", "", true, .CopyCommitSha(sha.clone())))
+    items.push(graft.kit.menu_item("View on $forge", "", on_forge, .ViewCommitOnGitHub(sha.clone())))
+    items
+}

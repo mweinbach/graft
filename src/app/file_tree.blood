@@ -1,0 +1,120 @@
+/// Changed files as a collapsible tree, shared by the Changes and History lists.
+namespace graft
+
+/// One visible line of the tree. Indices point into the file list it was built from.
+@derive(Eq, Show)
+pub enum TreeRow {
+    /// `key` is the folder's full path; chains of single folders share one row.
+    Folder { key: str, display: str, depth: u64, collapsed: bool, files: Vec<u64> }
+    File { index: u64, name: str, depth: u64 }
+}
+
+struct TreeItem {
+    parts: Vec<str>
+    index: u64
+}
+
+/// The rows for the files `visible` picks from `files`, folders before files, by name.
+pub fn tree_rows(files: [graft.git.FileChange], visible: [u64], collapsed: Set<str>) -> Vec<TreeRow> {
+    let items: Vec<TreeItem> = []
+    let seen: Set<u64> = []
+    for k in 0..visible.len() {
+        let index = visible[k]
+        if index >= files.len() || !seen.insert(index) { continue }
+        let path = files[index].path
+        let parts: Vec<str> = []
+        for p in path.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+        if parts.is_empty() {
+            parts.push(path.clone())
+        } else if path.ends_with("/") {
+            let last = parts.len() - 1
+            parts[last] = "${parts[last]}/"
+        }
+        items.push(TreeItem { parts: move parts, index })
+    }
+    let out: Vec<TreeRow> = []
+    let all: Vec<u64> = []
+    for i in 0..items.len() { all.push(i) }
+    add_level(items, all, 0, "", 0, collapsed, mut out)
+    out
+}
+
+/// Add the rows for `group`, whose items all share their first `level` parts (joined: `prefix`).
+fn add_level(items: [TreeItem], group: [u64], level: u64, prefix: str, depth: u64, collapsed: Set<str>, mut out: Vec<TreeRow>) {
+    let dirs: Map<str, Vec<u64>> = []
+    let leaves: Vec<u64> = []
+    for k in 0..group.len() {
+        let i = group[k]
+        if items[i].parts.len() == level + 1 {
+            leaves.push(i)
+        } else {
+            let name = items[i].parts[level].clone()
+            let into = dirs.remove(name) ?? []
+            into.push(i)
+            dirs.insert(move name, move into)
+        }
+    }
+    let names: Vec<str> = []
+    for k in 0..dirs.keys_view().len() { names.push(dirs.keys_view()[k].clone()) }
+    names.sort_by { a, b => by_name(a, b) }
+    for name in names {
+        let members = dirs.lookup(name) ?? []
+        let key = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        let display = name.clone()
+        let at = level + 1
+        while !collapsed.contains(key) {
+            let next = only_folder(items, members, at)
+            if next.is_empty() { break }
+            display = "$display/$next"
+            key = "$key/$next"
+            at += 1
+        }
+        let under: Vec<u64> = []
+        for k in 0..members.len() { under.push(items[members[k]].index) }
+        under.sort()
+        let shut = collapsed.contains(key)
+        out.push(.Folder { key: key.clone(), display: move display, depth, collapsed: shut, files: move under })
+        if !shut { add_level(items, members, at, key, depth + 1, collapsed, mut out) }
+    }
+    leaves.sort_by { a, b => by_name(items[a].parts[level], items[b].parts[level]) }
+    for i in leaves { out.push(.File { index: items[i].index, name: items[i].parts[level].clone(), depth }) }
+}
+
+/// The one folder every member goes on into, or "" when they part or end here.
+fn only_folder(items: [TreeItem], members: [u64], level: u64) -> str {
+    let first = items[members[0]].parts[level]
+    for k in 0..members.len() {
+        let parts = items[members[k]].parts
+        if parts.len() <= level + 1 || parts[level] != first { return "" }
+    }
+    first.clone()
+}
+
+/// Case-insensitive order, with case deciding ties.
+fn by_name(a: str, b: str) -> Ordering {
+    let c = graft.git.lower(a).cmp(graft.git.lower(b))
+    if c == .Equal { a.cmp(b) } else { c }
+}
+
+test "folders come first and single chains share a row" {
+    let files: Vec<graft.git.FileChange> = []
+    for p in ["src/ui/kit/a.rs", "src/ui/kit/B.rs", "README.md", "docs/"] { files.push(graft.git.FileChange { path: p.clone(), ..graft.git.FileChange {} }) }
+    let rows = tree_rows(files, [0, 1, 2, 3, 0], [])
+    assert(rows.len() == 5)
+    assert(rows[0] == .Folder { key: "src/ui/kit", display: "src/ui/kit", depth: 0, collapsed: false, files: [0, 1] })
+    assert(rows[1] == .File { index: 0, name: "a.rs", depth: 1 })
+    assert(rows[2] == .File { index: 1, name: "B.rs", depth: 1 })
+    assert(rows[3] == .File { index: 3, name: "docs/", depth: 0 })
+    assert(rows[4] == .File { index: 2, name: "README.md", depth: 0 })
+}
+
+test "a collapsed folder keeps its row and hides its files" {
+    let files: Vec<graft.git.FileChange> = []
+    let shut: Set<str> = []
+    let _ = shut.insert("a/b")
+    for p in ["a/b/x", "a/b/y", "a/c/z"] { files.push(graft.git.FileChange { path: p.clone(), ..graft.git.FileChange {} }) }
+    let rows = tree_rows(files, [0, 1, 2], shut)
+    assert(rows.len() == 4)
+    assert(rows[1] == .Folder { key: "a/b", display: "b", depth: 1, collapsed: true, files: [0, 1] })
+    assert(rows[2] == .Folder { key: "a/c", display: "c", depth: 1, collapsed: false, files: [2] })
+}

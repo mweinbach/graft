@@ -1,0 +1,164 @@
+namespace graft.git
+
+fn accepts(name: str) -> bool { (try validate_ref_name(name)).is_ok() }
+
+test "ref names that git allows pass, and flags or bad syntax are refused" {
+    for name in ["main", "feat/foo-bar_1", "v1.0.0", "HEAD", "0123456789abcdef0123456789abcdef01234567", "origin/main", "feat/a.b-c_1"] {
+        assert accepts(name)
+    }
+    for name in [
+        "", "   ", "-b", "--upload-pack=x", "a..b", "a@{0}", "a//b", ".hidden", "foo.lock", "foo/", "a:b", "a~1", "a^2", "@", "a\0b"
+        "a/.hidden/b", "a/foo.lock/b", "refs/.foo", "has space", "a\tb", "a/b.lock/c"
+    ] {
+        assert !accepts(name)
+    }
+}
+
+fn hub(owner: str, name: str, enterprise: Option<str>) -> RepoHost { .GitHub { owner: owner.clone(), name: name.clone(), enterprise_host: enterprise.clone() } }
+
+test "remote addresses give their host, owner and name" {
+    for url in ["https://github.com/o/r.git", "ssh://git@github.com/o/r.git", "git@github.com:o/r.git", "HTTPS://github.com/o/r.git"] {
+        assert parse_github_remote(url) == hub("o", "r", .None)
+    }
+    assert parse_github_remote("http://ghe.local/o/r") == hub("o", "r", .Some("ghe.local"))
+    assert parse_github_remote("https://[::1]:8443/o/r.git") == hub("o", "r", .Some("[::1]"))
+    for url in ["file:///tmp/some/local/repo", "/local/path/repo", "https://example.com/a/b/c", "file:///tmp/a@b:o/r", "https://[::1]bad/o/r.git", ""] {
+        assert parse_github_remote(url) == .Other
+    }
+}
+
+test "Origin remotes are told apart from GitHub ones" {
+    for host in ["origin.cursor.com", "ORIGIN.CURSOR.COM", "origin-staging.cursor.com", "origin-test.cursor.com", "us.origin.cursor.com", "eu.origin-test.cursor.com"] {
+        assert is_origin_host(host)
+    }
+    for host in ["github.com", "cursor.com", "notorigin.cursor.com", "origin.cursor.com.evil.example"] { assert !is_origin_host(host) }
+    for url in [
+        "https://origin.cursor.com/acme/widget.git"
+        "https://origin.cursor.com/git/acme/widget.git"
+        "https://origin.cursor.com/acme/widget.git/local"
+        "https://origin.cursor.com/git/acme/widget.git/local/"
+        "git@origin.cursor.com:acme/widget.git"
+        "ssh://git@ORIGIN.cursor.com/acme/widget.git"
+    ] {
+        assert parse_github_remote(url) == .Origin { owner: "acme", name: "widget", host: "origin.cursor.com" }
+    }
+}
+
+test "progress lines give a title and a fraction" {
+    let .Some(half) = parse_git_progress_line("Receiving objects:  45% (12/27)") else { assert false; return }
+    assert half.title == "Receiving objects"
+    let .Some(f) = half.fraction else { assert false; return }
+    assert f > 0.4499 && f < 0.4501
+    let .Some(done) = parse_git_progress_line("remote: Compressing objects: 100% (10/10), done.") else { assert false; return }
+    assert done.title == "Compressing objects" && done.fraction == .Some(1.0)
+    for line in ["Enumerating objects: 42", "Receiving objects: 250% (25/10)", "Receiving objects: 101% (101/100)"] {
+        let .Some(p) = parse_git_progress_line(line) else { assert false; return }
+        assert p.fraction is .None
+    }
+    for line in ["plain message", ": 50%", "Receiving objects: -5% (1/10)", ""] { assert parse_git_progress_line(line) is .None }
+}
+
+test "secrets are scrubbed from text and prose is left alone" {
+    for pair in [
+        ("https://alice:s3cr3t@github.com/org/repo.git", "https://<redacted>@github.com/org/repo.git")
+        ("http://token@example.com/org/repo.git", "http://<redacted>@example.com/org/repo.git")
+        ("ssh://git@example.com/org/repo.git", "ssh://<redacted>@example.com/org/repo.git")
+        ("Authorization: Basic dXNlcjpwYXNz", "Authorization: <redacted>")
+        ("Authorization: Bearer tok_header_123\ndone", "Authorization: <redacted>\ndone")
+        ("rejected Bearer tok_inline_456; retry", "rejected Bearer <redacted>; retry")
+        ("https://example.com/api?token=sec1&access_token=sec2&keep=1", "https://example.com/api?token=<redacted>&access_token=<redacted>&keep=1")
+        ("auth: Basic dXNlcjpwYXNz retry", "auth: Basic <redacted> retry")
+        ("tokens ghp_1234567890abcd and oit_abcdefghijkl", "tokens <redacted> and <redacted>")
+        ("café https://ü:é@host/x", "café https://<redacted>@host/x")
+        ("plain git output without secrets", "plain git output without secrets")
+        ("basic git usage", "basic git usage")
+        ("basic authentication failed", "basic authentication failed")
+        ("Basic validation", "Basic validation")
+    ] {
+        assert redact_text(pair.0) == pair.1
+    }
+}
+
+test "secret arguments and the values after them are hidden" {
+    assert redact_args(["-c", "http.extraHeader", "Authorization: Basic xyz", "fetch"]) == ["-c", "<redacted>", "<redacted>", "fetch"]
+    assert redact_args(["fetch", "--token", "ghp_secret123", "origin"]) == ["fetch", "<redacted>", "<redacted>", "origin"]
+    assert redact_args(["config", "--global", "--", "github.token", "ghp_secretvalue123"]) == ["config", "--global", "--", "<redacted>", "<redacted>"]
+    assert redact_args(["config", "--local", "http.extraHeader", "Authorization: Bearer secret"]) == ["config", "--local", "<redacted>", "<redacted>"]
+    assert redact_args(["config", "--get", "--", "user.name"]) == ["config", "--get", "--", "user.name"]
+}
+
+test "authentication errors name the host" {
+    assert auth_host("fatal: Authentication failed for 'https://user@github.com:443/o/r.git/'") == "github.com"
+    assert auth_host("git@[::1]:o/r: denied") == "[::1]"
+    assert auth_host("fatal: no idea") == "remote"
+}
+
+test "a command is logged without its secrets, and lookups are not logged" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("log")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let _ = run_git(mut g, r.path, ["-c", "http.extraheader=Authorization: Bearer super-secret-98765", "config", "--local", "graft.marker", "1"], DEFAULT_TIMEOUT)?
+        assert get_config(mut g, .Some(r.path.clone()), "graft.marker") == .Some("1")
+        unset_config(mut g, .Some(r.path.clone()), "graft.marker")?
+        assert get_config(mut g, .Some(r.path.clone()), "graft.marker") is .None
+        let logs = g.take_logs()
+        assert logs[0].command == "git -c <redacted> config --local graft.marker 1"
+        assert logs[0].repo_name.contains("graft-log-")
+        assert logs[0].timestamp_epoch > 1700000000
+        assert logs[1].command.contains("--unset-all")
+        assert logs.len() == 3 && logs[2].exit_code == 1
+        assert g.logs.is_empty()
+    }
+}
+
+test "only a push reads 'rejected' as needing a pull" {
+    let output = GitOutput { stderr: "error: patch failed\nRejected hunk #1.", exit_code: 1 }
+    assert classify_failure(["apply", "--reject"], output) is .CommandFailed { .. }
+    assert classify_failure(["push"], output) is .PushRejectedNeedsPull { .. }
+    let login = GitOutput { stderr: "fatal: could not read Username for 'https://github.com': terminal prompts disabled", exit_code: 128 }
+    assert classify_failure(["fetch"], login) == .AuthRequired { host: "github.com" }
+}
+
+test "output is capped, piped in, and streamed line by line" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("exec")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("big.txt", std.text.repeat("a", 4096), "add big")?
+        let big = run_git_bounded(mut g, r.path, ["cat-file", "blob", "HEAD:big.txt"], DEFAULT_TIMEOUT, 64)?
+        assert big.truncated && big.output.stdout.len() == 64 && big.output.exit_code == 0
+        let whole = run_git_bounded(mut g, r.path, ["cat-file", "blob", "HEAD:big.txt"], DEFAULT_TIMEOUT, 8192)?
+        assert !whole.truncated && whole.output.stdout.len() == 4096
+
+        // Larger than a pipe both ways, so a runner that wrote everything before reading would hang.
+        let payload = std.bytes.of_str(std.text.repeat("0123456789abcdef\n", 40000))
+        let hashed = run_git_stdin(mut g, r.path, ["hash-object", "-w", "--stdin"], .Some(payload.clone()), [], DEFAULT_TIMEOUT)?
+        let back = run_git(mut g, r.path, ["cat-file", "blob", hashed.text().trim()], DEFAULT_TIMEOUT)?
+        assert back.stdout.len() == 680000
+        let echoed = run_git_stdin(mut g, r.path, ["stripspace"], .Some(payload), [], DEFAULT_TIMEOUT)?
+        assert echoed.stdout.len() == 680000
+
+        let env = run_git_stdin(mut g, r.path, ["var", "GIT_AUTHOR_IDENT"], .None, ["GIT_AUTHOR_NAME=Someone Else"], DEFAULT_TIMEOUT)?
+        assert env.text().starts_with("Someone Else <")
+
+        let titles = ""
+        let target = "${r.path}/copy"
+        let _ = run_git_with_progress(mut g, .None, ["clone", "--progress", "--no-local", r.path.clone(), target.clone()], [], DEFAULT_TIMEOUT) { p => titles.push("${p.title};") }?
+        assert titles.contains("Receiving objects")
+        assert std.sys.Fs.exists("$target/big.txt")?
+    }
+}
+
+test "a command that runs too long is stopped" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("slow")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let slow: Vec<str> = ["-c", "alias.nap=!sleep 20", "nap"]
+        let started = std.sys.Clock.now()
+        assert (try run_git_allow_fail(mut g, r.path, slow, 1)) is .Err(.Timeout { secs: 1, .. })
+        assert (try run_git_stdin_allow_fail(mut g, r.path, slow, .None, [], 1)) is .Err(.Timeout { secs: 1, .. })
+        assert std.sys.Clock.now() - started < 8000000000
+    }
+}

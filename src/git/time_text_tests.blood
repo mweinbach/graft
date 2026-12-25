@@ -1,0 +1,28 @@
+namespace graft.git
+
+/// 2026-12-01 14:30:05 UTC.
+const NOW: i64 = 1796135405
+
+test "times read as how long ago they were" {
+    let ages: Vec<(i64, str)> = [
+        (-50, "just now"), (59, "just now"), (60, "1 minute ago"), (3599, "59 minutes ago"), (3600, "1 hour ago"), (86399, "23 hours ago")
+        (86400, "yesterday"), (172799, "yesterday"), (172800, "2 days ago"), (604799, "6 days ago"), (604800, "1 week ago"), (2419199, "3 weeks ago")
+        (2419200, "Nov 3, 2026")
+    ]
+    for age in ages { assert format_timestamp(NOW - age.0, false, NOW) == age.1 }
+}
+
+test "exact times are in the reader's time zone" {
+    assert format_timestamp(NOW, true, NOW) == "Dec 1, 2026 14:30"
+    assert format_timestamp(NOW, true, NOW, -18000) == "Dec 1, 2026 09:30"
+    assert format_timestamp(NOW, true, NOW, 36000) == "Dec 2, 2026 00:30"
+    assert format_timestamp(0, true, NOW, -3600) == "Dec 31, 1969 23:00"
+    assert format_timestamp(-1, false, NOW) == "Dec 31, 1969"
+    assert format_timestamp(20000000000, true, NOW) == "Oct 11, 2603 11:33"
+    assert format_timestamp(-60000000000, true, NOW) == "Sep 3, 0068 13:20"
+}
+
+test "times no calendar holds are empty" {
+    assert format_timestamp(std.i64.MAX, false, NOW) == "" && format_timestamp(std.i64.MIN, true, NOW) == ""
+    assert format_timestamp(253402207201, true, NOW) == "" && format_timestamp(253402207200, true, NOW, 50400) != ""
+}

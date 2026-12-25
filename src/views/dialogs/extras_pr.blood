@@ -1,0 +1,259 @@
+/// The dialog that opens a pull request on GitHub or Origin.
+namespace graft.dialogs.extras
+
+const PR_W: f32 = 560.0
+
+/// What has been picked in the pull request dialog.
+struct PrChoice {
+    draft: bool
+    base: str
+    /// Index into the stored accounts; one that doesn't fit the repository is ignored.
+    account_idx: u64
+    stack_on: Option<u64>
+}
+
+fn PrChoice.dialog(c: PrChoice) -> graft.Msg {
+    .OpenDialog(.CreatePullRequest { draft: c.draft, base_branch: c.base.clone(), account_idx: c.account_idx, stack_on: c.stack_on })
+}
+
+/// The checked-out branch, which the pull request is for.
+fn head_branch(s: graft.AppState) -> Option<str> {
+    if s.status.is_detached { .None } else { s.status.current_branch.clone() }
+}
+
+fn can_push(s: graft.AppState) -> bool {
+    head_branch(s) is .Some(_) && !s.status.is_unborn && graft.dialogs.branch.can_mutate(s) && s.selected_repo() is .Some(r) && r.remote_url is .Some(_)
+}
+
+fn account_fits(a: graft.git.GitAccount, host: graft.git.RepoHost) -> bool {
+    let wanted = match host {
+        .Origin { host: name, .. } => { if !a.is_origin() { return false }; name.clone() }
+        .GitHub { enterprise_host: .Some(name), .. } => { if a.is_origin() || !a.is_enterprise { return false }; name.clone() }
+        .GitHub { .. } => return !a.is_origin() && !a.is_enterprise
+        .Other => return false
+    }
+    let target = graft.extract_host(wanted)
+    target is .Some(_) && graft.extract_host(a.endpoint) == target
+}
+
+/// Indices of the stored accounts that can open pull requests on the repository's host.
+fn fitting_accounts(s: graft.AppState) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let .Some(repo) = s.selected_repo() else { return found }
+    for i in 0..s.store.accounts.len() { if account_fits(s.store.accounts[i], repo.host) { found.push(i) } }
+    found
+}
+
+/// The account to use: the picked one if it fits, else the repository's own, else the first that fits.
+fn chosen_account(s: graft.AppState, fitting: Vec<u64>, picked: u64) -> Option<u64> {
+    if fitting.contains(picked) { return .Some(picked) }
+    if s.account_for_selected_repo() is .Some(own) { for i in fitting { if s.store.accounts[i].id == own.id { return .Some(i) } } }
+    fitting.get_cloned(0)
+}
+
+/// The command that opens the pull request, or `.None` while something is missing.
+fn pull_request(s: graft.AppState, c: PrChoice) -> Option<graft.BgCommand> {
+    let title = s.modal_field_1.value.trim().clone()
+    let .Some(head) = head_branch(s) else { return .None }
+    if title.is_empty() || c.base.is_empty() || head == c.base || s.status.is_unborn || !graft.dialogs.branch.can_mutate(s) { return .None }
+    let .Some(repo) = s.selected_repo() else { return .None }
+    let .Some(target) = repo.owner_repo() else { return .None }
+    let .Some(account) = chosen_account(s, fitting_accounts(s), c.account_idx) else { return .None }
+    .Some(.CreatePullRequest {
+        account: s.store.accounts[account].clone()
+        owner: target.owner.clone()
+        repo: target.name.clone()
+        opts: graft.git.CreatePrOptions {
+            title: move title
+            body: s.modal_textarea.text.trim().clone()
+            head: move head
+            base: c.base.clone()
+            draft: c.draft
+            stack_on: if repo.is_origin() { c.stack_on } else { .None }
+        }
+    })
+}
+
+/// Up to eight branches to merge into: local ones, or the remote's when there are none.
+fn base_branches(s: graft.AppState) -> Vec<str> {
+    let head = head_branch(s) ?? ""
+    let names: Vec<str> = []
+    for b in s.branches { if b.kind == .Local && b.name != head && !names.contains(b.name) { names.push(b.name.clone()) } }
+    if names.is_empty() {
+        for b in s.branches {
+            if b.kind != .Remote { continue }
+            let name = if graft.git.find_at(b.name, "/", 0) is .Some(slash) { b.name[slash + 1..b.name.len()].clone() } else { b.name.clone() }
+            if !name.is_empty() && name != "HEAD" && name != head && !names.contains(name) { names.push(move name) }
+        }
+    }
+    let defaults: Vec<str> = []
+    for b in s.branches { if b.is_default { defaults.push(b.name.clone()) } }
+    names.sort_by { a, b =>
+        let first = defaults.contains(a)
+        if first == defaults.contains(b) { a.cmp(b) } else if first { .Less } else { .Greater }
+    }
+    names.slice(0, std.num.min(names.len(), 8))
+}
+
+/// The site the signed-in account must be on.
+fn account_site(repo: graft.git.Repository) -> str {
+    match repo.host {
+        .GitHub { enterprise_host: .Some(host), .. } => "GitHub Enterprise ($host)"
+        .Origin { host, .. } => if graft.git.lower(host) == "origin.cursor.com" { "Origin" } else { "Origin ($host)" }
+        _ => repo.host.forge_name()
+    }
+}
+
+fn create_pull_request(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, chosen: PrChoice) {
+    let head = head_branch(s)
+    let accounts = fitting_accounts(s)
+    let c = PrChoice { account_idx: chosen_account(s, accounts, chosen.account_idx) ?? 0, ..chosen.clone() }
+    let room = graft.shell.dialog_w(v, PR_W) - 40.0
+    graft.shell.dialog(mut v, t, "Create Pull Request", PR_W, { mut v =>
+        let detached = if s.status.is_detached { "detached HEAD" } else { "no branch" }
+        route(mut v, t, head.clone() ?? detached, c.base, room)
+        if head is .None {
+            notice(mut v, t, "no-head", if s.status.is_detached { "HEAD is detached. Check out or create a branch before creating a pull request." } else { "No branch is checked out. Check out a branch before creating a pull request." }, 8.0) { mut _v => {} }
+        } else if head == .Some(c.base.trim().clone()) {
+            graft.kit.hint(mut v, t, "same", "Choose a different base branch — head and base cannot be the same.")
+        }
+        if s.selected_repo() is .Some(repo) && repo.is_origin_inbound_mirror() {
+            notice(mut v, t, "mirror", "This Origin repository mirrors GitHub — GitHub stays the source of truth for pull requests.", 8.0) { mut _v => {} }
+        }
+        base_picker(s, t, mut v, c, room)
+        stack_picker(s, t, mut v, c, room)
+        account_picker(s, t, mut v, c, accounts, room)
+        if head is .Some(_) && (s.status.upstream is .None || s.status.ahead_behind.ahead > 0) {
+            let forge = if s.selected_repo() is .Some(repo) { repo.host.forge_name() } else { "GitHub" }
+            notice(mut v, t, "push", "Push your branch first so $forge has the latest commits.", 10.0) { mut v =>
+                graft.kit.button(mut v, t, "push-now", "Push now", .Secondary, can_push(s), .ExtraDialog(.PushNow))
+            }
+        }
+        graft.dialogs.branch.named_field(mut v, t, "title", "Title", "Pull request title", s.modal_field_1, .Modal1)
+        graft.dialogs.branch.area_field(mut v, t, "Description", "Describe your changes…", s.modal_textarea, PR_W, 120.0)
+        graft.kit.checkbox_row(mut v, t, "draft", "Create as draft pull request", c.draft, PrChoice { draft: !c.draft, ..c.clone() }.dialog())
+    }, { mut v =>
+        confirm(mut v, t, if c.draft { "Create Draft PR" } else { "Create Pull Request" }, .Primary, command(s) is .Some(_))
+    })
+}
+
+/// The "head → base" line, on two lines when the names are long.
+fn route(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, head: str, base: str, room: f32) {
+    let font = graft.theme.mono_sm()
+    let widths: Vec<f32> = [14.0, std.f32.ceil(v.measure_text(head, font)) + 12.0, std.f32.ceil(v.measure_text("→", graft.theme.ui_semibold())), std.f32.ceil(v.measure_text(base, font)) + 12.0]
+    let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), border: .Some(t.border_muted), border_w: 1.0, radius: graft.theme.RADIUS })
+    v.col("route", ui.Box { style, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        flow(mut v, "parts", widths, 8.0, 20.0, room - 20.0) { mut v, i, w =>
+            if i == 0 {
+                graft.kit.icon(mut v, "glyph", graft.icons.GIT_PULL_REQUEST, 14.0, t.accent)
+            } else if i == 2 {
+                graft.kit.line_w(mut v, "arrow", "→", graft.kit.pt(w), graft.theme.ui_semibold(), t.text_muted)
+            } else {
+                graft.kit.pill(mut v, "branch-$i", if i == 1 { head } else { base }, graft.kit.pt(w), 20.0, ui.Style { font, color: .Some(t.text), bg: .Some(t.badge_bg), radius: graft.theme.RADIUS_SM, pad: ui.Insets.xy(6.0, 0.0) })
+            }
+        }
+    }
+}
+
+/// A warning across the dialog, with `trailing` to the right of its text.
+fn notice(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, message: str, gap: f32, trailing: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(t.warning_bg), border: .Some(t.warning_border), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+    v.row(key, ui.Box { style, h: .Hug, gap, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.icons.ALERT, 14.0, t.warning)
+        graft.kit.para(mut v, "text", message, graft.theme.sm(), t.text)
+        trailing(mut v)
+    }
+}
+
+fn base_picker(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: PrChoice, room: f32) {
+    let names = base_branches(s)
+    if names.is_empty() { return }
+    chips(mut v, t, "base", "Base branch", names, 4.0, room, { i => names[i] == c.base }, { _i => true }) { i => PrChoice { base: names[i].clone(), ..c.clone() }.dialog() }
+}
+
+fn stack_picker(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: PrChoice, room: f32) {
+    if s.pull_requests.is_empty() || !(s.selected_repo() is .Some(repo) && repo.is_origin()) { return }
+    let labels: Vec<str> = ["None"]
+    let parents: Vec<Option<u64>> = [.None]
+    for pr in s.pull_requests {
+        if labels.len() > 12 { break }
+        labels.push("#${pr.number}")
+        parents.push(.Some(pr.number))
+    }
+    chips(mut v, t, "stack", "Stack on PR (optional)", labels, 4.0, room, { i => parents[i] == c.stack_on }, { i => i > 0 }) { i => PrChoice { stack_on: parents[i], ..c.clone() }.dialog() }
+}
+
+/// Which account opens the pull request, or what is missing to have one.
+fn account_picker(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: PrChoice, accounts: Vec<u64>, room: f32) {
+    let has_target = s.selected_repo() is .Some(repo) && repo.owner_repo() is .Some(_)
+    if !has_target {
+        graft.kit.hint(mut v, t, "no-remote", "This repository has no GitHub or Origin remote.")
+        return
+    }
+    if accounts.is_empty() {
+        let site = if s.selected_repo() is .Some(repo) { account_site(repo) } else { "GitHub" }
+        notice(mut v, t, "sign-in", "Sign in to a matching $site account in Preferences to create a pull request.", 8.0) { mut _v => {} }
+        return
+    }
+    if accounts.len() < 2 { return }
+    let labels: Vec<str> = []
+    for i in accounts { labels.push("@${s.store.accounts[i].login} (${s.store.accounts[i].provider_label()})") }
+    chips(mut v, t, "account", "Account", labels, 6.0, room, { i => accounts[i] == c.account_idx }, { _i => false }) { i => PrChoice { account_idx: accounts[i], ..c.clone() }.dialog() }
+}
+
+/// A labelled row of choices that wraps to more lines when it is full.
+fn chips(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, labels: Vec<str>, gap: f32, room: f32, is_on: |u64| -> bool, is_mono: |u64| -> bool, pick: |u64| -> graft.Msg) {
+    let fonts: Vec<ui.Font> = []
+    let widths: Vec<f32> = []
+    for i in 0..labels.len() {
+        let font = if is_mono(i) { graft.theme.mono_sm() } else if is_on(i) { graft.theme.sm_semibold() } else { graft.theme.sm_medium() }
+        widths.push(std.f32.ceil(v.measure_text(labels[i], font)) + 16.0)
+        fonts.push(font)
+    }
+    graft.kit.form_field(mut v, t, key, label) { mut v =>
+        flow(mut v, "chips", widths, gap, 22.0, room) { mut v, i, w =>
+            let on = is_on(i)
+            graft.kit.pill(mut v, "chip-$i", labels[i], graft.kit.pt(w), 22.0, ui.Style {
+                font: fonts[i]
+                color: .Some(if on { t.text } else { t.text_secondary })
+                bg: .Some(if on { t.box_selected_bg } else { t.box_alt_bg })
+                hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg })
+                border: .Some(if on { t.accent } else { t.border_muted })
+                border_w: 1.0
+                radius: graft.theme.RADIUS_SM
+                pad: ui.Insets.xy(8.0, 0.0)
+            })
+            v.on_click(pick(i))
+            v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), labels[i])
+        }
+    }
+}
+
+/// The index of the first item on each line when `widths` are set `gap` apart in `room` points.
+fn flow_lines(widths: Vec<f32>, gap: f32, room: f32) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        let w = std.num.min(widths[i], room)
+        if i == 0 || used + gap + w > room {
+            starts.push(i)
+            used = w
+        } else {
+            used += gap + w
+        }
+    }
+    starts
+}
+
+/// Items `h` points tall and `widths` wide, on as many lines as they need. `item` gets its index and width.
+fn flow(mut v: ui.View<graft.Msg>, key: str, widths: Vec<f32>, gap: f32, h: f32, room: f32, item: |mut ui.View<graft.Msg>, u64, f32| -> ()) {
+    let starts = flow_lines(widths, gap, room)
+    v.col(key, ui.Box { h: .Hug, gap }) { mut v =>
+        for n in 0..starts.len() {
+            let end = if n + 1 < starts.len() { starts[n + 1] } else { widths.len() }
+            v.row_ix(n, ui.Box { h: graft.kit.pt(h), gap, align: .Center }) { mut v =>
+                for i in starts[n]..end { item(mut v, i, std.num.min(widths[i], room)) }
+            }
+        }
+    }
+}

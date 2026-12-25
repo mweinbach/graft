@@ -1,0 +1,227 @@
+/// The branch, merge and worktree dialogs.
+namespace graft.dialogs.branch
+
+/// What a branch name field's text turns into: the name Git will get, or why it can't have it.
+fn name_result(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, name: str) {
+    let error = branch_error(s, name)
+    if error.is_empty() { graft.kit.line(mut v, "result", name, graft.theme.mono_sm(), t.text_secondary) } else { error_line(mut v, t, "result", error) }
+}
+
+fn create_branch(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, from_commit: Option<str>, use_default_branch: bool) {
+    graft.shell.dialog(mut v, t, "Create a branch", 500.0, { mut v =>
+        named_field(mut v, t, "name", "Name", "branch-name", s.modal_field_1, .Modal1, true)
+        if !s.modal_field_1.value.trim().is_empty() { name_result(s, t, mut v, graft.git.sanitize_branch_name(s.modal_field_1.value)) }
+        graft.kit.line(mut v, "from", "Branch from", graft.theme.ui_semibold(), t.text)
+        if from_commit is .Some(sha) {
+            chip_row(mut v, t, "commit", graft.icons.GIT_COMMIT, graft.shell.commit_label(s, sha), graft.theme.ui_font())
+        } else {
+            graft.kit.radio_row(mut v, t, "default", "${default_branch(s)} (default)", "", use_default_branch, .OpenDialog(.CreateBranch { from_commit: .None, use_default_branch: true }))
+            graft.kit.radio_row(mut v, t, "current", "${s.current_branch_name()} (current)", "", !use_default_branch, .OpenDialog(.CreateBranch { from_commit: .None, use_default_branch: false }))
+        }
+    }, { mut v =>
+        confirm(mut v, t, "Create Branch", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn rename_branch(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, old_name: str) {
+    graft.shell.dialog(mut v, t, "Rename branch", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Rename this branch in your local repository.")
+        named_field(mut v, t, "name", "Name", old_name, s.modal_field_1, .Modal1, true)
+        let new_name = graft.git.sanitize_branch_name(s.modal_field_1.value)
+        if !s.modal_field_1.value.trim().is_empty() && new_name != old_name { name_result(s, t, mut v, new_name) }
+    }, { mut v =>
+        confirm(mut v, t, "Rename Branch", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn delete_branch(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, branch_name: str, delete_remote: bool, force: bool) {
+    graft.shell.dialog(mut v, t, "Delete branch", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "The branch $branch_name will be deleted.")
+        if upstream_remote(s, branch_name) is .Some(remote) {
+            graft.kit.checkbox_row(mut v, t, "remote", "Delete this branch from $remote as well", delete_remote, .OpenDialog(.DeleteBranch { branch_name: branch_name.clone(), delete_remote: !delete_remote, force }))
+        }
+        graft.kit.checkbox_row(mut v, t, "force", "Force delete (even if unmerged commits would be lost)", force, .OpenDialog(.DeleteBranch { branch_name: branch_name.clone(), delete_remote, force: !force }))
+        if force { error_line(mut v, t, "warning", "Unmerged commits on this branch may become unreachable.") }
+    }, { mut v =>
+        confirm(mut v, t, "Delete Branch", .Danger, command(s) is .Some(_))
+    })
+}
+
+fn merge_or_rebase(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, mode: graft.MergeDialogMode, selected_branch: Option<str>) {
+    let current = s.current_branch_name()
+    let title = match mode {
+        .Merge => "Merge into $current"
+        .SquashAndMerge => "Squash and merge into $current"
+        .Rebase => "Rebase $current"
+    }
+    graft.shell.dialog(mut v, t, title, 520.0, { mut v =>
+        graft.shell.subtitle(mut v, t, match mode {
+            .Merge => "Merge a branch into $current."
+            .SquashAndMerge => "Squash a branch's commits into a single commit on $current."
+            .Rebase => "Rebase $current onto another branch."
+        })
+        let well = graft.kit.fill(mut v, t.box_alt_bg, graft.theme.RADIUS_SM)
+        v.row("modes", ui.Box { style: well, w: .Hug, h: .Hug, gap: 2.0, pad: ui.Insets.all(2.0) }) { mut v =>
+            mode_tab(mut v, t, "merge", "Merge", .Merge, mode)
+            mode_tab(mut v, t, "squash", "Squash", .SquashAndMerge, mode)
+            mode_tab(mut v, t, "rebase", "Rebase", .Rebase, mode)
+        }
+        graft.kit.search(mut v, t, "filter", "Filter branches", s.merge_filter, .MergeFilter, .None)
+        mergeable_branches(s, t, mut v, current, selected_branch)
+        if s.merge_preview is .Some(preview) && selected_branch is .Some(name) && preview.source_branch == name { preview_banner(mut v, t, preview, mode) }
+    }, { mut v =>
+        confirm(mut v, t, match mode { .Merge => "Merge", .SquashAndMerge => "Squash and Merge", .Rebase => "Rebase" }, .Primary, command(s) is .Some(_))
+    })
+}
+
+fn mode_tab(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, target: graft.MergeDialogMode, mode: graft.MergeDialogMode) {
+    let on = mode == target
+    graft.kit.pill(mut v, key, label, .Hug, 26.0, ui.Style {
+        font: if on { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }
+        color: .Some(t.text)
+        bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg })
+        radius: graft.theme.RADIUS_SM
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.on_click(.BranchDialog(.SetMergeMode(target)))
+    v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+}
+
+/// The branches that can be merged into `current` and match the filter, local ones first.
+fn merge_candidates(s: graft.AppState, current: str) -> Vec<u64> {
+    let filter = graft.git.lower(s.merge_filter.value.trim())
+    let local: Vec<u64> = []
+    let remote: Vec<u64> = []
+    for i in 0..s.branches.len() {
+        let b = s.branches[i]
+        if b.name == current || b.name == "HEAD" || b.name.ends_with("/HEAD") { continue }
+        if !filter.is_empty() && !graft.git.lower(b.name).contains(filter) { continue }
+        if b.kind == .Remote { remote.push(i) } else { local.push(i) }
+    }
+    for i in remote { local.push(i) }
+    local
+}
+
+fn mergeable_branches(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, current: str, selected: Option<str>) {
+    let found = merge_candidates(s, current)
+    let list = BoxedList { row_h: 30.0, gap: 1.0, pad: 4.0, bg: t.box_bg, border: .Some(t.border) }
+    if found.is_empty() {
+        let style = v.style(ui.Style { bg: .Some(t.box_bg), radius: graft.theme.RADIUS_SM, border: .Some(t.border), border_w: 1.0 })
+        v.col("branches", ui.Box { style, h: graft.kit.pt(200.0), pad: ui.Insets.all(12.0) }) { mut v =>
+            graft.kit.line(mut v, "empty", if s.merge_filter.value.trim().is_empty() { "No other branches." } else { "No branches match your filter." }, graft.theme.ui_font(), t.text_muted)
+        }
+        return
+    }
+    boxed_rows(mut v, t, "branches", list, found.len(), 200.0, s.branch_dialogs_ui.scroll, { y => .BranchDialog(.Scroll(y)) }) { mut v, i =>
+        let b = s.branches[found[i]]
+        branch_row(mut v, t, b.name, b.kind == .Remote, selected is .Some(name) && name == b.name, .BranchDialog(.PickMergeBranch(b.name.clone())))
+    }
+}
+
+fn plural(count: u64, noun: str) -> str { if count == 1 { "$count $noun" } else { "$count ${noun}s" } }
+
+fn preview_text(p: graft.git.MergeTreePreview, mode: graft.MergeDialogMode) -> str {
+    let conflicts = p.conflicting_files.len()
+    if conflicts > 0 { return "${plural(conflicts, "conflict")} with ${p.target_branch}." }
+    if p.is_already_up_to_date { return "Already up to date." }
+    let commits = plural(p.commits_to_merge.to_u64(), "commit")
+    match mode {
+        .Merge => "$commits to merge. No conflicts."
+        .SquashAndMerge => "$commits to squash and merge. No conflicts."
+        .Rebase => "$commits to replay onto ${p.source_branch}. No conflicts."
+    }
+}
+
+fn preview_banner(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, p: graft.git.MergeTreePreview, mode: graft.MergeDialogMode) {
+    let files = p.conflicting_files.len()
+    let clean = files == 0
+    let style = v.style(ui.Style { bg: .Some(if clean { t.success_bg } else { t.danger_bg }), border: .Some(if clean { t.success_border } else { t.danger_border }), border_w: 1.0, radius: graft.theme.RADIUS_SM })
+    v.col("preview", ui.Box { style, h: .Hug, gap: 3.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("message", ui.Box { h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            graft.kit.icon(mut v, "glyph", if clean { graft.icons.CHECK } else { graft.icons.ALERT }, 14.0, if clean { t.success } else { t.danger })
+            graft.kit.para(mut v, "text", preview_text(p, mode), graft.theme.ui_medium(), t.text)
+        }
+        for i in 0..std.num.min(files, 3) { graft.kit.line(mut v, "file-$i", p.conflicting_files[i], graft.theme.mono_sm(), t.text_secondary) }
+        if files > 3 { graft.kit.line(mut v, "more", "${files - 3} more", graft.theme.sm(), t.text_muted) }
+    }
+}
+
+fn switch_branch_dirty(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, target_branch: str, is_remote: bool, leave_on_current: bool) {
+    let current = s.current_branch_name()
+    let leave = leave_on_current && !s.status.is_unborn
+    graft.shell.dialog(mut v, t, "Switch branch", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "You have changes on $current. What would you like to do with them?")
+        if s.status.is_unborn {
+            graft.kit.hint(mut v, t, "unborn", "Changes cannot be stashed before the first commit, so they will be brought with you.")
+        } else {
+            graft.kit.radio_row(mut v, t, "leave", "Leave my changes on $current", "Your changes will stay on $current.", leave, .OpenDialog(.SwitchBranchDirty { target_branch: target_branch.clone(), is_remote, leave_on_current: true }))
+        }
+        graft.kit.radio_row(mut v, t, "bring", "Bring my changes to $target_branch", "Your changes will be moved to $target_branch.", !leave, .OpenDialog(.SwitchBranchDirty { target_branch: target_branch.clone(), is_remote, leave_on_current: false }))
+    }, { mut v =>
+        confirm(mut v, t, "Switch Branch", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn create_worktree(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, repo_id: Option<str>, create_new_branch: bool) {
+    let selected = is_selected_repo(s, repo_id)
+    let branch = if create_new_branch { s.modal_field_1.value.trim().clone() } else { s.modal_field_2.value.trim().clone() }
+    let start = s.modal_field_2.value.trim().clone()
+    let error = if branch.is_empty() { "" } else { worktree_branch_error(s, branch, create_new_branch && selected) }
+    let placeholder = ""
+    let folder = s.store.prefs.clone_base_dir.clone()
+    if worktree_repo(s, repo_id) is .Some(repo) {
+        folder = parent_or_self(repo.path)
+        placeholder = std.path.join(folder, worktree_folder(repo.name, branch))
+    }
+    graft.shell.dialog(mut v, t, "Create worktree", 520.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Check out a branch in a separate directory.")
+        graft.kit.checkbox_row(mut v, t, "new-branch", "Create a new branch", create_new_branch, .BranchDialog(.ToggleNewBranch))
+        if create_new_branch {
+            named_field(mut v, t, "branch", "Branch name", "branch-name", s.modal_field_1, .Modal1)
+        } else {
+            named_field(mut v, t, "branch", "Branch", "branch", s.modal_field_2, .Modal2)
+        }
+        if !error.is_empty() { error_line(mut v, t, "branch-error", error) }
+        if create_new_branch {
+            named_field(mut v, t, "start", "Start point", if selected { s.current_branch_name() } else { "" }, s.modal_field_2, .Modal2)
+            let start_error = if start.is_empty() { "" } else { ref_error(start) }
+            if !start_error.is_empty() { error_line(mut v, t, "start-error", start_error) }
+        }
+        graft.shell.path_field(mut v, t, "path", "Folder name or path", placeholder, s.modal_field_3, .Modal3, folder)
+    }, { mut v =>
+        confirm(mut v, t, "Create Worktree", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn rename_worktree(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, old_path: str, old_name: str) {
+    let name = s.modal_field_1.value.trim()
+    graft.shell.dialog(mut v, t, "Rename worktree", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, old_path)
+        named_field(mut v, t, "name", "Name", old_name, s.modal_field_1, .Modal1, true)
+        if worktree(s, old_path) is .Some(wt) && (wt.is_main || wt.is_locked) {
+            graft.kit.hint(mut v, t, "blocked", if wt.is_main { "The main worktree cannot be renamed." } else { "This worktree is locked and cannot be renamed. Unlock it first." })
+        }
+        if !is_folder_name(name) { error_line(mut v, t, "error", "Worktree name cannot be '.', start with '-', or contain '/', '\\', or '..'.") }
+    }, { mut v =>
+        confirm(mut v, t, "Rename Worktree", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn delete_worktree(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, path: str, name: str, force: bool) {
+    graft.shell.dialog(mut v, t, "Delete worktree", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "The worktree $name will be removed from disk.")
+        graft.kit.hint(mut v, t, "branch", "The branch itself is not deleted.")
+        graft.kit.checkbox_row(mut v, t, "force", "Force delete worktree (also discards uncommitted changes inside it)", force, .OpenDialog(.DeleteWorktree { path: path.clone(), name: name.clone(), force: !force }))
+        if worktree(s, path) is .Some(wt) {
+            if wt.is_main {
+                graft.kit.hint(mut v, t, "blocked", "The main worktree cannot be deleted.")
+            } else if wt.is_locked && !force {
+                graft.kit.hint(mut v, t, "blocked", "This worktree is locked; force removal is required.")
+            }
+        }
+        if force { error_line(mut v, t, "warning", "Any uncommitted or untracked changes in this worktree will be lost.") }
+    }, { mut v =>
+        confirm(mut v, t, "Delete Worktree", .Danger, command(s) is .Some(_))
+    })
+}

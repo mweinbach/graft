@@ -1,0 +1,187 @@
+namespace graft.dialogs.settings
+
+fn demo(dialog: graft.Dialog) -> graft.AppState {
+    let s = graft.AppState { worker_up: true }
+    s.load_demo_fixture(true)
+    s.dialog = dialog.clone()
+    s
+}
+
+fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds = ui.Cmds.new<graft.Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+fn endpoint(typed: str) -> str {
+    let .Some((url, enterprise)) = auth_endpoint(typed) else { return "bad" }
+    if enterprise { "$url enterprise" } else { url }
+}
+
+test "server addresses become API endpoints, and only https or loopback is accepted" {
+    assert(endpoint("  ") == "https://api.github.com")
+    assert(endpoint("https://API.github.com/") == "https://API.github.com")
+    assert(endpoint("origin.cursor.com") == "https://origin.cursor.com")
+    assert(endpoint("ghe.example.com/api/v3/") == "https://ghe.example.com/api/v3 enterprise")
+    assert(endpoint("HTTP://localhost:3000") == "http://localhost:3000 enterprise")
+    assert(endpoint("http://ghe.example.com") == "bad")
+    assert(endpoint("https://ghe example.com") == "bad")
+    assert(endpoint("https://") == "bad")
+    assert(server_name("https://api.github.com") == "github.com")
+    assert(server_name("https://ghe.example.com/api/v3") == "ghe.example.com")
+}
+
+test "signing in sends the token to the worker only, and forgets it" {
+    let s = demo(.Preferences { tab: .Accounts })
+    send(mut s, .SignIn)
+    assert(s.outbox.is_empty())
+    s.modal_textarea.apply(.Paste(" ghp_example "))
+    s.modal_field_3.set("http://ghe.example.com")
+    send(mut s, .SignIn)
+    assert(s.outbox.is_empty() && !s.modal_textarea.text.is_empty())
+    s.modal_field_3.set("")
+    send(mut s, .SignIn)
+    assert(s.outbox.len() == 1)
+    assert(s.outbox[0].cmd is .AuthenticateAccount { endpoint, token, is_enterprise } && endpoint == "https://api.github.com" && token == "ghp_example" && !is_enterprise)
+    s.modal_textarea.apply(.Undo)
+    assert(s.modal_textarea.text.is_empty())
+    for n in s.toasts { assert(!n.message.contains("ghp_")) }
+}
+
+test "leaving the Accounts tab forgets the token" {
+    let s = demo(.Preferences { tab: .Accounts })
+    s.modal_textarea.apply(.Paste("ghp_example"))
+    send(mut s, .ShowTab(.Git))
+    assert(s.dialog is .Preferences { tab } && tab == .Git)
+    s.modal_textarea.apply(.Undo)
+    assert(s.modal_textarea.text.is_empty())
+    assert(s.modal_field_1.value == "Alex Chen")
+}
+
+test "no key copies or cuts a secret, or shows where its words are" {
+    let cmd = ui.Mods { cmd: true }
+    assert(secret_key(.Char('c'), cmd, 1) is .None)
+    assert(secret_key(.Char('x'), cmd, 1) is .None)
+    assert(secret_key(.Char('v'), cmd, 1) is .Some(.AskPaste))
+    assert(secret_key(.Left, ui.Mods { opt: true }, 1) is .Some(.Move { unit: .Line, .. }))
+    assert(secret_key(.Backspace, ui.Mods { opt: true }, 1) is .Some(.Delete { unit: .Line, .. }))
+    assert(dot_at("aéb", 0.4) == 0 && dot_at("aéb", 1.6) == 3 && dot_at("aéb", 9.0) == 4)
+}
+
+test "signing out removes the account and its repositories" {
+    let s = demo(.Preferences { tab: .Accounts })
+    send(mut s, .SignOut("1"))
+    assert(s.store.accounts.len() == 1 && s.store.accounts[0].id == "origin:user_demo")
+    for r in s.remote_repos { assert(r.account_id != "1") }
+}
+
+test "Git settings are saved trimmed, and not while a field is wrong" {
+    let s = demo(.Preferences { tab: .Accounts })
+    send(mut s, .ShowTab(.Git))
+    s.modal_field_1.set(" Sam ")
+    s.modal_field_3.set("bad..name")
+    s.remote_url_input.set("/tmp/code")
+    send(mut s, .SaveGit)
+    assert(s.store.prefs.git_user_name == "Alex Chen")
+    s.modal_field_3.set("trunk")
+    send(mut s, .SaveGit)
+    assert(s.store.prefs.git_user_name == "Sam" && s.store.prefs.default_branch_name == "trunk" && s.store.prefs.clone_base_dir == "/tmp/code")
+}
+
+test "every checkbox changes its own preference" {
+    let s = demo(.Preferences { tab: .Prompts })
+    let all: Vec<Switch> = [.ConfirmDiscard, .ConfirmDiscardPermanently, .ConfirmForcePush, .ConfirmBranchDelete, .ConfirmRepoRemoval, .ConfirmUndo, .ConfirmStashOverwrite, .BackgroundFetch, .DiffCheckmarks, .AbsoluteDates, .HideWhitespaceChanges, .HideWhitespaceHistory]
+    for which in all {
+        let before = s.store.prefs.clone()
+        send(mut s, .Toggle(which))
+        for other in all { assert((switch_on(s.store.prefs, other) != switch_on(before, other)) == (other == which)) }
+    }
+}
+
+test "models are read, chosen and filtered by provider, id and name" {
+    let m = parse_model("openrouter/org/model#high")
+    assert(m.provider == "openrouter" && m.model == "org/model" && m.variant == .Some("high"))
+    assert(parse_model("p/m#").variant is .None)
+    let info = graft.git.OpenCodeModelInfo { provider_id: "p", model_id: "m", name: "Big Model", variants: ["none", "low"] }
+    assert(model_choice(info) == "p/m#low")
+    info.variants = ["high"]
+    assert(model_choice(info) == "p/m")
+    let s = demo(.Preferences { tab: .Ai })
+    s.opencode_models = [info.clone(), graft.git.OpenCodeModelInfo { provider_id: "q", model_id: "n", name: "Small" }]
+    s.model_filter.set(" BIG ")
+    assert(matching_models(s) == [0])
+    s.model_filter.set("")
+    assert(matching_models(s).len() == 2)
+}
+
+test "a remote is added once, and the last one stays" {
+    let s = demo(.RepositorySettings { tab: .Remote, draft_fork_behavior: .ContributeToParent })
+    s.remotes = [graft.git.RemoteInfo { name: "origin" }]
+    s.remote_url_input.set("https://github.com/org/repo.git")
+    s.remote_name_input.set("origin")
+    send(mut s, .AddRemote)
+    send(mut s, .RemoveRemote("origin"))
+    assert(s.outbox.is_empty())
+    s.remote_name_input.set("upstream")
+    s.remote_url_input.set("--upload-pack=x")
+    send(mut s, .AddRemote)
+    assert(s.outbox.is_empty())
+    s.remote_url_input.set("https://github.com/org/repo.git")
+    send(mut s, .AddRemote)
+    assert(s.outbox[0].cmd is .AddRemote { name, .. } && name == "upstream")
+    assert(s.remote_name_input.value.is_empty())
+}
+
+test "saving repository settings keeps the fork choice and closes" {
+    let s = demo(.RepositorySettings { tab: .ForkBehavior, draft_fork_behavior: .ContributeToParent })
+    send(mut s, .SetFork(.ForMyOwnPurposes))
+    s.modal_field_1.set("-bad")
+    send(mut s, .SaveRepo)
+    assert(s.outbox.is_empty() && s.dialog is .RepositorySettings { .. })
+    s.modal_field_1.set("")
+    send(mut s, .SaveRepo)
+    assert(s.outbox[0].cmd is .SaveRepoSettings { .. } && s.dialog is .None)
+    assert(s.selected_repo() is .Some(r) && r.fork_behavior == .ForMyOwnPurposes)
+}
+
+/// The window drawn headlessly, taking clicks and keys.
+struct Screen {
+    app: graft.AppState
+    scene: ui.Scene<graft.Msg>
+    shell: ui.FakeShell
+}
+
+fn Screen.input(mut x: Screen, ev: ui.Input) {
+    x.scene.input_with(mut x.app, ev, { s, mut v => graft.draw(s, mut v) }) { mut s, move m, move cmds =>
+        graft.update(mut s, move m, mut cmds)
+        cmds
+    }
+    x.frame()
+}
+
+fn Screen.frame(mut x: Screen) { let _ = x.scene.step_with(x.app, mut x.shell, ui.OutlineText {}) { s, mut v => graft.draw(s, mut v) } }
+
+fn Screen.click(mut x: Screen, id: ui.Id) needs { std.r#test.Asserts } {
+    let .Some(r) = x.scene.rect_of(id) else { assert(false); return }
+    x.input(.Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+    x.input(.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+}
+
+test "clicking through Preferences: a tab, a checkbox, then a typed token" {
+    let x = Screen { app: demo(.Preferences { tab: .Appearance }), scene: ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0), shell: ui.FakeShell {} }
+    x.frame()
+    let prefs = ui.key("graft-root").child("dialog").child("centre").child("card").child("prefs")
+    x.click(prefs.child("nav").child("Prompts"))
+    assert(x.app.dialog is .Preferences { tab } && tab == .Prompts)
+    let before = x.app.store.prefs.confirm_discard_changes
+    x.click(prefs.child("content-Prompts").child("switches").child("switch-0"))
+    assert(x.app.store.prefs.confirm_discard_changes != before)
+    x.click(prefs.child("nav").child("Accounts"))
+    x.click(graft.kit.field_at(prefs.child("content-Accounts").child("accounts").child("token"), "field"))
+    assert(x.app.modal_textarea.focused)
+    x.input(.Commit { text: "ghp_ab" })
+    x.input(.Key { key: .Backspace })
+    assert(x.app.modal_textarea.text == "ghp_a")
+    x.input(.Key { key: .Char('a'), mods: ui.Mods { cmd: true } })
+    x.input(.Key { key: .Char('c'), mods: ui.Mods { cmd: true } })
+    for e in x.app.effects { assert(!(e is .Copy(_))) }
+}

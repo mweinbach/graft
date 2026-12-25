@@ -1,0 +1,300 @@
+/// Talking to remotes (fetch, pull, push, clone), creating repositories, and editing remotes and `.gitignore`.
+namespace graft.git
+
+/// Fetches from the current branch's remote, or `origin`.
+pub fn fetch(mut g: Session, repo: str, prune: bool, on_progress: |GitProgress| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let remote = default_remote(mut g, repo)?
+    validate_ref_name(remote)?
+    let args: Vec<str> = ["fetch", "--progress"]
+    if prune { args.push("--prune") }
+    args.push("--")
+    args.push(remote)
+    let _ = run_git_with_progress(mut g, .Some(repo.clone()), args, [], NETWORK_TIMEOUT) { p => on_progress(p) }?
+}
+
+/// Pulls from the current branch's remote, merging or rebasing.
+pub fn pull(mut g: Session, repo: str, rebase: bool, on_progress: |GitProgress| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let remote = default_remote(mut g, repo)?
+    validate_ref_name(remote)?
+    let args: Vec<str> = ["pull", "--progress"]
+    if rebase { args.push("--rebase") }
+    args.push("--")
+    args.push(remote)
+    let _ = run_git_with_progress(mut g, .Some(repo.clone()), args, [], NETWORK_TIMEOUT) { p => on_progress(p) }?
+}
+
+/// Pushes `branch_name` to the current branch's remote, or `origin`.
+pub fn push(mut g: Session, repo: str, branch_name: str, set_upstream: bool, force_with_lease: bool, push_tags: bool, on_progress: |GitProgress| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let remote = default_remote(mut g, repo)?
+    push_to(mut g, repo, remote, branch_name, PushFlags { set_upstream, force_with_lease, push_tags }, .None) { p => on_progress(p) }?
+}
+
+/// Pushes `branch` to `remote`, signing in with `token` when the remote's address is HTTPS.
+pub fn push_with_token(mut g: Session, repo: str, remote: str, branch: str, set_upstream: bool, force_with_lease: bool, token: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    push_to(mut g, repo, remote, branch, PushFlags { set_upstream, force_with_lease }, token) { _ => {} }?
+}
+
+struct PushFlags {
+    set_upstream: bool = false
+    force_with_lease: bool = false
+    push_tags: bool = false
+}
+
+fn push_to(mut g: Session, repo: str, remote: str, branch: str, flags: PushFlags, token: Option<str>, on_progress: |GitProgress| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(remote)?
+    validate_ref_name(branch)?
+    let url = git_line(mut g, repo, ["remote", "get-url", "--push", remote.clone()])
+    if url is .None { url = git_line(mut g, repo, ["remote", "get-url", remote.clone()]) }
+    let env = auth_env(url ?? "", token)
+    let args: Vec<str> = ["push", "--progress"]
+    if flags.set_upstream { args.push("-u") }
+    if flags.force_with_lease { args.push("--force-with-lease") }
+    if flags.push_tags { args.push("--follow-tags") }
+    args.push("--")
+    args.push(remote.clone())
+    args.push(branch.clone())
+    let _ = run_git_with_progress(mut g, .Some(repo.clone()), args, env, NETWORK_TIMEOUT) { p => on_progress(p) }?
+}
+
+/// Pushes one tag to `remote`.
+pub fn push_tag(mut g: Session, repo: str, remote: str, tag: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(remote)?
+    validate_ref_name(tag)?
+    let _ = run_git(mut g, repo, ["push", remote.clone(), "refs/tags/$tag"], NETWORK_TIMEOUT)?
+}
+
+/// Clones `url` into `destination`.
+pub fn clone_repository(mut g: Session, url: str, destination: str, token: Option<str>, on_progress: |GitProgress| -> ()) -> Repository needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let address = check_remote_url(url)?
+    if destination.starts_with("-") { fail .InvalidInput("clone destination cannot start with '-'") }
+    let env = auth_env(address, token)
+    let _ = run_git_with_progress(mut g, .None, ["clone", "--progress", "--", address, destination.clone()], env, NETWORK_TIMEOUT) { p => on_progress(p) }?
+    inspect_local_repository(mut g, destination)?
+}
+
+/// Creates a repository with the README, `.gitignore` and licence asked for, committed.
+pub fn init_repository(mut g: Session, opts: InitRepoOptions) -> Repository needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(opts.default_branch)?
+    if std.sys.Fs.exists(std.path.join(opts.path, ".git")) ?? false {
+        fail .InvalidInput("a git repository already exists at ${opts.path}")
+    }
+    std.sys.Fs.make_dir_all(opts.path) catch { e => fail .Io(io_text(e)) }
+    let _ = run_git(mut g, opts.path, ["init", "-b", opts.default_branch.clone()], DEFAULT_TIMEOUT)?
+
+    let made: Vec<str> = []
+    if opts.init_readme && write_new_file(opts.path, "README.md", "# ${opts.name}\n\n${opts.description}\n")? { made.push("README.md") }
+    if gitignore_template_content(opts.gitignore_template) is .Some(text) {
+        if write_new_file(opts.path, ".gitignore", text)? { made.push(".gitignore") }
+    }
+    if license_template_content(opts.license_template) is .Some(text) {
+        if write_new_file(opts.path, "LICENSE", text)? { made.push("LICENSE") }
+    }
+    if !made.is_empty() { commit_first_files(mut g, opts.path, made)? }
+    inspect_local_repository(mut g, opts.path)?
+}
+
+fn commit_first_files(mut g: Session, repo: str, names: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let add: Vec<str> = ["add", "--"]
+    for name in names { add.push(name.clone()) }
+    let _ = run_git(mut g, repo, add, DEFAULT_TIMEOUT)?
+    let args: Vec<str> = ["commit", "-m", "Initial commit"]
+    let output = run_git_allow_fail(mut g, repo, args, DEFAULT_TIMEOUT)?
+    if output.exit_code == 0 { return }
+    let failure = classify_failure(args, output)
+    if failure is .CommandFailed { code, stderr } {
+        let named = (get_config(mut g, .Some(repo.clone()), "user.name") ?? "") != "" && (get_config(mut g, .Some(repo.clone()), "user.email") ?? "") != ""
+        if !named {
+            fail .CommandFailed {
+                code
+                stderr: "${stderr.trim_end()} (repository was initialized without an initial commit — configure user.name and user.email and commit manually)"
+            }
+        }
+    }
+    fail failure
+}
+
+/// Describes the repository that holds `path`.
+pub fn inspect_local_repository(mut g: Session, path: str) -> Repository needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let top = resolve_toplevel(mut g, path)?
+    let real = std.path.resolve(top) ?? top.clone()
+    let remote_url = get_origin_url(mut g, top)
+    Repository {
+        id: real.clone()
+        name: std.path.file_name(top) ?? real.clone()
+        host: if remote_url is .Some(url) { parse_github_remote(url) } else { .Other }
+        remote_url
+        default_branch: remote_default_branch(mut g, real)
+        last_opened_epoch: now_epoch()
+        path: top
+    }
+}
+
+/// The remotes and their addresses, by name.
+pub fn list_remotes(mut g: Session, repo: str) -> Vec<RemoteInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let remotes: Vec<RemoteInfo> = []
+    for line in run_git(mut g, repo, ["remote", "-v"], DEFAULT_TIMEOUT)?.text().lines() {
+        let .Some(tab) = find_at(line, "\t", 0) else { continue }
+        let name = line[0..tab].trim()
+        let rest = line[tab + 1..line.len()].trim()
+        if name.is_empty() { continue }
+        let is_push = rest.ends_with(" (push)")
+        if !is_push && !rest.ends_with(" (fetch)") { continue }
+        let url = rest[0..rest.rfind(" (") ?? 0].trim()
+        let at = remotes.find_index({ r => r.name == name }) ?? remotes.len()
+        if at == remotes.len() { remotes.push(RemoteInfo { name }) }
+        if is_push { remotes[at].push_url = url } else { remotes[at].fetch_url = url }
+    }
+    for remote in mut remotes {
+        if remote.push_url.is_empty() { remote.push_url = remote.fetch_url.clone() }
+        if remote.fetch_url.is_empty() { remote.fetch_url = remote.push_url.clone() }
+    }
+    remotes.sort_by { a, b => a.name.cmp(b.name) }
+    remotes
+}
+
+pub fn add_remote(mut g: Session, repo: str, name: str, url: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(name)?
+    let _ = run_git(mut g, repo, ["remote", "add", "--", name.clone(), check_remote_url(url)?], DEFAULT_TIMEOUT)?
+}
+
+pub fn set_remote_url(mut g: Session, repo: str, name: str, url: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(name)?
+    let _ = run_git(mut g, repo, ["remote", "set-url", "--", name.clone(), check_remote_url(url)?], DEFAULT_TIMEOUT)?
+}
+
+pub fn remove_remote(mut g: Session, repo: str, name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(name)?
+    let _ = run_git(mut g, repo, ["remote", "remove", name.clone()], DEFAULT_TIMEOUT)?
+}
+
+/// The address of `origin`.
+pub fn get_origin_url(mut g: Session, repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } { git_line(mut g, repo, ["remote", "get-url", "origin"]) }
+
+/// Points `origin` at `url`, adding the remote when there is none.
+pub fn set_origin_url(mut g: Session, repo: str, url: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let address = check_remote_url(url)?
+    let names = run_git(mut g, repo, ["remote"], DEFAULT_TIMEOUT)?.text().lines()
+    let action = if names.find_index({ n => n.trim() == "origin" }) is .Some(_) { "set-url" } else { "add" }
+    let _ = run_git(mut g, repo, ["remote", action, "--", "origin", address], DEFAULT_TIMEOUT)?
+}
+
+fn check_remote_url(url: str) -> str fails { Error } {
+    let address = url.trim()
+    if address.is_empty() { fail .InvalidInput("remote URL cannot be empty") }
+    if address.starts_with("-") { fail .InvalidInput("remote URL cannot start with '-'") }
+    address
+}
+
+/// The repository's `.gitignore`, or nothing when it has none.
+pub fn read_gitignore(repo: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(repo, ".gitignore")) ?? "" }
+
+pub fn write_gitignore(repo: str, content: str) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(repo, ".gitignore")
+    if is_symlink(path) { fail .InvalidInput("refusing to write .gitignore through symlink: $path") }
+    write_file(path, .Truncate, content) catch { e => fail .Io(io_text(e)) }
+}
+
+fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
+    info.kind is .Symlink
+}
+
+fn write_file(path: str, how: std.sys.OpenHow, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, how)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(content))
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e.clone() }
+}
+
+/// Writes `name` into `dir` unless something is there already; says whether it did.
+fn write_new_file(dir: str, name: str, content: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, name)
+    try { write_file(path, .CreateNew, content)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            if is_symlink(path) { fail .InvalidInput("refusing to write through symlink: $path") }
+            return false
+        }
+        e => fail .Io(io_text(e))
+    }
+    true
+}
+
+/// A folder under `base_dir` for a clone of `repo_name` that nothing occupies yet.
+pub fn resolve_clone_destination(base_dir: str, repo_name: str) -> str needs { std.sys.Fs } {
+    let name = clone_folder_name(repo_name)
+    let destination = std.path.join(base_dir, name)
+    let suffix: u64 = 2
+    while std.sys.Fs.exists(destination) ?? false {
+        destination = std.path.join(base_dir, "$name-$suffix")
+        suffix += 1
+    }
+    destination
+}
+
+/// `repo_name` as a single safe folder name.
+pub fn clone_folder_name(repo_name: str) -> str {
+    let name = ""
+    for code in repo_name.chars() {
+        let c = std.text.Char(code)
+        let control = c < 0x20 || (c >= 0x7f && c < 0xa0)
+        let unsafe_char = control || std.text.is_whitespace(c) || c == '/' || c == '\\' || c == ':'
+        std.text.push_char(mut name, if unsafe_char { '-' } else { c })
+    }
+    let trimmed = name.trim_bytes({ b => b == '-' || b == '.' })
+    if trimmed.is_empty() { "repository" } else { trimmed }
+}
+
+/// The trimmed output of a query, or nothing when it fails or prints nothing.
+fn git_line(mut g: Session, repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Ok(output) = try run_git_allow_fail(mut g, repo, args, DEFAULT_TIMEOUT) else { return .None }
+    let line = output.text().trim()
+    if output.exit_code != 0 || line.is_empty() { .None } else { .Some(line) }
+}
+
+/// The remote the current branch follows, else `origin`.
+fn default_remote(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let .Some(branch) = git_line(mut g, repo, ["symbolic-ref", "--quiet", "--short", "HEAD"]) else { return "origin" }
+    let remote = get_config(mut g, .Some(repo.clone()), "branch.$branch.remote") ?? ""
+    if remote.is_empty() || remote == "." { return "origin" }
+    if remote.starts_with("-") || holds_blank(remote) { fail .InvalidInput("invalid remote name in branch config: $remote") }
+    remote
+}
+
+fn holds_blank(text: str) -> bool { text.skip_bytes(0) { b => b > 0x20 && b != 0x7f } < text.len() }
+
+/// The branch `origin/HEAD` names, else the checked-out one, else `main`.
+fn remote_default_branch(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if git_line(mut g, repo, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) is .Some(head) { return head.strip_prefix("origin/") ?? head }
+    git_line(mut g, repo, ["symbolic-ref", "--short", "HEAD"]) ?? "main"
+}
+
+/// Settings that sign git in to `url` with `token`. They travel in the environment, so the token
+/// shows in neither the process list nor git's errors, and nothing is written to `.git/config`.
+fn auth_env(url: str, token: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let secret = token ?? ""
+    if secret.is_empty() { return [] }
+    let .Some(key) = extra_header_key(url) else { return [] }
+    config_env(std.sys.Env.var("GIT_CONFIG_COUNT"), key, basic_auth_header(secret))
+}
+
+/// One git setting as environment entries, after the `count` already there.
+fn config_env(count: Option<str>, key: str, value: str) -> Vec<str> {
+    let used = std.num.parse_u64(count ?? "0") ?? 0
+    ["GIT_CONFIG_COUNT=${used + 1}", "GIT_CONFIG_KEY_$used=$key", "GIT_CONFIG_VALUE_$used=$value"]
+}
+
+/// The setting that adds a header to requests for `url`'s host alone; only for HTTPS addresses.
+fn extra_header_key(url: str) -> Option<str> {
+    let address = url.trim()
+    let scheme = "https://"
+    if address.len() < scheme.len() || !address.is_char_boundary(scheme.len()) || !std.text.eq_ignore_ascii_case(address[0..scheme.len()], scheme) { return .None }
+    let end = address.skip_bytes(scheme.len()) { b => b != '/' && b != '?' && b != '#' }
+    let host = after_last_at(address[scheme.len()..end].clone())
+    if host.is_empty() || holds_blank(host) { return .None }
+    .Some("http.https://$host.extraHeader")
+}
+
+fn basic_auth_header(token: str) -> str {
+    let encoded = std.enc.base64_str(std.bytes.of_str("x-access-token:$token"), .Standard)
+    "Authorization: Basic $encoded"
+}

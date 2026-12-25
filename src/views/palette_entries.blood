@@ -1,0 +1,244 @@
+/// What the command palette lists, and how a query ranks it.
+namespace graft.palette
+
+const MAX_RESULTS: u64 = 50
+
+/// What choosing an entry does. The first two are shared with the menus.
+pub enum Action {
+    Run(graft.AppCommand)
+    Act(graft.ContextMenuAction)
+    Commit
+    GenerateMessage
+    ToggleAmend
+    ToggleFileTree
+    ToggleCommitGraph
+    ToggleHideWhitespace
+    FindInDiff
+    AiSettings
+    SetTheme(graft.git.ThemePreference)
+    SignInOrigin
+    ImportOriginLogin
+    SelectRepository(str)
+    SwitchWorktree(str)
+    /// A stash by its Git index, not its place in the list.
+    ViewStash(u64)
+}
+
+pub struct Entry {
+    pub icon: str
+    pub category: str
+    pub title: str
+    pub subtitle: str
+    /// Empty for none.
+    pub shortcut: str
+    pub action: Action
+}
+
+fn is_word_boundary(c: std.text.Char) -> bool { c == '/' || c == '-' || c == '_' || c == ' ' || c == ':' }
+
+/// How well the characters of `query` appear, in order and ignoring case, in `text`; `.None` when they do not.
+/// Matches at the start, after a separator, or next to each other score higher.
+pub fn fuzzy_score(query: str, text: str) -> Option<i64> {
+    let wanted = [c for c in std.text.lower(query).chars()]
+    if wanted.is_empty() { return .Some(0) }
+    let qi: u64 = 0
+    let score: i64 = 0
+    let run: i64 = 0
+    let last: Option<i64> = .None
+    let prev: std.text.Char = ' '
+    let at: i64 = 0
+    for c in std.text.lower(text).chars() {
+        if qi < wanted.len() && c == wanted[qi] {
+            score += if at == 0 { 28 } else if is_word_boundary(prev) { 22 } else { 10 }
+            if last is .Some(l) && l + 1 == at {
+                run += 1
+                score += 8 + run * 3
+            } else {
+                run = 0
+                if last is .Some(l) { score -= std.num.min(at - l - 1, 8) }
+            }
+            last = .Some(at)
+            qi += 1
+        }
+        prev = c
+        at += 1
+    }
+    if qi < wanted.len() { .None } else { .Some(score - at / 8) }
+}
+
+/// The best of an entry's title, subtitle (half weight) and category (a third); a title match always leads.
+pub fn entry_score(query: str, title: str, subtitle: str, category: str) -> Option<i64> {
+    let best: Option<i64> = .None
+    if fuzzy_score(query, title) is .Some(n) { best = .Some(n) }
+    let in_title: i64 = if best is .Some(_) { 40 } else { 0 }
+    if fuzzy_score(query, subtitle) is .Some(n) { best = .Some(std.num.max(best ?? n / 2, n / 2)) }
+    if fuzzy_score(query, category) is .Some(n) { best = .Some(std.num.max(best ?? n / 3, n / 3)) }
+    if best is .Some(n) { .Some(n + in_title) } else { .None }
+}
+
+/// The entries the palette shows for its current query, best first.
+pub fn results(s: graft.AppState) -> Vec<Entry> {
+    let all = entries(s)
+    let query = s.palette_query.value.trim()
+    if query.is_empty() {
+        all.truncate(MAX_RESULTS)
+        return all
+    }
+    let ranked: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let e = all[i]
+        if entry_score(query, e.title, e.subtitle, e.category) is .Some(n) { ranked.push((n, i)) }
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    ranked.truncate(MAX_RESULTS)
+    [all[r.1].clone() for r in ranked]
+}
+
+fn add(mut out: Vec<Entry>, icon: str, category: str, title: str, subtitle: str, shortcut: str, move action: Action) {
+    out.push(Entry { icon: icon.clone(), category: category.clone(), title: title.clone(), subtitle: subtitle.clone(), shortcut: shortcut.clone(), action: move action })
+}
+
+/// Everything that applies right now, in the order shown without a query.
+pub fn entries(s: graft.AppState) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    add_actions(s, mut out)
+    add_views(s, mut out)
+    add_repository(s, mut out)
+    add_origin(s, mut out)
+    add(mut out, graft.icons.ORIGIN, "Account", "Sign in with Origin (Browser)", "Authenticate with Cursor Origin in your browser", "", .SignInOrigin)
+    add(mut out, graft.icons.ORIGIN, "Account", "Import Origin CLI Account", "Import an existing Origin CLI login", "", .ImportOriginLogin)
+    add(mut out, graft.icons.COMMAND_PALETTE, "Help", "Keyboard Shortcuts", "View all keyboard bindings", "⌘/", .Run(.KeyboardShortcuts))
+    add_places(s, mut out)
+    out
+}
+
+fn forge_name(s: graft.AppState) -> str { if s.selected_repo() is .Some(r) { r.host.forge_name() } else { "GitHub" } }
+
+fn add_actions(s: graft.AppState, mut out: Vec<Entry>) {
+    if !s.has_present_repo() { return }
+    let has_remote = s.selected_repo() is .Some(r) && r.remote_url is .Some(_)
+    let on_branch = s.status.current_branch is .Some(_) && !s.status.is_detached && !s.status.is_unborn
+    let has_changes = !s.status.files.is_empty()
+    let idle = s.progress is .None
+    if has_remote && idle {
+        add(mut out, graft.icons.SYNC, "Action", "Fetch", "Download objects and refs from origin", "⌘⇧F", .Run(.Fetch))
+        add(mut out, graft.icons.ARROW_DOWN, "Action", "Pull", "Fetch and merge changes from origin", "⌘⇧P", .Run(.Pull))
+        add(mut out, graft.icons.ARROW_DOWN, "Action", "Pull (Rebase)", "Fetch and rebase local commits onto origin", "", .Act(.PullRebaseOrigin))
+    }
+    if idle && (!has_remote || on_branch) {
+        add(mut out, graft.icons.ARROW_UP, "Action", "Push", "Push or publish current branch to origin", "⌘P", .Run(.Push))
+    }
+    if s.can_commit() {
+        add(mut out, graft.icons.GIT_COMMIT, "Action", "Commit Changes", "Create a commit with staged changes", "⌘↵", .Commit)
+    }
+    if s.selected_file_count() > 0 {
+        add(mut out, graft.icons.SPARKLE, "Action", "Generate Commit Message", "Draft summary & description via OpenCode (read-only)", "⌘⇧I", .GenerateMessage)
+    }
+    if !s.status.is_unborn && s.status.head_sha is .Some(_) {
+        add(mut out, graft.icons.PENCIL, "Action", "Toggle Amend Last Commit", if s.amend_mode { "Currently amending HEAD" } else { "Add changes to the previous commit" }, "", .ToggleAmend)
+    }
+    add(mut out, graft.icons.GIT_BRANCH, "Action", "New Branch", "Create a branch from HEAD or default branch", "⌘⇧N", .Run(.NewBranch))
+    add(mut out, graft.icons.GIT_MERGE, "Action", "Merge or Rebase Branch", "Integrate another branch into the current branch", "⌘⇧M", .Run(.MergeIntoCurrentBranch))
+    if s.can_create_pr() {
+        add(mut out, graft.icons.GIT_PULL_REQUEST, "Action", "Create Pull Request", "Open a new pull request on ${forge_name(s)}", "⌘R", .Run(.CreatePullRequest))
+    }
+    if has_changes && idle && !s.stash_in_flight {
+        add(mut out, graft.icons.ARCHIVE, "Action", "Stash All Changes", "Save working tree changes to a new stash", "⌘⇧S", .Run(.StashAllChanges))
+    }
+    if has_changes {
+        add(mut out, graft.icons.TRASH, "Action", "Discard All Changes", "Revert all modified and untracked files", "", .Run(.DiscardAllChanges))
+    }
+}
+
+fn add_views(s: graft.AppState, mut out: Vec<Entry>) {
+    let prefs = s.store.prefs
+    if s.has_repo() {
+        add(mut out, graft.icons.DIFF_MODIFIED, "View", "Show Changes", "Switch sidebar to working tree changes", "⌘1", .Run(.ShowChanges))
+        add(mut out, graft.icons.HISTORY, "View", "Show History", "Switch sidebar to commit history", "⌘2", .Run(.ShowHistory))
+    }
+    add(mut out, graft.icons.UNFOLD, "View", "Toggle Unified / Split Diff", if prefs.diff_mode == .Unified { "Switch to side-by-side split diff" } else { "Switch to unified inline diff" }, "⌘\\", .Run(.ToggleSplitDiff))
+    let tree = if s.active_tab == .Changes { prefs.changes_tree_view } else { prefs.history_tree_view }
+    add(mut out, if tree { graft.icons.LIST_UNORDERED } else { graft.icons.LIST_TREE }, "View", "Toggle File Tree View", "Switch between flat list and directory tree", "", .ToggleFileTree)
+    add(mut out, graft.icons.GIT_BRANCH, "View", "Toggle Commit Graph", if prefs.show_commit_graph { "Hide lane graph in History" } else { "Show lane graph in History" }, "", .ToggleCommitGraph)
+    add(mut out, graft.icons.GLOBE, "View", "Toggle All Branches", if prefs.history_all_branches { "Show current branch only in History" } else { "Show commits across all branches" }, "⌘⇧B", .Run(.ToggleAllBranches))
+    add(mut out, graft.icons.FILTER, "View", "Toggle Hide Whitespace", "Ignore whitespace-only changes in diffs", "", .ToggleHideWhitespace)
+    if s.has_repo() {
+        add(mut out, graft.icons.SEARCH, "View", "Find in Diff", "Search text inside the active file diff", "/", .FindInDiff)
+    }
+}
+
+fn add_repository(s: graft.AppState, mut out: Vec<Entry>) {
+    let present = s.has_present_repo()
+    if present {
+        add(mut out, graft.icons.HISTORY, "Repo", "Reflog / Recovery", "Inspect HEAD movement and recover lost commits", "⌘L", .Run(.OpenReflog))
+    }
+    add(mut out, graft.icons.LOG, "View", "Git Command Log", "Inspect recent git commands and durations", "⌘⇧L", .Run(.OpenCommandLog))
+    if present {
+        add(mut out, graft.icons.WORKTREE, "Repo", "Prune Stale Worktrees", "Remove administrative entries for missing worktrees", "", .Run(.PruneWorktrees))
+        add(mut out, graft.icons.WORKTREE, "Repo", "New Worktree", "Create a linked Git worktree", "", .Run(.NewWorktree))
+        add(mut out, graft.icons.GEAR, "Repo", "Repository Settings", "Configure remotes, ignored files, and git identity", "", .Run(.RepositorySettings))
+    }
+    add(mut out, graft.icons.GEAR, "App", "Preferences", "Accounts, editors, appearance, and prompts", "⌘,", .Run(.Preferences))
+    add(mut out, graft.icons.SPARKLE, "Settings", "AI Commit Model Settings", "Choose read-only OpenCode model", "", .AiSettings)
+    add(mut out, graft.icons.DOT_FILL, "Theme", "Theme: Dark", "Switch appearance to dark mode", "", .SetTheme(.Dark))
+    add(mut out, graft.icons.DOT_FILL, "Theme", "Theme: Light", "Switch appearance to light mode", "", .SetTheme(.Light))
+    add(mut out, graft.icons.DOT_FILL, "Theme", "Theme: System", "Match operating system appearance", "", .SetTheme(.System))
+    add(mut out, graft.icons.PLUS, "Repo", "New Repository", "Initialize a new local Git repository", "⌘N", .Run(.NewRepository))
+    add(mut out, graft.icons.FOLDER, "Repo", "Add Local Repository", "Track an existing local Git folder", "⌘O", .Run(.AddLocalRepository))
+    add(mut out, graft.icons.REPO, "Repo", "Clone Repository", "Clone from GitHub, Origin, or a remote URL", "⌘⇧O", .Run(.CloneRepository))
+    if present {
+        add(mut out, graft.icons.CODE, "Repo", "Open in External Editor", "Launch the configured editor for this repository", "⌘⇧A", .Run(.OpenInEditor))
+        add(mut out, graft.icons.TERMINAL, "Repo", "Open in Terminal", "Launch the configured shell in this repository", "⌃`", .Run(.OpenInTerminal))
+    }
+    if s.selected_repo() is .Some(r) && r.owner_repo() is .Some(_) {
+        add(mut out, graft.icons.LINK_EXTERNAL, "Repo", "View on ${forge_name(s)}", "Open this repository in your browser (GitHub / Origin)", "⌘⇧G", .Run(.ViewOnGitHub))
+    }
+}
+
+fn add_origin(s: graft.AppState, mut out: Vec<Entry>) {
+    let .Some(r) = s.selected_repo() else { return }
+    if !r.is_origin() || r.missing || s.progress is .Some(_) { return }
+    if r.is_origin_inbound_mirror() {
+        add(mut out, graft.icons.ORIGIN, "Origin", "Origin: Sync Mirror from GitHub", "Pull upstream GitHub changes into the Origin mirror", "", .Act(.OriginSyncMirror))
+        add(mut out, graft.icons.ORIGIN, "Origin", "Origin: Push Local Branches (origin/*)", "Push local branches tracked on Origin", "", .Act(.OriginPushLocal))
+    }
+    add(mut out, graft.icons.ORIGIN, "Origin", "Origin: Run Repo Doctor", "Run Origin diagnostics for this repository", "", .Act(.OriginRepoDoctor))
+    add_stack(mut out, "Get", "Fetch stack state from Origin", "get")
+    add_stack(mut out, "Restack", "Rebase stacked branches in place", "restack")
+    add_stack(mut out, "Push", "Push all branches in the current stack", "push")
+    add_stack(mut out, "Sync", "Sync stack branches with Origin", "sync")
+    add_stack(mut out, "Up", "Check out the child branch up the stack", "up")
+    add_stack(mut out, "Down", "Check out the parent branch down the stack", "down")
+}
+
+fn add_stack(mut out: Vec<Entry>, name: str, subtitle: str, subcmd: str) {
+    add(mut out, graft.icons.ORIGIN, "Origin", "Origin Stack: $name", subtitle, "", .Act(.OriginStackAction(subcmd.clone())))
+}
+
+/// Repositories, then the selected one's branches, worktrees, pull requests and stashes.
+fn add_places(s: graft.AppState, mut out: Vec<Entry>) {
+    for r in s.store.repositories {
+        add(mut out, if r.is_origin() { graft.icons.ORIGIN } else { graft.icons.REPO }, "Repo", r.display_name(), if r.cached_branch.is_empty() { r.path } else { r.cached_branch }, "", .SelectRepository(r.id.clone()))
+    }
+    if !s.has_present_repo() { return }
+    let tracked: Set<str> = []
+    for b in s.branches { if b.kind == .Local && b.upstream is .Some(up) { let _ = tracked.insert(up.clone()) } }
+    for b in s.branches {
+        let remote = b.kind == .Remote
+        if b.is_head || (remote && tracked.contains(b.name)) { continue }
+        add(mut out, graft.icons.GIT_BRANCH, "Branch", b.name, if remote { "remote" } else { "local" }, "", .Act(.SwitchBranch(b.name.clone(), remote)))
+    }
+    if s.worktrees.len() > 1 {
+        let active = s.active_repo_path() ?? ""
+        for w in s.worktrees {
+            if w.path == active { continue }
+            add(mut out, graft.icons.WORKTREE, "Worktree", w.name, if w.branch is .Some(b) { b } else { w.path }, "", .SwitchWorktree(w.path.clone()))
+        }
+    }
+    for pr in s.pull_requests {
+        add(mut out, graft.icons.GIT_PULL_REQUEST, "PR", "#${pr.number} ${pr.title}", "${pr.head_ref} · ${pr.author_login}", "", .Act(.CheckoutPullRequest { number: pr.number, head_ref: pr.head_ref.clone(), head_sha: pr.head_sha.clone(), head_repo_clone_url: pr.head_repo_clone_url.clone() }))
+    }
+    for st in s.status.stashes {
+        add(mut out, graft.icons.ARCHIVE, "Stash", st.ref_name, st.message, "", .ViewStash(st.index))
+    }
+}

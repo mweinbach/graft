@@ -1,0 +1,371 @@
+/// The History tab: the commit list with its filter and comparison, and what its messages do.
+/// `history_commits.blood` draws the rows, `history_detail.blood` the selected commit.
+namespace graft.history
+
+pub enum Msg {
+    Filter(ui.FieldChange)
+    Search
+    ClearFilter
+    ToggleAllBranches
+    ToggleGraph
+    ToggleCompare
+    CompareWith(str)
+    ShowCompareTab(graft.CompareTab)
+    MergeBase
+    LoadOlder
+    ScrollCommits(f32)
+    ScrollChips(f32)
+    ScrollFiles(f32)
+    ScrollDescription(f32)
+    Pick(str)
+    Press(Press)
+    /// The pointer moved to `(x, y)` in the window, `row` rows from the top of the list.
+    DragTo { x: f32, y: f32, row: f32 }
+    Release { inside: bool }
+    CancelPress
+    OpenCommitMenu { sha: str, x: f32, y: f32 }
+    ToggleDescription
+    SquashSelected
+    CherryPickSelected
+    ToggleTree
+    ToggleFolder(str)
+    PickFile(str)
+    OpenFileMenu { path: str, x: f32, y: f32 }
+    /// The file list's grip was let go; a cancelled drag puts the saved width back.
+    FilesResized { keep: bool }
+}
+
+/// State only this view uses.
+pub struct Local {
+    pub commits_y: f32 = 0.0
+    pub chips_x: f32 = 0.0
+    pub files_y: f32 = 0.0
+    pub description_y: f32 = 0.0
+    pub press: Option<Press> = .None
+}
+
+const FILTER_H: f32 = 46.0
+const CHIPS_H: f32 = 32.0
+const OLDER_H: f32 = 36.0
+const MERGE_H: f32 = 46.0
+/// Space at a row's left edge, and at its right one, where a pane's hairline takes the last point.
+const PAD: f32 = 10.0
+const PAD_END: f32 = 9.0
+
+pub fn sidebar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    let style = graft.kit.fill(mut v, t.box_bg)
+    v.col("history", ui.Box { style, h: .Fill }) { mut v =>
+        filter_bar(s, t, mut v, w)
+        let left = h - FILTER_H
+        if s.compare_mode { left -= compare_bar(s, t, mut v, w) }
+        let older = !s.compare_mode && s.has_more_commits
+        let merge = s.compare_mode && s.compare_tab == .Behind && s.compare_data is .Some(d) && !d.behind.is_empty()
+        if older { left -= OLDER_H }
+        if merge { left -= MERGE_H }
+        commit_list(s, t, mut v, w, std.num.max(left, 0.0))
+        if older { load_older(s, t, mut v, w) }
+        if merge && s.compare_data is .Some(d) { merge_bar(s, t, mut v, w, d.base_branch) }
+    }
+}
+
+/// A 1-point line along the open container's top or bottom edge, under its children.
+priv fn edge(mut v: ui.View<graft.Msg>, w: f32, color: ui.Color, at: ui.Pin) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, pin_y: at, fill: color })
+}
+
+/// One line as wide as its text, or cut to `room` when that is less.
+priv fn snug(mut v: ui.View<graft.Msg>, key: str, s: str, room: f32, font: ui.Font, color: ui.Color) {
+    let w: ui.Sizing = if v.measure_text(s, font) <= room { .Hug } else { graft.kit.pt(std.num.max(room, 0.0)) }
+    graft.kit.line_w(mut v, key, s, w, font, color)
+}
+
+priv fn searching(s: graft.AppState) -> bool { s.history_search_active is .Some(_) }
+
+priv fn has_filter(s: graft.AppState) -> bool { !s.history_filter.value.trim().is_empty() }
+
+priv fn filter_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    v.row("filter-bar", ui.Box { h: graft.kit.pt(FILTER_H), gap: 6.0, align: .Center, pad: ui.Insets { left: PAD, right: PAD_END } }) { mut v =>
+        edge(mut v, w, t.border, .End)
+        if s.compare_mode { idle_filter(s, t, mut v) } else { filter_field(s, t, mut v) }
+        toggle(mut v, t, "all-branches", "Show all branches", graft.icons.GLOBE, s.store.prefs.history_all_branches, .ToggleAllBranches)
+        toggle(mut v, t, "graph", "Toggle commit graph", graft.icons.GIT_MERGE, s.store.prefs.show_commit_graph, .ToggleGraph)
+        toggle(mut v, t, "compare", "Compare to branch", graft.icons.GIT_BRANCH, s.compare_mode, .ToggleCompare)
+    }
+}
+
+/// The filter while comparing, which it does not apply to.
+priv fn idle_filter(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(graft.theme.mix(t.box_bg, t.raised_bg, 0.5)), border_w: 1.0, border: .Some(t.border.with_alpha(t.border.a * 0.5)) })
+    v.row("filter-idle", ui.Box { style, h: graft.kit.pt(graft.theme.CONTROL_H), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        graft.kit.line(mut v, "text", if s.history_filter.value.is_empty() { "Filter" } else { s.history_filter.value }, graft.theme.ui_font(), graft.theme.mix(t.box_bg, t.text_muted, 0.5))
+    }
+}
+
+priv fn filter_field(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let frame = graft.kit.field_frame(mut v, t, "history-filter")
+    let empty = s.history_filter.value.is_empty()
+    let clear = ui.Color.clear()
+    v.row("history-filter-frame", ui.Box { style: frame, h: graft.kit.pt(graft.theme.CONTROL_H), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 } }) { mut v =>
+        let style = graft.kit.field_ink(mut v, t, s.history_filter, graft.theme.CONTROL_H)
+        v.text_field("history-filter", "Filter", s.history_filter, ui.FieldSpec { w: .Fill, h: .Fill, style }, { move change => .History(.Filter(move change)) })
+        v.on_key(.Enter, graft.kit.no_mods(), .History(.Search))
+        if searching(s) || !empty {
+            let round = v.style(ui.Style { radius: 9.0, bg: .Some(clear), hover_bg: .Some(t.hover_overlay) })
+            v.row("clear", ui.Box { style: round, w: graft.kit.pt(18.0), h: graft.kit.pt(18.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.History(.ClearFilter))
+                v.describe(0, if searching(s) { "Clear search" } else { "Clear filter" })
+                graft.kit.icon(mut v, "x", graft.icons.X, 11.0, t.text_muted)
+            }
+        }
+    }
+}
+
+priv fn toggle(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, glyph: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        radius: graft.theme.RADIUS
+        bg: .Some(if on { t.accent } else { t.secondary_btn_bg })
+        hover_bg: .Some(if on { t.accent_hover } else { t.secondary_btn_hover_bg })
+        border_w: 1.0
+        border: .Some(if on { t.accent } else { t.border })
+    })
+    let size = graft.kit.pt(graft.theme.CONTROL_H)
+    v.row(key, ui.Box { style, w: size, h: size, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.History(move msg))
+        v.describe(if on { ui.SELECTED } else { 0 }, label)
+        graft.kit.icon(mut v, "glyph", glyph, 14.0, if on { t.text_on_accent } else { t.text_secondary })
+    }
+}
+
+/// The branches to compare with and the Behind and Ahead tabs. Returns its height.
+priv fn compare_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) -> f32 {
+    let current = s.current_branch_name()
+    let others: Vec<u64> = []
+    for i in 0..s.branches.len() { if s.branches[i].name != current { others.push(i) } }
+    if !others.is_empty() { branch_chips(s, t, mut v, w, others) }
+    let behind = if s.compare_data is .Some(d) { "Behind (${d.behind.len()})" } else { "Behind" }
+    let ahead = if s.compare_data is .Some(d) { "Ahead (${d.ahead.len()})" } else { "Ahead" }
+    v.row("compare-tabs", ui.Box { h: graft.kit.pt(graft.theme.TAB_BAR_H) }) { mut v =>
+        compare_tab(mut v, t, "behind", behind, .Behind, s.compare_tab == .Behind)
+        graft.kit.v_line(mut v, "line", t.border)
+        compare_tab(mut v, t, "ahead", ahead, .Ahead, s.compare_tab == .Ahead)
+    }
+    graft.theme.TAB_BAR_H + (if others.is_empty() { 0.0 } else { CHIPS_H })
+}
+
+priv fn chip_w(mut v: ui.View<graft.Msg>, name: str) -> f32 {
+    std.num.min(v.measure_text(name, graft.theme.sm_medium()) + 30.0, 180.0)
+}
+
+/// A row of branch names that scrolls sideways with the wheel.
+priv fn branch_chips(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, others: [u64]) {
+    let total = 2.0 * PAD - 4.0
+    for k in 0..others.len() { total += chip_w(mut v, s.branches[others[k]].short_name) + 4.0 }
+    let x = graft.kit.clamp_scroll(s.history_ui.chips_x, total, w)
+    let can_click = s.has_present_repo()
+    v.row("compare-branches", ui.Box { style: v.style(ui.Style { clip_children: true }), h: graft.kit.pt(CHIPS_H) }) { mut v =>
+        v.row("chips", ui.Box { w: graft.kit.pt(total), h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: PAD - x, right: PAD } }) { mut v =>
+            for k in 0..others.len() {
+                let b = s.branches[others[k]]
+                let on = s.compare_data is .Some(d) && d.base_branch == b.name
+                branch_chip(mut v, t, b.name, b.short_name, on, can_click)
+            }
+        }
+    }
+    v.on_input { move e =>
+        if e.kind is .Wheel { dx, dy, .. } {
+            let to = graft.kit.clamp_scroll(x + (if dx == 0.0 { dy } else { dx }), total, w)
+            if to == x { .Pass } else { .Send(.History(.ScrollChips(to))) }
+        } else {
+            .Pass
+        }
+    }
+}
+
+priv fn branch_chip(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, name: str, short_name: str, on: bool, can_click: bool) {
+    let rest = if on { graft.theme.wash(t.accent, 0.14, t.box_bg) } else { t.raised_bg }
+    let hover = if !can_click { rest } else if on { graft.theme.wash(t.accent, 0.2, t.box_bg) } else { t.box_hover_bg }
+    let style = v.style(ui.Style { radius: 11.0, bg: .Some(rest), hover_bg: .Some(hover), border_w: 1.0, border: .Some(if on { t.accent } else { t.border }) })
+    let w = chip_w(mut v, short_name)
+    v.row(name, ui.Box { style, w: graft.kit.pt(w), h: graft.kit.pt(22.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+        if can_click { v.on_click(.History(.CompareWith(name.clone()))) }
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), name)
+        graft.kit.icon(mut v, "glyph", graft.icons.GIT_BRANCH, 12.0, if on { t.link } else { t.text_muted })
+        snug(mut v, "name", short_name, w - 30.0, graft.theme.sm_medium(), t.text)
+    }
+}
+
+priv fn compare_tab(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, tab: graft.CompareTab, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(t.tab_bg), hover_bg: .Some(t.tab_hover_bg) })
+    v.col(key, ui.Box { style, h: .Fill }) { mut v =>
+        v.on_click(.History(.ShowCompareTab(tab)))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "text", label, .Hug, if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, if on { t.text } else { t.text_secondary })
+        }
+        if on {
+            let bar = graft.kit.fill(mut v, t.tab_active_bar)
+            v.rect("bar", ui.Box { style: bar, h: graft.kit.pt(2.0) })
+        }
+    }
+}
+
+priv fn can_load_older(s: graft.AppState) -> bool { !s.history_loading && !s.loading_more_commits && s.has_present_repo() }
+
+priv fn load_older(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let ready = can_load_older(s)
+    let label = if s.loading_more_commits { "Loading older commits…" } else { "Load older commits" }
+    let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), hover_bg: .Some(if ready { t.box_hover_bg } else { t.box_alt_bg }) })
+    v.row("load-older", ui.Box { style, h: graft.kit.pt(OLDER_H), align: .Center, justify: .Center }) { mut v =>
+        edge(mut v, w, t.border, .Start)
+        if ready { v.on_click(.History(.LoadOlder)) }
+        v.describe(if ready { 0 } else { ui.DISABLED }, label)
+        graft.kit.line_w(mut v, "label", label, .Hug, graft.theme.ui_medium(), if ready { t.link } else { t.text_muted })
+    }
+}
+
+/// Behind commits are missing from the current branch, so their list ends with the merge that
+/// brings them in.
+priv fn merge_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, base: str) {
+    v.row("merge", ui.Box { h: graft.kit.pt(MERGE_H), align: .Center, pad: ui.Insets { left: PAD, right: PAD_END } }) { mut v =>
+        edge(mut v, w, t.border, .Start)
+        graft.kit.button_w(mut v, t, "merge-button", "Merge $base into ${s.current_branch_name()}", .Fill, .Secondary, can_mutate(s) && !s.status.is_detached, .History(.MergeBase))
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .Filter(change) => {
+            let _ = s.history_filter.apply_change(change)
+            if searching(s) && !has_filter(s) { show_log(mut s) }
+        }
+        .Search => search(mut s)
+        .ClearFilter => {
+            s.history_filter.set("")
+            if searching(s) { show_log(mut s) }
+        }
+        .ToggleAllBranches => {
+            s.store.prefs.history_all_branches = !s.store.prefs.history_all_branches
+            s.history_filter.set("")
+            s.save_prefs()
+            s.history_loading = !s.fixture_mode
+            show_log(mut s)
+        }
+        .ToggleGraph => {
+            s.store.prefs.show_commit_graph = !s.store.prefs.show_commit_graph
+            s.save_prefs()
+        }
+        .ToggleCompare => toggle_compare(mut s)
+        .CompareWith(base) => if s.present_repo_path() is .Some(repo_path) {
+            s.compare_data = .None
+            s.send_bg(.CompareBranch { repo_path: repo_path.clone(), base_branch: base.clone() })
+        }
+        .ShowCompareTab(tab) => s.compare_tab = tab
+        .MergeBase => merge_base(mut s)
+        .LoadOlder => if can_load_older(s) && s.active_repo_path() is .Some(repo_path) {
+            s.loading_more_commits = true
+            s.send_bg(.LoadMoreCommits { repo_path: repo_path.clone(), skip: s.commits.len(), search_query: s.history_search_active.clone(), all_branches: s.store.prefs.history_all_branches })
+        }
+        // Scrolling away the pressed row would lose the pointer it has captured.
+        .ScrollCommits(y) => if s.history_ui.press is .None { s.history_ui.commits_y = y }
+        .ScrollChips(x) => s.history_ui.chips_x = x
+        .ScrollFiles(y) => s.history_ui.files_y = y
+        .ScrollDescription(y) => s.history_ui.description_y = y
+        .Pick(sha) => pick(mut s, sha, false, false)
+        .Press(press) => begin_press(mut s, move press)
+        .DragTo { x, y, row } => drag_to(mut s, x, y, row)
+        .Release { inside } => release(mut s, inside)
+        .CancelPress => {
+            s.history_ui.press = .None
+            s.drag = .None
+        }
+        .OpenCommitMenu { sha, x, y } => open_commit_menu(mut s, sha, x, y)
+        .ToggleDescription => {
+            s.commit_summary_expanded = !s.commit_summary_expanded
+            s.history_ui.description_y = 0.0
+        }
+        .SquashSelected => squash_selected(mut s)
+        .CherryPickSelected => if can_mutate(s) && s.commit_details is .Some(d) {
+            let shas = shas_of(d.commits)
+            s.dialog = .CherryPick { shas: move shas, target_branch: .None }
+        }
+        .ToggleTree => {
+            s.store.prefs.history_tree_view = !s.store.prefs.history_tree_view
+            s.save_prefs()
+        }
+        .ToggleFolder(key) => if !s.collapsed_history_dirs.remove(key) { let _ = s.collapsed_history_dirs.insert(key.clone()) }
+        .PickFile(path) => pick_file(mut s, path)
+        .OpenFileMenu { path, x, y } => open_file_menu(mut s, path, x, y)
+        .FilesResized { keep } => {
+            s.dragging_commit_files_resize = false
+            if keep {
+                s.store.prefs.commit_files_width = std.f32.floor(s.commit_files_width + 0.5).to_u32()
+                s.save_prefs()
+            } else {
+                s.commit_files_width = s.store.prefs.commit_files_width.to_f32()
+            }
+        }
+    }
+}
+
+/// Leave the search and load the branch log again.
+priv fn show_log(mut s: graft.AppState) {
+    s.history_search_active = .None
+    s.pending_search_seq = 0
+    s.request_refresh()
+    if s.pending_refresh_seq == 0 { s.history_loading = false }
+}
+
+/// Search the whole history, past the commits loaded so far; an empty filter brings the log back.
+priv fn search(mut s: graft.AppState) {
+    if s.compare_mode { return }
+    let query = s.history_filter.value.trim().clone()
+    if query.is_empty() {
+        show_log(mut s)
+        return
+    }
+    s.history_search_active = .Some(query.clone())
+    if s.active_repo_path() is .Some(repo_path) {
+        s.history_loading = !s.fixture_mode
+        s.send_bg(.SearchCommits { repo_path: repo_path.clone(), query: move query })
+    }
+}
+
+/// The default branch, or another one when that is checked out.
+priv fn compare_base(s: graft.AppState) -> Option<str> {
+    let current = s.current_branch_name()
+    if s.selected_repo() is .Some(r) && !r.default_branch.is_empty() && r.default_branch != current { return .Some(r.default_branch.clone()) }
+    let fallback: Option<str> = .None
+    for b in s.branches {
+        if b.short_name == current || b.name == current { continue }
+        if b.kind == .Local { return .Some(b.name.clone()) }
+        if fallback is .None { fallback = .Some(b.name.clone()) }
+    }
+    fallback
+}
+
+priv fn toggle_compare(mut s: graft.AppState) {
+    if s.compare_mode {
+        s.compare_mode = false
+        s.compare_data = .None
+        // A comparison still on its way is now stale.
+        s.pending_compare_seq += 1
+        return
+    }
+    if !s.has_present_repo() { return }
+    if compare_base(s) is .Some(base) {
+        s.compare_mode = true
+        if s.active_repo_path() is .Some(repo_path) { s.send_bg(.CompareBranch { repo_path: repo_path.clone(), base_branch: base.clone() }) }
+    } else {
+        s.compare_data = .None
+        s.push_toast("No other branch to compare against", false)
+    }
+}
+
+priv fn merge_base(mut s: graft.AppState) {
+    if !can_mutate(s) || s.status.is_detached { return }
+    let base: Option<str> = if s.compare_data is .Some(d) { .Some(d.base_branch.clone()) } else { .None }
+    let .Some(base) = move base else { return }
+    s.merge_preview = .None
+    s.dialog = .MergeOrRebase { mode: .Merge, selected_branch: .Some(base.clone()) }
+    if s.active_repo_path() is .Some(repo_path) { s.send_bg(.PreviewMerge { repo_path: repo_path.clone(), source_branch: move base }) }
+}

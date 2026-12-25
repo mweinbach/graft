@@ -1,0 +1,445 @@
+/// Reads the diff of one file, from the working tree, a commit or a stash, and parses it into hunks.
+namespace graft.git
+
+/// A larger text diff is held back until the user asks for it.
+pub const MAX_AUTO_DIFF_BYTES: u64 = 1048576
+
+const MAX_IMAGE_DIFF_BYTES: u64 = 16777216
+const MAX_LINE_COUNT_BYTES: u64 = 2097152
+/// How much of a file is searched for a zero byte, the sign that it isn't text.
+const BINARY_SAMPLE_BYTES: u64 = 8192
+/// The context around stash and submodule changes, which have no setting of their own.
+const DEFAULT_CONTEXT_LINES: u32 = 3
+
+@derive(Copy)
+struct PatchOptions {
+    hide_whitespace: bool
+    context: u32
+    /// Stop git after this many bytes.
+    limit: Option<u64>
+}
+
+struct RawPatch {
+    bytes: Vec<u8>
+    truncated: bool
+}
+
+/// Loads the diff of a changed file in the working tree.
+pub fn read_working_tree_diff(mut g: Session, repo: str, file: FileChange, hide_whitespace: bool, context_lines: u32, force_large: bool) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if file.is_submodule { return read_working_tree_submodule_diff(mut g, repo, file)? }
+    if image_mime(file.path) is .Some(mime) { return read_working_tree_image_diff(mut g, repo, file, mime) }
+    let options = PatchOptions { hide_whitespace, context: context_lines, limit: auto_limit(force_large) }
+    if file.status == .Untracked { return read_untracked_diff(mut g, repo, file, options)? }
+    let patch = read_working_tree_patch(mut g, repo, file, options)?
+    let total = if file.status == .Deleted { Option<u32>.None } else { count_file_lines(std.path.join(repo, file.path)) }
+    build_text_diff(file, patch, total)
+}
+
+/// Loads the diff of a file in one commit, or across a range of commits listed newest first.
+pub fn read_commit_file_diff(mut g: Session, repo: str, commit_shas: Vec<str>, file: FileChange, hide_whitespace: bool, context_lines: u32, force_large: bool) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if commit_shas.is_empty() { return file_diff(file, .Empty) }
+    let options = PatchOptions { hide_whitespace, context: context_lines, limit: auto_limit(force_large) }
+    if file.is_submodule {
+        let patch = read_commit_patch(mut g, repo, commit_shas, file, PatchOptions { limit: .None, ..options })?
+        let text = std.text.from_utf8_lossy(patch.bytes)
+        let oids = parse_subproject_oids(text)
+        return submodule_diff(mut g, repo, file, oids.0, oids.1, move text)
+    }
+    if image_mime(file.path) is .Some(mime) { return read_commit_image_diff(mut g, repo, commit_shas, file, mime) }
+    build_text_diff(file, read_commit_patch(mut g, repo, commit_shas, file, options)?, .None)
+}
+
+/// Loads the diff of a file inside a stash such as `stash@{0}`.
+pub fn read_stash_file_diff(mut g: Session, repo: str, stash_ref: str, file: FileChange, hide_whitespace: bool) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if file.status == .Untracked { return read_stash_untracked_diff(mut g, repo, stash_ref, file)? }
+    let options = PatchOptions { hide_whitespace, context: DEFAULT_CONTEXT_LINES, limit: .Some(MAX_AUTO_DIFF_BYTES) }
+    let args = diff_args(options, ["$stash_ref^1", stash_ref.clone()], diff_paths(file))
+    let patch = run_git_patch(mut g, repo, args, options.limit)?
+    if patch.bytes.is_empty() {
+        // A stash keeps its untracked files in a third parent.
+        let untracked = try read_stash_untracked_diff(mut g, repo, stash_ref, file)
+        if untracked is .Ok(diff) && !(diff.kind is .Empty) { return diff.clone() }
+    }
+    build_text_diff(file, patch, .None)
+}
+
+/// Parses `git diff` output. `new_total_lines`, when known, tells whether anything is hidden below the last hunk.
+pub fn parse_unified_diff(raw_patch: str, path: str, old_path: Option<str>, status: FileStatusKind, new_total_lines: Option<u32> = .None) -> FileDiffData {
+    let bytes: [u8] = raw_patch
+    let hunks: Vec<DiffHunk> = []
+    let words = WordDiffer {}
+    let is_binary = false
+    let old_missing_newline = false
+    let new_missing_newline = false
+    let additions: u32 = 0
+    let deletions: u32 = 0
+    let max_line_number: u32 = 0
+    let total_lines: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let start = at
+        at = end + 1
+        if bytes[start..end].starts_with(b"GIT binary patch") { is_binary = true }
+        if bytes[start..end].starts_with(b"Binary files ") && bytes[start..end].ends_with(b" differ") { is_binary = true }
+        let .Some(hunk) = parse_hunk_header(raw_patch, start, end) else { continue }
+        let old_line = hunk.old_start
+        let new_line = hunk.new_start
+        let old_left = hunk.old_count
+        let new_left = hunk.new_count
+        while at < bytes.len() {
+            let mark = bytes[at]
+            let done = old_left == 0 && new_left == 0
+            if mark == '\n' || (done && mark != '\\') { break }
+            let line_end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+            if mark == '\\' {
+                if !hunk.lines.is_empty() {
+                    let last = hunk.lines.len() - 1
+                    hunk.lines[last].no_newline = true
+                    if hunk.lines[last].kind != .Added { old_missing_newline = true }
+                    if hunk.lines[last].kind != .Removed { new_missing_newline = true }
+                }
+                at = line_end + 1
+                if done { break }
+                continue
+            }
+            let kind: DiffLineKind = match mark {
+                ' ' => .Context
+                '+' => .Added
+                '-' => .Removed
+                _ => break
+            }
+            let line = DiffLine { kind, text: raw_patch[at + 1..line_end].clone(), flat_index: total_lines }
+            if kind != .Added {
+                line.old_line = .Some(old_line)
+                max_line_number = std.num.max(max_line_number, old_line)
+                old_line = old_line.saturating_add(1)
+                old_left = old_left.saturating_sub(1)
+            }
+            if kind != .Removed {
+                line.new_line = .Some(new_line)
+                max_line_number = std.num.max(max_line_number, new_line)
+                new_line = new_line.saturating_add(1)
+                new_left = new_left.saturating_sub(1)
+            }
+            if kind == .Added { additions += 1 }
+            if kind == .Removed { deletions += 1 }
+            hunk.lines.push(move line)
+            total_lines += 1
+            at = line_end + 1
+        }
+        words.highlight(mut hunk.lines)
+        hunks.push(move hunk)
+    }
+    mark_expandable(mut hunks, new_total_lines)
+    let kind: FileDiffKind = if is_binary {
+        .Binary { old_size: .None, new_size: .None }
+    } else if hunks.is_empty() {
+        .Empty
+    } else {
+        .Text { hunks, max_line_number, is_eof_newline_changed: old_missing_newline != new_missing_newline, total_lines }
+    }
+    FileDiffData { path: path.clone(), old_path: old_path.clone(), status, additions, deletions, kind, raw_patch: raw_patch.clone() }
+}
+
+/// Works out which hunks have hidden lines above or below them.
+fn mark_expandable(mut hunks: Vec<DiffHunk>, new_total_lines: Option<u32>) {
+    let old_end: u64 = 1
+    let new_end: u64 = 1
+    for i in 0..hunks.len() {
+        let gap = hunks[i].old_start.to_u64() > old_end || hunks[i].new_start.to_u64() > new_end
+        hunks[i].can_expand_up = gap
+        if i > 0 { hunks[i - 1].can_expand_down = gap }
+        old_end = hunks[i].old_start.to_u64() + hunks[i].old_count.to_u64()
+        new_end = hunks[i].new_start.to_u64() + hunks[i].new_count.to_u64()
+    }
+    if new_total_lines is .Some(total) && !hunks.is_empty() {
+        let last = hunks.len() - 1
+        let last_line = hunks[last].new_start.to_u64() + hunks[last].new_count.saturating_sub(1).to_u64()
+        hunks[last].can_expand_down = last_line < total.to_u64()
+    }
+}
+
+/// Reads `@@ -<start>,<count> +<start>,<count> @@ <heading>`, the line of `text` from `start` to `end`.
+fn parse_hunk_header(text: str, start: u64, end: u64) -> Option<DiffHunk> {
+    let bytes: [u8] = text
+    let line = bytes[start..end]
+    if !line.starts_with(b"@@ ") { return .None }
+    let at: u64 = 3
+    let old = parse_hunk_range(line, '-', mut at)?
+    if at >= line.len() || line[at] != ' ' { return .None }
+    at += 1
+    let new = parse_hunk_range(line, '+', mut at)?
+    if !line[at..line.len()].starts_with(b" @@") { return .None }
+    .Some(DiffHunk {
+        header: text[start..end].clone()
+        section_heading: text[start + at + 3..end].trim()
+        old_start: old.0
+        old_count: old.1
+        new_start: new.0
+        new_count: new.1
+    })
+}
+
+fn parse_hunk_range(line: [u8], sign: u8, mut at: u64) -> Option<(u32, u32)> {
+    if at >= line.len() || line[at] != sign { return .None }
+    at += 1
+    let start = parse_line_number(line, mut at)?
+    if at >= line.len() || line[at] != ',' { return .Some((start, 1)) }
+    at += 1
+    .Some((start, parse_line_number(line, mut at)?))
+}
+
+fn parse_line_number(line: [u8], mut at: u64) -> Option<u32> {
+    let value = std.bytes.parse_u64(line, 10, mut at) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if value > std.u32.MAX.to_u64() { .None } else { .Some(value.to_u32()) }
+}
+
+fn auto_limit(force_large: bool) -> Option<u64> { if force_large { .None } else { .Some(MAX_AUTO_DIFF_BYTES) } }
+
+/// A renamed or copied file needs both of its names for git to produce its diff.
+fn diff_paths(file: FileChange) -> Vec<str> {
+    if file.old_path is .Some(old_path) && file.status is .Renamed | .Copied { return [old_path.clone(), file.path.clone()] }
+    [file.path.clone()]
+}
+
+fn patch_args(command: str, options: PatchOptions) -> Vec<str> {
+    let args: Vec<str> = [command.clone(), "--no-color", "--no-ext-diff", "--unified=${options.context}"]
+    if options.hide_whitespace { args.push("-w") }
+    args
+}
+
+fn diff_args(options: PatchOptions, revs: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    let args = patch_args("diff", options)
+    args.append_cloned(revs)
+    args.push("--")
+    args.append_cloned(paths)
+    args
+}
+
+fn run_git_patch(mut g: Session, repo: str, args: Vec<str>, limit: Option<u64>) -> RawPatch needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let .Some(max) = limit else {
+        let GitOutput { stdout, .. } = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+        return RawPatch { bytes: stdout, truncated: false }
+    }
+    let BoundedOutput { output, truncated } = run_git_bounded(mut g, repo, args, DEFAULT_TIMEOUT, max)?
+    if !truncated && output.exit_code != 0 { fail .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) } }
+    RawPatch { bytes: move output.stdout, truncated }
+}
+
+fn read_working_tree_patch(mut g: Session, repo: str, file: FileChange, options: PatchOptions) -> RawPatch needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let paths = diff_paths(file)
+    let detect: Vec<str> = if paths.len() > 1 { ["-M", "-C"] } else { [] }
+    let against_head: Vec<str> = ["HEAD"]
+    against_head.append_cloned(detect)
+    let first = try run_git_patch(mut g, repo, diff_args(options, against_head, paths), options.limit)
+    match move first {
+        .Ok(patch) => return patch
+        .Err(e) => if rev_exists(mut g, repo, "HEAD") { fail e }
+    }
+    // Before the first commit there is no HEAD: show what is staged, else what is not.
+    let cached: Vec<str> = ["--cached"]
+    cached.append_cloned(detect)
+    let staged = run_git_patch(mut g, repo, diff_args(options, cached, paths), options.limit)?
+    if staged.truncated || !staged.bytes.is_empty() { return staged }
+    run_git_patch(mut g, repo, diff_args(options, detect, paths), options.limit)?
+}
+
+fn rev_exists(mut g: Session, repo: str, rev: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    (try run_git(mut g, repo, ["rev-parse", "--verify", "--quiet", rev.clone()], DEFAULT_TIMEOUT)).is_ok()
+}
+
+fn read_commit_patch(mut g: Session, repo: str, commit_shas: Vec<str>, file: FileChange, options: PatchOptions) -> RawPatch needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let paths = diff_paths(file)
+    let newest = commit_shas[0].clone()
+    if commit_shas.len() == 1 {
+        let args = patch_args("show", options)
+        // Compares a merge with its first parent.
+        args.append_cloned(["--format=", "-m", "--first-parent", newest, "--"])
+        args.append_cloned(paths)
+        return run_git_patch(mut g, repo, args, options.limit)?
+    }
+    let base = "${commit_shas[commit_shas.len() - 1]}^"
+    let range = try run_git_patch(mut g, repo, diff_args(options, ["$base..$newest"], paths), options.limit)
+    match move range {
+        .Ok(patch) => return patch
+        .Err(e) => if rev_exists(mut g, repo, base) { fail e }
+    }
+    // The oldest commit is the root, so there is nothing before it.
+    let empty_tree = run_git_stdin(mut g, repo, ["hash-object", "-t", "tree", "--stdin"], .Some([]), [], DEFAULT_TIMEOUT)?.text().trim()
+    if empty_tree.is_empty() { fail .InvalidInput("could not resolve the empty tree") }
+    run_git_patch(mut g, repo, diff_args(options, ["$empty_tree..$newest"], paths), options.limit)?
+}
+
+fn build_text_diff(file: FileChange, patch: RawPatch, new_total_lines: Option<u32>) -> FileDiffData {
+    if patch.truncated { return large_text_diff(file, MAX_AUTO_DIFF_BYTES + 1) }
+    parse_unified_diff(std.text.from_utf8_lossy(patch.bytes), file.path, file.old_path, file.status, new_total_lines)
+}
+
+fn large_text_diff(file: FileChange, byte_len: u64) -> FileDiffData {
+    FileDiffData { additions: file.additions, deletions: file.deletions, ..file_diff(file, .LargeText { byte_len }) }
+}
+
+/// A diff of `file` that isn't made of text lines.
+fn file_diff(file: FileChange, move kind: FileDiffKind) -> FileDiffData {
+    FileDiffData { path: file.path.clone(), old_path: file.old_path.clone(), status: file.status, kind }
+}
+
+fn is_binary(bytes: [u8]) -> bool { bytes[0..std.num.min(bytes.len(), BINARY_SAMPLE_BYTES)].find_byte_opt(0) is .Some(_) }
+
+fn read_untracked_diff(mut g: Session, repo: str, file: FileChange, options: PatchOptions) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = std.path.join(repo, file.path)
+    let sampled = try {
+        let stat = std.sys.Fs.stat(path)?
+        (stat, if stat.kind == .File { is_binary(read_head(path, BINARY_SAMPLE_BYTES)?) } else { false })
+    }
+    let found = match sampled {
+        .Ok(found) => found
+        .Err(e) => {
+            if e.kind == .NotFound { return file_diff(file, .Empty) }
+            fail .Io(io_text(e))
+        }
+    }
+    let size = found.0.len
+    if found.1 { return file_diff(file, .Binary { old_size: .None, new_size: .Some(size) }) }
+    match found.0.kind {
+        .File => if options.limit is .Some(max) && size > max { return large_text_diff(file, size) }
+        .Symlink => {}
+        .Dir | .Other => return file_diff(file, .Empty)
+    }
+    let args = patch_args("diff", options)
+    args.append_cloned(["--no-index", "--", "/dev/null", file.path.clone()])
+    let run = run_git_bounded(mut g, repo, args, DEFAULT_TIMEOUT, options.limit ?? MAX_STDOUT_BYTES)?
+    let BoundedOutput { output, truncated } = move run
+    // With `--no-index` git exits with 1 when the files differ, like `diff` does.
+    if output.exit_code != 0 && output.exit_code != 1 { fail .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) } }
+    build_text_diff(file, RawPatch { bytes: move output.stdout, truncated }, .None)
+}
+
+fn read_stash_untracked_diff(mut g: Session, repo: str, stash_ref: str, file: FileChange) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let run = run_git_bounded(mut g, repo, ["show", "$stash_ref^3:${file.path}"], DEFAULT_TIMEOUT, MAX_AUTO_DIFF_BYTES)?
+    if run.truncated { return large_text_diff(file, MAX_AUTO_DIFF_BYTES + 1) }
+    if run.output.exit_code != 0 { return file_diff(file, .Empty) }
+    let bytes = run.output.stdout.view_of()
+    if is_binary(bytes) { return file_diff(file, .Binary { old_size: .None, new_size: .Some(bytes.len()) }) }
+    let patch = all_added_patch(file.path, std.text.from_utf8_lossy(bytes))
+    if patch.len() > MAX_AUTO_DIFF_BYTES { return large_text_diff(file, patch.len()) }
+    parse_unified_diff(patch, file.path, file.old_path, file.status, .Some(count_lines(bytes)))
+}
+
+/// The number of lines in the file at `path`, unless it is too large to be worth counting.
+fn count_file_lines(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(path, MAX_LINE_COUNT_BYTES) else { return .None }
+    .Some(count_lines(bytes))
+}
+
+fn count_lines(bytes: [u8]) -> u32 {
+    let newlines = bytes.count_byte('\n').to_u32()
+    if bytes.is_empty() || bytes[bytes.len() - 1] == '\n' { newlines } else { newlines + 1 }
+}
+
+fn image_mime(path: str) -> Option<str> {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "png" => .Some("image/png")
+        "jpg" | "jpeg" => .Some("image/jpeg")
+        "gif" => .Some("image/gif")
+        "webp" => .Some("image/webp")
+        _ => .None
+    }
+}
+
+fn image_blob(move bytes: Vec<u8>, mime: str) -> ImageBlob {
+    let size: (u32, u32) = if image.probe(bytes, image.Caps { max_pixels: std.u64.MAX, ..image.Caps.default() }) is .Some(header) { (header.w, header.h) } else { (0, 0) }
+    ImageBlob { byte_len: bytes.len(), bytes, width: size.0, height: size.1, mime: mime.clone() }
+}
+
+fn image_diff(file: FileChange, move previous: Option<ImageBlob>, move current: Option<ImageBlob>) -> FileDiffData {
+    if previous is .None && current is .None { return file_diff(file, .Empty) }
+    file_diff(file, .Image { previous, current })
+}
+
+/// The image git holds at `spec` (`<commit>:<path>`).
+fn read_git_image(mut g: Session, repo: str, spec: str, mime: str) -> Option<ImageBlob> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Ok(run) = try run_git_bounded(mut g, repo, ["show", spec.clone()], DEFAULT_TIMEOUT, MAX_IMAGE_DIFF_BYTES) else { return .None }
+    if run.truncated || run.output.exit_code != 0 { return .None }
+    let BoundedOutput { output, .. } = move run
+    .Some(image_blob(move output.stdout, mime))
+}
+
+fn read_working_tree_image_diff(mut g: Session, repo: str, file: FileChange, mime: str) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let old_path = file.old_path ?? file.path
+    let previous = if file.status is .New | .Untracked { Option<ImageBlob>.None } else { read_git_image(mut g, repo, "HEAD:$old_path", mime) }
+    let current: Option<ImageBlob> = .None
+    if file.status != .Deleted {
+        let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(repo, file.path), MAX_IMAGE_DIFF_BYTES)
+        if move read is .Ok(bytes) { current = .Some(image_blob(std.bytes.Bytes.into_vec(move bytes), mime)) }
+    }
+    image_diff(file, move previous, move current)
+}
+
+fn read_commit_image_diff(mut g: Session, repo: str, commit_shas: Vec<str>, file: FileChange, mime: str) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let old_path = file.old_path ?? file.path
+    let previous = read_git_image(mut g, repo, "${commit_shas[commit_shas.len() - 1]}^:$old_path", mime)
+    let current = read_git_image(mut g, repo, "${commit_shas[0]}:${file.path}", mime)
+    image_diff(file, move previous, move current)
+}
+
+fn read_working_tree_submodule_diff(mut g: Session, repo: str, file: FileChange) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let options = PatchOptions { hide_whitespace: false, context: DEFAULT_CONTEXT_LINES, limit: .None }
+    let only_path = FileChange { path: file.path.clone() }
+    let patch = std.text.from_utf8_lossy(read_working_tree_patch(mut g, repo, only_path, options)?.bytes)
+    let oids = parse_subproject_oids(patch)
+    let old_oid = oids.0.clone()
+    let new_oid = oids.1.clone()
+    if old_oid is .None && !(file.status is .New | .Untracked) { old_oid = tree_entry_oid(mut g, repo, file.path) }
+    if new_oid is .None && file.status != .Deleted {
+        new_oid = submodule_head_oid(mut g, std.path.join(repo, file.path))
+        if new_oid is .None { new_oid = tree_entry_oid(mut g, repo, file.path) }
+    }
+    submodule_diff(mut g, repo, file, old_oid, new_oid, move patch)
+}
+
+fn submodule_diff(mut g: Session, repo: str, file: FileChange, old_oid: Option<str>, new_oid: Option<str>, move raw_patch: str) -> FileDiffData needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let sub = SubmoduleDiff { full_path: std.path.join(repo, file.path), old_oid: old_oid.clone(), new_oid: new_oid.clone() }
+    if path_exists(std.path.join(sub.full_path, ".git")) {
+        let status = try run_git_allow_fail(mut g, sub.full_path, ["status", "--porcelain"], DEFAULT_TIMEOUT)
+        if status is .Ok(output) && output.exit_code == 0 {
+            for line in output.text().lines() {
+                if line.starts_with("??") { sub.has_untracked_changes = true } else if !line.is_empty() { sub.has_modified_changes = true }
+            }
+        }
+    }
+    FileDiffData { raw_patch, ..file_diff(file, .Submodule(sub)) }
+}
+
+/// The commits a submodule moved from and to, as its patch spells them.
+fn parse_subproject_oids(patch: str) -> (Option<str>, Option<str>) {
+    let old_oid: Option<str> = .None
+    let new_oid: Option<str> = .None
+    for line in patch.lines() {
+        let removed = line.starts_with("-Subproject commit ")
+        if !removed && !line.starts_with("+Subproject commit ") { continue }
+        let oid = line[19..line.len()].trim()
+        while oid.ends_with("-dirty") { oid = oid.strip_suffix("-dirty") ?? "" }
+        if removed { old_oid = .Some(oid) } else { new_oid = .Some(oid) }
+    }
+    (old_oid, new_oid)
+}
+
+fn submodule_head_oid(mut g: Session, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if !path_exists(std.path.join(path, ".git")) { return .None }
+    let .Ok(output) = try run_git_allow_fail(mut g, path, ["rev-parse", "HEAD"], DEFAULT_TIMEOUT) else { return .None }
+    let oid = output.text().trim()
+    if output.exit_code != 0 || oid.is_empty() { .None } else { .Some(oid) }
+}
+
+/// The submodule commit that HEAD records at `path`.
+fn tree_entry_oid(mut g: Session, repo: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Ok(output) = try run_git_allow_fail(mut g, repo, ["ls-tree", "HEAD", "--", path.clone()], DEFAULT_TIMEOUT) else { return .None }
+    if output.exit_code != 0 { return .None }
+    let fields = std.text.split_whitespace(output.text())
+    if fields.len() > 2 && fields[1] == "commit" { .Some(fields[2].clone()) } else { .None }
+}

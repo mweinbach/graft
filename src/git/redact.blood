@@ -1,0 +1,279 @@
+/// Keeps secrets out of anything Graft shows or logs: error text, the command log, clipboard copies.
+namespace graft.git
+
+const REDACTED: str = "<redacted>"
+/// Substrings that make a whole argument secret.
+const SENSITIVE_ARG_MARKERS: [str; 4] = ["extraheader", "authorization", "credential", "token"]
+const SENSITIVE_QUERY_PARAMS: [str; 6] = ["token", "access_token", "private_token", "api_key", "apikey", "client_secret"]
+const FORGE_TOKEN_PREFIXES: [str; 7] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "oit_"]
+const MIN_BASIC_TOKEN_LEN: u64 = 8
+const MIN_FORGE_TOKEN_BODY_LEN: u64 = 10
+
+@derive(Copy)
+struct Secret { from: u64, to: u64 }
+
+/// `text` with URL user info, `Authorization:` values, Bearer and Basic tokens, secret query
+/// parameters and raw forge tokens replaced by a placeholder.
+pub fn redact_text(text: str) -> str {
+    let out = text.clone()
+    if out.contains("://") && out.contains("@") { out = blank(out, url_userinfo(out)) }
+    out = blank(out, authorization_values(out))
+    out = blank(out, scheme_tokens(out, "bearer"))
+    out = blank(out, scheme_tokens(out, "basic"))
+    if out.contains("=") { out = blank(out, query_values(out)) }
+    if out.contains("_") { out = blank(out, forge_tokens(out)) }
+    out
+}
+
+/// How a git command reads in the command log and in errors.
+pub fn command_label(args: Vec<str>) -> str {
+    if args.is_empty() { return "git" }
+    "git ${std.text.join(redact_args(args), " ")}"
+}
+
+/// `args` with every secret-bearing argument replaced, including the value after a secret key.
+pub fn redact_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let after_config_flag = false
+    let skip_value = false
+    let subcommand_seen = false
+    let in_config = false
+    let after_dashes = false
+    let redact_next = false
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if redact_next {
+            out.push(REDACTED.clone())
+            redact_next = false
+            after_config_flag = false
+            skip_value = false
+            continue
+        }
+        let secret = has_sensitive_marker(arg)
+        let assigned = arg.contains("=")
+        if after_config_flag {
+            after_config_flag = false
+            if secret {
+                redact_next = !assigned
+            } else if !subcommand_seen && !assigned && !(i + 1 < args.len() && args[i + 1] == "config") {
+                skip_value = true
+            }
+            out.push(redact_arg(arg))
+            continue
+        }
+        if skip_value {
+            skip_value = false
+            out.push(redact_arg(arg))
+            continue
+        }
+        if !after_dashes {
+            if arg == "--" {
+                after_dashes = true
+                out.push(arg)
+                continue
+            }
+            if arg == "-c" {
+                after_config_flag = true
+                out.push(arg)
+                continue
+            }
+            if !subcommand_seen && takes_value(arg) {
+                skip_value = true
+                out.push(arg)
+                continue
+            }
+            if arg.starts_with("-") && !assigned && secret {
+                redact_next = true
+                out.push(REDACTED.clone())
+                continue
+            }
+            if !subcommand_seen && !arg.starts_with("-") {
+                subcommand_seen = true
+                in_config = arg == "config"
+                out.push(redact_arg(arg))
+                continue
+            }
+        }
+        if in_config && (after_dashes || !arg.starts_with("-")) && !assigned && secret { redact_next = true }
+        out.push(redact_arg(arg))
+    }
+    out
+}
+
+fn takes_value(arg: str) -> bool {
+    match arg {
+        "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--super-prefix" | "--config-env" => true
+        _ => false
+    }
+}
+
+fn redact_arg(arg: str) -> str { if has_sensitive_marker(arg) { REDACTED } else { redact_text(arg) } }
+
+fn has_sensitive_marker(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    for marker in SENSITIVE_ARG_MARKERS { if lower.contains(marker) { return true } }
+    false
+}
+
+/// `text` with each span, given in order, replaced by the placeholder.
+fn blank(text: str, spans: Vec<Secret>) -> str {
+    if spans.is_empty() { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    for span in spans {
+        out.push(text[at..span.from])
+        out.push(REDACTED)
+        at = span.to
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+fn is_control(b: u8) -> bool { b < 0x20 || b == 0x7f }
+
+fn url_userinfo(text: str) -> Vec<Secret> {
+    let spans: Vec<Secret> = []
+    let from: u64 = 0
+    while find_at(text, "://", from) is .Some(at) {
+        let start = at + 3
+        from = start
+        if !ends_with_scheme(text, at) { continue }
+        let end = text.skip_bytes(start) { b =>
+            !(is_control(b) || b == '/' || b == '?' || b == '#' || b == ' ' || b == '\'' || b == '"' || b == '<' || b == '>')
+        }
+        let user_end = end
+        while user_end > start && text.byte(user_end - 1) != '@' { user_end -= 1 }
+        if user_end <= start + 1 { continue }
+        spans.push(Secret { from: start, to: user_end - 1 })
+        from = end
+    }
+    spans
+}
+
+/// Whether the text before `at` ends in a URL scheme that can carry credentials.
+fn ends_with_scheme(text: str, at: u64) -> bool {
+    for scheme in ["https", "http", "ssh"] {
+        let n = scheme.len()
+        if at < n { continue }
+        let head = text.floor_char_boundary(at - n)
+        if head != at - n || !std.text.eq_ignore_ascii_case(text[head..at], scheme) { continue }
+        if at == n || !std.text.is_ascii_alnum(text.byte(at - n - 1)) { return true }
+    }
+    false
+}
+
+fn authorization_values(text: str) -> Vec<Secret> {
+    let needle = "authorization:"
+    let spans: Vec<Secret> = []
+    let from: u64 = 0
+    while find_fold_at(text, needle, from) is .Some(at) {
+        from = at + needle.len()
+        if at > 0 && std.text.is_ascii_alnum(text.byte(at - 1)) { continue }
+        let start = text.skip_bytes(from) { b => b == ' ' || b == '\t' }
+        let end = text.skip_bytes(start) { b => !(is_control(b) || b == '\'' || b == '"') }
+        from = end
+        if end > start && text[start..end] != REDACTED { spans.push(Secret { from: start, to: end }) }
+    }
+    spans
+}
+
+/// The tokens after `Bearer ` or `Basic `; for Basic, only what looks like base64, so prose survives.
+fn scheme_tokens(text: str, scheme: str) -> Vec<Secret> {
+    let spans: Vec<Secret> = []
+    let from: u64 = 0
+    while find_fold_at(text, scheme, from) is .Some(at) {
+        from = at + scheme.len()
+        if from >= text.len() { break }
+        let gap = text.byte(from)
+        if gap != ' ' && gap != '\t' { continue }
+        from += 1
+        if at > 0 {
+            let before = text.byte(at - 1)
+            if std.text.is_ascii_alnum(before) || (scheme == "basic" && before == '_') { continue }
+        }
+        let start = text.skip_bytes(from) { b => b == ' ' || b == '\t' }
+        let end = text.skip_bytes(start) { b => !ends_token(b) }
+        if end == start || text.matches_at(start, REDACTED) {
+            from = std.num.max(end, from)
+            continue
+        }
+        if scheme == "basic" && !looks_like_base64(text[start..end]) {
+            from = start
+            continue
+        }
+        spans.push(Secret { from: start, to: end })
+        from = end
+    }
+    spans
+}
+
+fn ends_token(b: u8) -> bool {
+    is_control(b) || b == ' ' || b == '\'' || b == '"' || b == ',' || b == ';' || b == ')' || b == ']' || b == '}' || b == '<' || b == '>'
+}
+
+fn looks_like_base64(token: str) -> bool {
+    if token.len() < MIN_BASIC_TOKEN_LEN { return false }
+    let marked = false
+    let upper = false
+    let lower = false
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if std.text.is_ascii_digit(b) || b == '+' || b == '/' || b == '=' {
+            marked = true
+        } else if std.text.is_ascii_upper(b) {
+            upper = true
+        } else if std.text.is_ascii_lower(b) {
+            lower = true
+        } else if b != '_' && b != '-' {
+            return false
+        }
+    }
+    marked || (upper && lower)
+}
+
+fn query_values(text: str) -> Vec<Secret> {
+    let spans: Vec<Secret> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b != '?' && b != '&' { continue }
+        let .Some(start) = query_value_start(text, i) else { continue }
+        let end = text.skip_bytes(start) { c => !(is_control(c) || c == '&' || c == '#' || c == ' ' || c == '\'' || c == '"' || c == '>') }
+        if end > start && text[start..end] != REDACTED { spans.push(Secret { from: start, to: end }) }
+        i = end
+    }
+    spans
+}
+
+fn query_value_start(text: str, at: u64) -> Option<u64> {
+    for name in SENSITIVE_QUERY_PARAMS {
+        let end = at + name.len()
+        if end < text.len() && text.byte(end) == '=' && std.text.eq_ignore_ascii_case(text[at..end], name) { return .Some(end + 1) }
+    }
+    .None
+}
+
+fn forge_tokens(text: str) -> Vec<Secret> {
+    let spans: Vec<Secret> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if i > 0 && is_word(text.byte(i - 1)) { i += 1; continue }
+        let body: u64 = 0
+        for prefix in FORGE_TOKEN_PREFIXES { if text.matches_at(i, prefix) { body = i + prefix.len(); break } }
+        if body == 0 { i += 1; continue }
+        let end = text.skip_bytes(body) { b => is_word(b) }
+        if end - body >= MIN_FORGE_TOKEN_BODY_LEN { spans.push(Secret { from: i, to: end }) }
+        i = end
+    }
+    spans
+}
+
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// Where `needle` first starts at or after byte `from`.
+pub fn find_at(text: str, needle: str, from: u64) -> Option<u64> { .Some(text.find_from(needle, from) catch { std.NotFound { .. } => return .None }) }
+
+fn find_fold_at(text: str, needle: str, from: u64) -> Option<u64> {
+    .Some(std.text.find_fold_from(text, needle, from) catch { std.NotFound { .. } => return .None })
+}

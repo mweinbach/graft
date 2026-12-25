@@ -1,0 +1,168 @@
+/// The rows of a text diff, worked out once per loaded diff so that drawing costs only the visible ones.
+namespace graft.diff_view
+
+/// Where a shown diff came from.
+@derive(Copy, Eq)
+pub enum Source {
+    Changes
+    Stash
+    History
+}
+
+/// Tells one loaded diff from another without comparing its text.
+@derive(Eq)
+pub struct Stamp {
+    source: Source = .Changes
+    generation: u64 = 0
+    revision: u64 = 0
+    path: str = ""
+    lines: u64 = 0
+    hunks: u64 = 0
+    patch_len: u64 = 0
+}
+
+const NO_LINE: u32 = 0xffff_ffff
+
+/// A hunk header, or the lines of `hunk` shown on the two sides. A unified row has the same line on both.
+@derive(Copy)
+pub struct Row {
+    hunk: u32
+    old: u32
+    new: u32
+}
+
+fn Row.is_header(r: Row) -> bool { r.old == NO_LINE && r.new == NO_LINE }
+
+/// Where a hunk starts and which flat line numbers its changed lines have.
+@derive(Copy)
+pub struct HunkSpan {
+    row: u64
+    first: u64
+    last: u64
+    changed: u64
+}
+
+pub struct Layout {
+    stamp: Stamp = Stamp {}
+    split: bool = false
+    rows: Vec<Row> = []
+    hunks: Vec<HunkSpan> = []
+    /// The widest line, in character columns.
+    columns: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Side {
+    Old
+    New
+}
+
+fn Row.line(r: Row, side: Side) -> u32 { if side == .Old { r.old } else { r.new } }
+
+fn hunk_count(d: graft.git.FileDiffData) -> u64 { if d.kind is .Text { hunks, .. } { hunks.len() } else { 0 } }
+
+fn hunk_at(d: graft.git.FileDiffData, i: u64) -> Option<view graft.git.DiffHunk> {
+    match d.kind {
+        .Text { hunks, .. } => hunks.get_view(i)
+        _ => .None
+    }
+}
+
+fn is_change(kind: graft.git.DiffLineKind) -> bool { kind == .Added || kind == .Removed }
+
+fn stamp_of(s: graft.AppState, d: graft.git.FileDiffData, source: Source) -> Stamp {
+    let lines: u64 = if d.kind is .Text { total_lines, .. } { total_lines } else { 0 }
+    Stamp { source, generation: s.repo_generation, revision: s.diff_revision, path: d.path.clone(), lines, hunks: hunk_count(d), patch_len: d.raw_patch.len() }
+}
+
+fn Layout.of(d: graft.git.FileDiffData, move stamp: Stamp, split: bool) -> Layout {
+    let l = Layout { stamp: move stamp, split }
+    for h in 0..hunk_count(d) {
+        let .Some(hunk) = hunk_at(d, h) else { break }
+        let lines = hunk.lines.view_of()
+        let span = HunkSpan { row: l.rows.len(), first: 0, last: 0, changed: 0 }
+        l.rows.push(Row { hunk: h.to_u32(), old: NO_LINE, new: NO_LINE })
+        for line in lines {
+            l.columns = std.num.max(l.columns, columns_of(line.text))
+            if is_change(line.kind) {
+                if span.changed == 0 { span.first = line.flat_index }
+                span.last = line.flat_index
+                span.changed += 1
+            }
+        }
+        l.hunks.push(span)
+        if split { l.push_pairs(h.to_u32(), lines) } else { l.push_lines(h.to_u32(), lines) }
+    }
+    l
+}
+
+fn Layout.push_lines(mut l: Layout, hunk: u32, lines: [graft.git.DiffLine]) {
+    for i in 0..lines.len() {
+        if lines[i].kind != .HunkHeader { l.rows.push(Row { hunk, old: i.to_u32(), new: i.to_u32() }) }
+    }
+}
+
+/// The index after the run of `kind` lines that starts at `from`.
+fn run_end(lines: [graft.git.DiffLine], from: u64, kind: graft.git.DiffLineKind) -> u64 {
+    let i = from
+    while i < lines.len() && lines[i].kind == kind { i += 1 }
+    i
+}
+
+/// Pairs each run of removed lines with the added lines right after it.
+fn Layout.push_pairs(mut l: Layout, hunk: u32, lines: [graft.git.DiffLine]) {
+    let i: u64 = 0
+    while i < lines.len() {
+        match lines[i].kind {
+            .Context => {
+                l.rows.push(Row { hunk, old: i.to_u32(), new: i.to_u32() })
+                i += 1
+            }
+            .HunkHeader => i += 1
+            .Added | .Removed => {
+                let added = run_end(lines, i, .Removed)
+                let end = run_end(lines, added, .Added)
+                for k in 0..std.num.max(added - i, end - added) {
+                    let old = if i + k < added { (i + k).to_u32() } else { NO_LINE }
+                    let new = if added + k < end { (added + k).to_u32() } else { NO_LINE }
+                    l.rows.push(Row { hunk, old, new })
+                }
+                i = end
+            }
+        }
+    }
+}
+
+/// The line shown on `side` of `row`; none on headers and empty halves.
+fn line_at(d: graft.git.FileDiffData, r: Row, side: Side) -> Option<view graft.git.DiffLine> {
+    let i = r.line(side)
+    if i == NO_LINE { return .None }
+    match hunk_at(d, r.hunk.to_u64()) {
+        .Some(hunk) => hunk.lines.get_view(i.to_u64())
+        .None => .None
+    }
+}
+
+/// The first index of the ascending `items` that is not below `value`.
+fn lower_bound(items: [u64], value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid] < value { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// How many of a hunk's changed lines go into the commit.
+fn HunkSpan.check(h: HunkSpan, selection: graft.git.LineSelection) -> graft.kit.Check {
+    if h.changed == 0 { return .Off }
+    match selection {
+        .All => .On
+        .None => .Off
+        .Partial(lines) => {
+            let n = lower_bound(lines, h.last + 1) - lower_bound(lines, h.first)
+            if n == h.changed { .On } else if n > 0 { .Mixed } else { .Off }
+        }
+    }
+}

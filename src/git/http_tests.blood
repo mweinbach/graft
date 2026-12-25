@@ -1,0 +1,104 @@
+namespace graft.git
+
+/// One canned answer: the request it is for, what that request must carry, and what comes back.
+/// Status 0 stands for a server that can't be reached.
+priv struct Route {
+    call: str
+    headers: Vec<str> = []
+    json: str = ""
+    status: u16 = 200
+    body: str = ""
+}
+
+fn curl_message(output: ToolOutput) -> str {
+    let _ = read_curl_output(output) catch { HttpError { message } => return message.clone() }
+    ""
+}
+
+/// Answers from `routes` and fails any other request, so no test reaches the network.
+layer Http.Canned(move routes: Vec<Route>): Http {
+    fn send(request: HttpRequest) -> HttpResponse fails { HttpError } {
+        let call = "${request.method()} ${request.url}"
+        for route in routes {
+            if route.call != call { continue }
+            for header in route.headers {
+                if !request.headers.contains(header) { fail HttpError { message: "$call did not send $header" } }
+            }
+            let sent = if request.json is .Some(json) { json.clone() } else { "" }
+            if sent != route.json { fail HttpError { message: "$call sent $sent" } }
+            if route.status == 0 { fail HttpError { message: "connection refused" } }
+            return HttpResponse { status: route.status, body: route.body.clone() }
+        }
+        fail HttpError { message: "no canned answer for $call" }
+    }
+}
+
+test "a request becomes a curl config with every value quoted" {
+    let config = curl_config(HttpRequest {
+        url: "https://api.github.com/x?a=[1]"
+        headers: ["Authorization: Bearer a\"b\\c"]
+        json: .Some("{\"t\":\"a\\nb\"}\n\r\t@x")
+        timeout_ms: 1500
+    })?
+    let lines = config.lines()
+    for line in [
+        "max-time = 1.5"
+        "max-filesize = 10485760"
+        "write-out = \"\\n%{http_code}\""
+        "url = \"https://api.github.com/x?a=[1]\""
+        "user-agent = \"graft/0.1\""
+        "header = \"Authorization: Bearer a\\\"b\\\\c\""
+        "data-raw = \"{\\\"t\\\":\\\"a\\\\nb\\\"}\\n\\r\\t@x\""
+        "header = \"Content-Type: application/json; charset=utf-8\""
+        "globoff"
+    ] { assert lines.contains(line) }
+    assert !lines.contains("location")
+
+    let get = curl_config(HttpRequest { url: "HTTP://127.0.0.1:4096/api/info", timeout_ms: 15000 })?.lines()
+    assert get.contains("max-time = 15") || get.contains("max-time = 15.0")
+    assert get.contains("location") && get.contains("max-redirs = 10") && get.contains("proto-redir = \"=http,https\"")
+}
+
+test "an address or header that could add settings or reach files is refused" {
+    for url in ["file:///etc/passwd", "api.github.com/user", "", "https://a/\nurl = \"file:///x\""] {
+        assert (try curl_config(HttpRequest { url: url.clone(), timeout_ms: 1000 })).is_err()
+    }
+    for header in ["A: b\r\nEvil: 1", "A: b\0c"] {
+        assert (try curl_config(HttpRequest { url: "https://a/", headers: [header.clone()], timeout_ms: 1000 })).is_err()
+    }
+}
+
+fn curl_printed(stdout: str, stderr: str, exit_code: i32) -> ToolOutput { ToolOutput { stdout: std.bytes.of_str(stdout), stderr: stderr.clone(), exit_code } }
+
+test "the status is the line curl adds after the body" {
+    let found = read_curl_output(curl_printed("{}\n404\n200", "", 0))?
+    assert found.status == 200 && found.body == "{}\n404" && found.ok()
+    let empty = read_curl_output(curl_printed("\n204", "", 0))?
+    assert empty.status == 204 && empty.body == ""
+    assert !read_curl_output(curl_printed("no\n500", "", 0))?.ok()
+    assert curl_message(curl_printed("\n000", "curl: (7) Failed to connect\n", 7)) == "Failed to connect"
+    assert curl_message(curl_printed("half\n200", "curl: (63) Maximum file size exceeded", 63)) == "Maximum file size exceeded"
+    assert curl_message(curl_printed("", "", 2)) == "curl gave no answer (exit 2)"
+}
+
+test "a helper program gets its input and returns both streams and its exit code" {
+    provide { std.sys.Host } {
+        let big = "0123456789abcdef".repeat(20000)
+        let cat = run_tool(std.sys.Command { args: [], timeout_ns: 20 * SECOND_NS, ..std.sys.command("/bin/cat") }, .Some(std.bytes.of_str(big)))?
+        assert cat.exit_code == 0 && cat.stdout == std.bytes.of_str(big)
+        let script = "printf out; printf 'one\\n\\ntwo' >&2; exit 3"
+        let sh = run_tool(std.sys.Command { args: ["-c", script], timeout_ns: 20 * SECOND_NS, ..std.sys.command("/bin/sh") }, .None)?
+        assert sh.exit_code == 3 && sh.stdout == std.bytes.of_str("out") && sh.stderr == "one\n\ntwo"
+        let early = run_tool(std.sys.Command { args: [], timeout_ns: 20 * SECOND_NS, ..std.sys.command("/usr/bin/true") }, .Some(std.bytes.of_str(big)))?
+        assert early.exit_code == 0
+    }
+}
+
+test "a helper program that runs too long is stopped" {
+    provide { std.sys.Host } {
+        let slow = std.sys.Command { args: ["30"], timeout_ns: SECOND_NS / 2, ..std.sys.command("/bin/sleep") }
+        let started = std.sys.Clock.now()
+        assert (try run_tool(slow, .None)) is .Err(std.sys.IoError { kind: .TimedOut, .. })
+        assert std.sys.Clock.now() - started < 10 * SECOND_NS
+    }
+}

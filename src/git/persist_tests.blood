@@ -1,0 +1,321 @@
+namespace graft.git
+
+/// A store from the first release: no key added since, and some it never had.
+const OLD_STORE: str = r#"{
+  "future": {"x": [1, {"y": null}]}
+  , "repositories": [{
+    "id": "/tmp/repo", "path": "/tmp/repo", "name": "repo", "alias": null, "unknown": 1,
+    "host": {"GitHub": {"owner": "o", "name": "r", "enterprise_host": null}},
+    "remote_url": "https://github.com/o/r.git", "is_private": false, "is_fork": false, "parent_full_name": null,
+    "fork_behavior": "ContributeToParent", "default_branch": "main", "missing": false, "last_opened_epoch": 0, "last_fetched_epoch": null
+  }],
+  "accounts": [{
+    "id": "1", "login": "octocat", "name": "Octo Cat", "email": "octo@example.com",
+    "endpoint": "https://api.github.com", "avatar_url": null, "is_enterprise": false
+  }],
+  "prefs": {
+    "theme": "Dark", "diff_mode": "Unified", "hide_whitespace_changes": false, "hide_whitespace_history": false,
+    "show_diff_checkmarks": true, "prefer_absolute_dates": false, "confirm_discard_changes": true,
+    "confirm_discard_changes_permanently": true, "confirm_force_push": true, "confirm_undo_commit": false,
+    "confirm_branch_delete": true, "confirm_stash_overwrite": true, "confirm_repo_removal": true,
+    "background_fetch_enabled": true, "background_fetch_interval_secs": 300, "selected_editor_id": "cursor",
+    "selected_shell_id": "terminal", "default_branch_name": "main", "git_user_name": "", "git_user_email": "",
+    "clone_base_dir": "/tmp", "sidebar_width": 260, "commit_files_width": 240, "repo_prefs": {}
+  }
+}
+"#
+
+/// What the Rust app writes, byte for byte.
+const RUST_STORE: str = r#"{
+  "repositories": [
+    {
+      "id": "/r/one",
+      "path": "/r/one",
+      "name": "one",
+      "alias": "Öne \"q\" \\ \u0007\t\n/",
+      "host": {
+        "GitHub": {
+          "owner": "o",
+          "name": "n",
+          "enterprise_host": null
+        }
+      },
+      "remote_url": "https://github.com/o/n.git",
+      "is_private": true,
+      "is_fork": true,
+      "parent_full_name": "p/n",
+      "fork_behavior": "ForMyOwnPurposes",
+      "default_branch": "main",
+      "missing": true,
+      "last_opened_epoch": 1700000000,
+      "last_fetched_epoch": -5,
+      "cached_dirty": false,
+      "cached_branch": "",
+      "cached_ahead": 0,
+      "cached_behind": 0,
+      "origin_mirror_status": null
+    },
+    {
+      "id": "/r/two",
+      "path": "/r/two",
+      "name": "two",
+      "alias": null,
+      "host": {
+        "Origin": {
+          "owner": "o",
+          "name": "n",
+          "host": "origin.cursor.com"
+        }
+      },
+      "remote_url": null,
+      "is_private": false,
+      "is_fork": false,
+      "parent_full_name": null,
+      "fork_behavior": "ContributeToParent",
+      "default_branch": "",
+      "missing": false,
+      "last_opened_epoch": 0,
+      "last_fetched_epoch": null,
+      "cached_dirty": true,
+      "cached_branch": "feat/x",
+      "cached_ahead": 4294967295,
+      "cached_behind": 2,
+      "origin_mirror_status": "inbound"
+    },
+    {
+      "id": "/r/three",
+      "path": "/r/three",
+      "name": "three",
+      "alias": null,
+      "host": "Other",
+      "remote_url": null,
+      "is_private": false,
+      "is_fork": false,
+      "parent_full_name": null,
+      "fork_behavior": "ContributeToParent",
+      "default_branch": "main",
+      "missing": false,
+      "last_opened_epoch": 0,
+      "last_fetched_epoch": null,
+      "cached_dirty": false,
+      "cached_branch": "",
+      "cached_ahead": 0,
+      "cached_behind": 0,
+      "origin_mirror_status": null
+    },
+    {
+      "id": "/r/4",
+      "path": "/r/4",
+      "name": "4",
+      "alias": null,
+      "host": {
+        "GitHub": {
+          "owner": "o",
+          "name": "n",
+          "enterprise_host": "ghe.local"
+        }
+      },
+      "remote_url": null,
+      "is_private": false,
+      "is_fork": false,
+      "parent_full_name": null,
+      "fork_behavior": "ContributeToParent",
+      "default_branch": "main",
+      "missing": false,
+      "last_opened_epoch": 0,
+      "last_fetched_epoch": null,
+      "cached_dirty": false,
+      "cached_branch": "",
+      "cached_ahead": 0,
+      "cached_behind": 0,
+      "origin_mirror_status": null
+    }
+  ],
+  "selected_repo_id": "/r/two",
+  "accounts": [
+    {
+      "id": "1",
+      "login": "octocat",
+      "name": "Octo",
+      "email": "o@example.com",
+      "endpoint": "https://api.github.com",
+      "avatar_url": null,
+      "token": "",
+      "is_enterprise": false,
+      "forge": "GitHub"
+    },
+    {
+      "id": "2",
+      "login": "c",
+      "name": "",
+      "email": "",
+      "endpoint": "https://origin.cursor.com",
+      "avatar_url": "https://a/b.png",
+      "token": "fake-token",
+      "is_enterprise": false,
+      "forge": "Origin"
+    }
+  ],
+  "prefs": {
+    "theme": "System",
+    "diff_mode": "Split",
+    "hide_whitespace_changes": true,
+    "hide_whitespace_history": false,
+    "show_diff_checkmarks": true,
+    "prefer_absolute_dates": true,
+    "confirm_discard_changes": true,
+    "confirm_discard_changes_permanently": false,
+    "confirm_force_push": true,
+    "confirm_undo_commit": true,
+    "confirm_branch_delete": false,
+    "confirm_stash_overwrite": true,
+    "confirm_repo_removal": false,
+    "background_fetch_enabled": false,
+    "background_fetch_interval_secs": 18446744073709551615,
+    "selected_editor_id": "zed",
+    "selected_shell_id": "ghostty",
+    "default_branch_name": "trunk",
+    "git_user_name": "A",
+    "git_user_email": "a@b",
+    "clone_base_dir": "/Users/a/dev",
+    "sidebar_width": 300,
+    "commit_files_width": 200,
+    "repo_prefs": {
+      "/a": {
+        "last_branch": null,
+        "last_worktree": "/a/wt"
+      },
+      "/z": {
+        "last_branch": "main",
+        "last_worktree": null
+      }
+    },
+    "changes_tree_view": false,
+    "history_tree_view": false,
+    "history_all_branches": false,
+    "show_commit_graph": true,
+    "diff_wrap_lines": false,
+    "window_width": 1200,
+    "window_height": null,
+    "opencode_model": "opencode/deepseek-v4.1-flash-ultra-fast#low"
+  }
+}"#
+
+test "a store from before newer settings existed gets their defaults" {
+    let s = decode_store(OLD_STORE)?
+    let p = s.prefs.clone()
+    assert p == AppPrefs { clone_base_dir: "/tmp" }
+    assert p.show_commit_graph && !p.changes_tree_view && !p.history_tree_view && !p.history_all_branches && !p.diff_wrap_lines
+    assert p.window_width is .None && p.window_height is .None && p.opencode_model == DEFAULT_OPENCODE_MODEL
+    assert s.selected_repo_id is .None
+    assert s.repositories == [Repository {
+        id: "/tmp/repo", path: "/tmp/repo", name: "repo", default_branch: "main", remote_url: .Some("https://github.com/o/r.git")
+        host: .GitHub { owner: "o", name: "r", enterprise_host: .None }
+    }]
+    assert !s.repositories[0].is_origin()
+    assert s.accounts[0].forge == .GitHub && s.accounts[0].token == "" && !s.accounts[0].is_origin()
+}
+
+test "a store the Rust app wrote is read whole and written back unchanged" {
+    let s = decode_store(RUST_STORE)?
+    assert s.repositories.len() == 4 && s.repositories[1].cached_ahead == 4294967295 && s.repositories[0].last_fetched_epoch == .Some(-5)
+    assert s.repositories[1].host == .Origin { owner: "o", name: "n", host: "origin.cursor.com" } && s.repositories[2].host is .Other
+    assert s.accounts[1].forge == .Origin && s.accounts[1].token == "fake-token"
+    assert s.prefs.theme == .System && s.prefs.diff_mode == .Split && s.prefs.window_width == .Some(1200) && s.prefs.window_height is .None
+    assert encode_store(s) == RUST_STORE
+}
+
+test "a store that isn't whole or holds a wrong value is refused" {
+    for pair in [
+        ("\"theme\": \"Dark\"", "\"theme\": \"Blue\"")
+        ("\"theme\": \"Dark\", ", "")
+        ("\"sidebar_width\": 260", "\"sidebar_width\": 4294967296")
+        ("\"sidebar_width\": 260", "\"sidebar_width\": -1")
+        ("{\"GitHub\":", "{\"GitLab\":")
+        ("\"is_fork\": false", "\"is_fork\": 0")
+        ("\"repo_prefs\": {}\n  }\n}", "\"repo_prefs\": {}\n  }\n")
+    ] {
+        assert OLD_STORE.contains(pair.0)
+        assert (try decode_store(OLD_STORE.replace(pair.0, pair.1))) is .Err(_)
+    }
+    assert (try decode_store("$OLD_STORE x")) is .Err(_)
+    assert (try decode_store("")) is .Err(_)
+}
+
+fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+/// The names in `dir`.
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [e.name.clone() for e in std.sys.Fs.list(dir)?] }
+
+test "a saved store is private, replaces the old one and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("store")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let dir = r.file("data/graft")
+        let first = load_store_in(mut g, dir)
+        assert first.warning is .None && first.store.repositories.is_empty() && !std.sys.Fs.exists(dir)?
+        assert first.store.prefs.clone_base_dir.ends_with("/dev")
+
+        let store = decode_store(RUST_STORE)?
+        store.repositories[0].path = r.path.clone()
+        store.repositories[1].missing = false
+        save_store_in(dir, store)?
+        assert mode_of(dir)? == 0o700 && mode_of("$dir/store.json")? == 0o600
+        store.prefs.theme = .Light
+        save_store_in(dir, store)?
+        assert names_in(dir)? == ["store.json"] && mode_of("$dir/store.json")? == 0o600
+
+        let back = load_store_in(mut g, dir)
+        assert back.warning is .None && back.store.prefs == store.prefs && back.store.accounts == store.accounts
+        assert !back.store.repositories[0].missing && back.store.repositories[1].missing
+    }
+}
+
+test "a broken store is moved aside with a warning that repeats none of it" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("broken-store")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("d/store.json", "{\"accounts\": \"fake-secret\"")?
+        let got = load_store_in(mut g, r.file("d"))
+        let .Some(warning) = got.warning else { assert false; return }
+        assert got.store.repositories.is_empty() && got.store.prefs.selected_editor_id == "cursor"
+        assert warning.starts_with("Saved settings could not be loaded (failed to parse store: ") && !warning.contains("fake-secret")
+        let names = names_in(r.file("d"))?
+        assert names.len() == 1 && names[0].starts_with("store.json.corrupt-") && warning.contains(names[0])
+        assert r.read("d/${names[0]}")? == "{\"accounts\": \"fake-secret\"" && mode_of(r.file("d/${names[0]}"))? == 0o600
+        assert load_store_in(mut g, r.file("d")).warning is .None
+    }
+}
+
+test "a store that can't be read is left where it is" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("unreadable-store")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        std.sys.Fs.make_dir_all(r.file("d"))?
+        let bytes: Vec<u8> = [0xff, 0xfe]
+        std.sys.Fs.write(r.file("d/store.json"), bytes)?
+        let got = load_store_in(mut g, r.file("d"))
+        let .Some(warning) = got.warning else { assert false; return }
+        assert warning.contains("could not be read") && warning.ends_with("without modifying ${r.file("d/store.json")}.")
+        assert names_in(r.file("d"))? == ["store.json"]
+        std.sys.Fs.make_dir_all(r.file("e/store.json"))?
+        assert load_store_in(mut g, r.file("e")).warning is .Some(_)
+        assert (try save_store_in(r.file("d/store.json"), PersistedStore {})) is .Err(.Io(_))
+    }
+}
+
+test "the data folder and a new user's defaults come from the environment" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("home")?
+        defer TestRepo.close(move r)
+        r.write("global", "[user]\n\tname = Global\n\temail = global@example.com\n")?
+        provide { std.sys.Env.Overlay(only_config(r.file("global"))?.set("HOME", "/Users/someone")?) } {
+            let g = Session {}
+            assert app_data_dir() == "/Users/someone/Library/Application Support/graft"
+            assert default_store(mut g).prefs == AppPrefs { git_user_name: "Global", git_user_email: "global@example.com", clone_base_dir: "/Users/someone/dev" }
+        }
+    }
+}

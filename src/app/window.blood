@@ -1,0 +1,96 @@
+/// The window's layout: toolbar, sidebar, content and whatever floats over them.
+namespace graft
+
+/// Draws the whole window.
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let t = graft.theme.Theme.for_mode(s.is_dark())
+    let vp = v.vp()
+    let style = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("graft-root", ui.Box { style, h: .Fill }) { mut v =>
+        window_keys(s, mut v)
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            graft.toolbar.draw(s, t, mut v)
+            let banner_h = graft.shell.banner_h(s, mut v, vp.w)
+            graft.shell.banner(s, t, mut v, banner_h)
+            let h = std.num.max(vp.h - graft.theme.TOOLBAR_H - banner_h, 0.0)
+            if s.has_repo() { body(s, t, mut v, vp.w, h) } else { graft.shell.no_repositories(t, mut v) }
+        }
+        if s.foldout != .None { graft.foldouts.draw(s, t, mut v) }
+        dialog(s, t, mut v)
+        graft.shell.context_menu(s, t, mut v)
+        graft.shell.toasts(s, t, mut v)
+    }
+}
+
+fn body(s: AppState, t: graft.theme.Theme, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let side_w = s.sidebar_width
+    let changes = s.active_tab == .Changes
+    v.stack("body", ui.Box { h: .Fixed { pt: h } }) { mut v =>
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            let side = v.style(ui.Style { bg: .Some(t.box_bg), clip_children: true })
+            v.col("sidebar", ui.Box { style: side, w: .Fixed { pt: side_w - 1.0 }, h: .Fill }) { mut v =>
+                graft.shell.tab_bar(s, t, mut v)
+                let left = std.num.max(h - graft.theme.TAB_BAR_H, 0.0)
+                if changes { graft.changes.sidebar(s, t, mut v, side_w - 1.0, left) } else { graft.history.sidebar(s, t, mut v, side_w - 1.0, left) }
+            }
+            graft.kit.v_line(mut v, "sidebar-line", t.border)
+            // The left inset is the resize handle's.
+            let clip = v.style(ui.Style { clip_children: true })
+            v.col("content", ui.Box { style: clip, h: .Fill, pad: ui.Insets { left: graft.theme.CONTENT_INSET } }) { mut v =>
+                let room = std.num.max(w - side_w - graft.theme.CONTENT_INSET, 0.0)
+                if !changes {
+                    graft.history.detail(s, t, mut v, room, h)
+                } else if s.viewing_stash || !s.status.files.is_empty() {
+                    graft.diff_view.changes_pane(s, t, mut v, room, h)
+                } else {
+                    graft.changes.empty(s, t, mut v, room, h)
+                }
+            }
+        }
+        v.row("grip-layer", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: side_w - 2.0 } }) { mut v =>
+            let grip = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.wash(t.accent, 0.35)), pressed_bg: .Some(t.wash(t.accent, 0.35)) })
+            v.rect("grip", ui.Box { style: grip, w: .Fixed { pt: 4.0 }, h: .Fill })
+            v.on_drag { e =>
+                match e.kind {
+                    .Move => .Some(.ResizeSidebar(e.rect.x + 2.0 + e.x - e.start_x))
+                    .End | .Cancel => .Some(.ResizeDone)
+                    _ => .None
+                }
+            }
+            v.describe(0, "Resize sidebar")
+        }
+    }
+}
+
+/// Hands the open dialog to the module that draws it.
+fn dialog(s: AppState, t: graft.theme.Theme, mut v: ui.View<Msg>) {
+    match s.dialog {
+        .None => ()
+        .CloneRepository { .. } | .CreateRepository { .. } | .AddLocalRepository | .PublishRepository { .. } | .ConfirmRemoveRepo { .. } | .RepoAlias { .. } => graft.dialogs.repo.draw(s, t, mut v)
+        .RepositorySettings { .. } | .Preferences { .. } => graft.dialogs.settings.draw(s, t, mut v)
+        .DiscardSelectedLines { .. } | .CreatePullRequest { .. } | .RewordCommit { .. } | .DropCommitConfirm { .. } | .Reflog | .FileHistory { .. } | .CommandLog => graft.dialogs.extras.draw(s, t, mut v)
+        .MergeConflicts | .PrChecks { .. } | .KeyboardShortcuts | .About => graft.dialogs.info.draw(s, t, mut v)
+        .CommandPalette { .. } => graft.palette.draw(s, t, mut v)
+        _ => graft.dialogs.branch.draw(s, t, mut v)
+    }
+}
+
+/// The window's shortcuts. A focused field and an open dialog get their keys first.
+fn window_keys(s: AppState, mut v: ui.View<Msg>) {
+    for ch in CHORDS.chars() {
+        let code: u32 = ch
+        if chord_command(code, false) is .Some(c) { v.key(.Char { ch: code }, ui.Mods { cmd: true }, .Run(c)) }
+        if chord_command(code, true) is .Some(c) { v.key(.Char { ch: code }, ui.Mods { cmd: true, shift: true }, .Run(c)) }
+    }
+    v.key(.Char { ch: '`' }, ui.Mods { ctrl: true }, .Run(.OpenInTerminal))
+    v.key(.Escape, graft.kit.no_mods(), .Close)
+    v.key(.Enter, ui.Mods { cmd: true }, .CommitKey)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .UndoKey)
+    if s.main_has_keys() {
+        v.key(.Up, graft.kit.no_mods(), .Arrow { down: false })
+        v.key(.Down, graft.kit.no_mods(), .Arrow { down: true })
+        v.key(.Char { ch: '[' }, graft.kit.no_mods(), .JumpHunk { down: false })
+        v.key(.Char { ch: ']' }, graft.kit.no_mods(), .JumpHunk { down: true })
+        v.key(.Char { ch: '/' }, graft.kit.no_mods(), .FindInDiff)
+    }
+}

@@ -1,0 +1,171 @@
+/// The CI checks of one pull request.
+namespace graft.dialogs.info
+
+const CHECK_H: f32 = 40.0
+const CHECK_STEP: f32 = CHECK_H + 1.0
+const CHECKS_MAX_H: f32 = 273.0
+
+fn pull_request(s: graft.AppState, number: u64) -> Option<view graft.git.PullRequest> {
+    let .Some(at) = s.pull_requests.find_index({ p => p.number == number }) else { return .None }
+    s.pull_requests.get_view(at)
+}
+
+fn target_repo(s: graft.AppState) -> Option<graft.git.OwnerRepo> {
+    if s.selected_repo() is .Some(r) { r.owner_repo() } else { .None }
+}
+
+/// "48s", or "3m 5s" from a minute up.
+fn check_time(secs: u64) -> str { if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" } }
+
+fn is_web_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// The workflow runs behind `checks`, each once, in order.
+fn workflow_runs(checks: [graft.git.CheckRun], failed_only: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for c in checks { if c.workflow_run_id is .Some(id) && (!failed_only || c.status == .Failure) { ids.push(id) } }
+    unique(move ids)
+}
+
+/// The Origin ids of the `checks` that can be asked for again, each once, in order.
+fn origin_checks(checks: [graft.git.CheckRun], failed_only: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    for c in checks { if c.is_rerequestable && c.external_id is .Some(id) && (!failed_only || c.status == .Failure) { ids.push(id.clone()) } }
+    unique(move ids)
+}
+
+fn unique<T: Ord + Eq>(move ids: Vec<T>) -> Vec<T> {
+    ids.sort()
+    ids.dedup()
+    ids
+}
+
+fn can_rerun(s: graft.AppState, pr: graft.git.PullRequest, failed_only: bool) -> bool {
+    let .Some(account) = s.account_for_selected_repo() else { return false }
+    if !can_mutate(s) || target_repo(s) is .None { return false }
+    if account.is_origin() { !origin_checks(pr.checks, failed_only).is_empty() } else { !workflow_runs(pr.checks, failed_only).is_empty() }
+}
+
+fn pr_checks(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, number: u64) {
+    let .Some(pr) = pull_request(s, number) else {
+        graft.shell.dialog(mut v, t, "Checks", 520.0, { mut v => graft.kit.hint(mut v, t, "missing", "Pull request #$number was not found.") }, { mut v => close(mut v, t) })
+        return
+    }
+    graft.shell.dialog(mut v, t, "Checks for #$number", 520.0, { mut v =>
+        v.col("header", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            graft.shell.subtitle(mut v, t, pr.title)
+            if !pr.checks.is_empty() { checks_summary(t, mut v, pr.checks) }
+        }
+        let box = v.style(ui.Style { radius: graft.theme.RADIUS, border_w: 1.0, border: .Some(t.border_muted), bg: .Some(t.box_alt_bg) })
+        v.col("checks", ui.Box { style: box, h: .Hug, pad: ui.Insets { bottom: 3.0, ..ui.Insets.all(4.0) } }) { mut v =>
+            if pr.checks.is_empty() {
+                v.col("none", ui.Box { h: .Hug, pad: ui.Insets.all(8.0) }) { mut v => graft.kit.line(mut v, "text", "No checks have run for this pull request.", graft.theme.ui_font(), t.text_muted) }
+            } else {
+                let scroll = if s.info_dialogs_ui.checks_pr == number { s.info_dialogs_ui.checks_scroll } else { 0.0 }
+                let height = std.num.min(pr.checks.len().to_f32() * CHECK_STEP, CHECKS_MAX_H)
+                let from_origin = check_target(s) is .Some((a, _)) && a.is_origin()
+                graft.kit.rows(mut v, t, "list", pr.checks.len(), CHECK_STEP, height, scroll, { y => .InfoDialog(.ScrollChecks { pr: number, y }) }, { mut v, i => check_row(t, mut v, pr.checks[i], from_origin, can_mutate(s)) })
+            }
+        }
+    }, { mut v =>
+        graft.kit.button(mut v, t, "refresh", "Refresh checks", .Secondary, check_target(s) is .Some(_), .InfoDialog(.RefreshChecks { pr: number }))
+        graft.kit.grow(mut v, "gap")
+        close(mut v, t)
+        if !pr.checks.is_empty() {
+            graft.kit.button(mut v, t, "rerun-failed", "Re-run failed", .Secondary, can_rerun(s, pr, true), .InfoDialog(.RerunChecks { pr: number, failed_only: true }))
+            graft.kit.button(mut v, t, "rerun-all", "Re-run all", .Primary, can_rerun(s, pr, false), .InfoDialog(.RerunChecks { pr: number, failed_only: false }))
+        }
+    })
+}
+
+fn checks_summary(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, checks: [graft.git.CheckRun]) {
+    v.row("summary", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        let any = summary_count(t, mut v, checks, .Success, "passed")
+        any = summary_count(t, mut v, checks, .Failure, "failed") || any
+        any = summary_count(t, mut v, checks, .Pending, "pending") || any
+        any = summary_count(t, mut v, checks, .Cancelled, "cancelled") || any
+        if !any { graft.kit.line(mut v, "total", counted(checks.len(), "check"), graft.theme.sm(), t.text_muted) }
+    }
+}
+
+/// Draws how many `checks` have `status`, unless none do; answers whether it drew.
+fn summary_count(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, checks: [graft.git.CheckRun], status: graft.git.CheckStatus, word: str) -> bool {
+    let n: u64 = 0
+    for c in checks { if c.status == status { n += 1 } }
+    if n == 0 { return false }
+    v.row(word, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.theme.check_icon(status), 12.0, t.check_color(status))
+        graft.kit.line_w(mut v, "text", "$n $word", .Hug, graft.theme.sm(), t.text_secondary)
+    }
+    true
+}
+
+fn check_row(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: graft.git.CheckRun, from_origin: bool, ready: bool) {
+    let url = if c.details_url is .Some(u) { u.trim().clone() } else { "" }
+    let opens = is_web_url(url)
+    let rerun_id: Option<str> = if from_origin && c.is_rerequestable { c.external_id.clone() } else { .None }
+    v.row("check", ui.Box { h: graft.kit.pt(CHECK_H), gap: 6.0, align: .Center, pad: ui.Insets { right: if rerun_id is .Some(_) { 4.0 } else { 0.0 } } }) { mut v =>
+        let face = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), hover_bg: .Some(if opens { t.box_hover_bg } else { ui.Color.clear() }) })
+        v.row("info", ui.Box { style: face, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            if opens {
+                v.on_click(.OpenUrl(url.clone()))
+                v.describe(0, "Open ${c.name}")
+            }
+            graft.kit.icon(mut v, "status", graft.theme.check_icon(c.status), 14.0, t.check_color(c.status))
+            v.col("names", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                graft.kit.line(mut v, "name", c.name, graft.theme.ui_font(), t.text)
+                graft.kit.line(mut v, "app", c.app_name, graft.theme.sm(), t.text_secondary)
+            }
+            if c.duration_secs is .Some(secs) { graft.kit.line_w(mut v, "time", check_time(secs), .Hug, graft.theme.sm(), t.text_muted) }
+            if opens { graft.kit.icon(mut v, "link", graft.icons.LINK_EXTERNAL, 12.0, t.text_muted) }
+        }
+        if rerun_id is .Some(id) { rerun_button(t, mut v, c.name, id, ready) }
+    }
+}
+
+fn rerun_button(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, name: str, id: str, ready: bool) {
+    let look = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.box_alt_bg), hover_bg: .Some(if ready { t.box_hover_bg } else { t.box_alt_bg }), border_w: 1.0, border: .Some(t.border_muted), opacity: if ready { 1.0 } else { 0.5 } })
+    v.row("rerun", ui.Box { style: look, w: .Hug, h: graft.kit.pt(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if ready { v.on_click(.InfoDialog(.RerunCheck(id.clone()))) }
+        v.describe(if ready { 0 } else { ui.DISABLED }, "Re-run $name")
+        graft.kit.line_w(mut v, "label", "Re-run", .Hug, graft.theme.sm(), t.text_secondary)
+    }
+}
+
+/// The account and repository that requests about checks go to.
+fn check_target(s: graft.AppState) -> Option<(graft.git.GitAccount, graft.git.OwnerRepo)> {
+    if s.account_for_selected_repo() is .Some(a) && target_repo(s) is .Some(repo) { .Some((a.to_owned(), repo)) } else { .None }
+}
+
+/// Ask GitHub or Origin for the head commit's check runs again.
+fn refresh_checks(mut s: graft.AppState, number: u64) {
+    let sha = if pull_request(s, number) is .Some(pr) { pr.head_sha.clone() } else { return }
+    let .Some((account, repo)) = check_target(s) else { return }
+    s.send_bg(.FetchCheckRuns { account, owner: repo.owner.clone(), repo: repo.name.clone(), sha: move sha })
+    s.push_toast("Refreshing checks…", false)
+}
+
+fn rerun_checks(mut s: graft.AppState, number: u64, failed_only: bool) {
+    let .Some(pr) = pull_request(s, number) else { return }
+    if !can_rerun(s, pr, failed_only) { return }
+    let checks = origin_checks(pr.checks, failed_only)
+    let runs = workflow_runs(pr.checks, failed_only)
+    let .Some((account, repo)) = check_target(s) else { return }
+    if account.is_origin() {
+        rerun_origin_checks(mut s, checks)
+        return
+    }
+    for run_id in runs {
+        s.send_bg(.RerunWorkflow { account: account.clone(), owner: repo.owner.clone(), repo: repo.name.clone(), run_id, failed_only })
+    }
+}
+
+fn rerun_origin_checks(mut s: graft.AppState, ids: [str]) {
+    if !can_mutate(s) { return }
+    let .Some((account, repo)) = check_target(s) else { return }
+    for id in ids {
+        s.send_bg(.RerunCheckRun { account: account.clone(), owner: repo.owner.clone(), repo: repo.name.clone(), check_run_id: id.clone() })
+    }
+}

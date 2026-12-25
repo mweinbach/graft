@@ -1,0 +1,122 @@
+/// Named demo states for `--scene NAME`, used to look at a screen without a repository.
+namespace graft
+
+fn model(provider: str, id: str, name: str) -> graft.git.OpenCodeModelInfo {
+    graft.git.OpenCodeModelInfo { provider_id: provider.clone(), model_id: id.clone(), name: name.clone(), variants: ["low", "medium", "high"] }
+}
+
+fn conflict(path: str, markers: u64) -> graft.git.ConflictFile {
+    graft.git.ConflictFile { path: path.clone(), conflict_markers: markers, our_status: "modified", their_status: "modified" }
+}
+
+/// Fills `s` with the scene called `name`; false when there is none.
+pub fn AppState.load_scene(mut s: AppState, name: str) -> bool {
+    let light = name.ends_with("-light") || name == "settings-ai"
+    s.load_demo_fixture(!light)
+    match name {
+        "changes-dark" | "changes-light" => ()
+        "split-diff" => s.store.prefs.diff_mode = .Split
+        "history-dark" => s.active_tab = .History
+        "repo-foldout" => s.foldout = .Repositories
+        "branch-foldout" => s.foldout = .Branches
+        "pr-foldout" => { s.foldout = .Branches; s.branch_foldout_tab = .PullRequests }
+        "worktree-foldout" => s.foldout = .Worktrees
+        "no-changes" => {
+            s.status.files.clear()
+            s.active_change_path = .None
+            s.active_diff = .None
+        }
+        "no-changes-light" => {
+            s.status.files.clear()
+            s.status.stashes.clear()
+            s.status.current_branch = .Some("main")
+            s.status.ahead_behind = graft.git.AheadBehind {}
+            s.pull_requests.clear()
+            s.worktrees.truncate(1)
+            s.active_change_path = .None
+            s.active_diff = .None
+            s.undo_commit = .None
+        }
+        "conflicts" => {
+            s.status.operation = .Merging { source_branch: .Some("main"), conflicts: [conflict("apps/desktop/src/diff_view.rs", 3), conflict("crates/git-core/src/diff.rs", 1)] }
+            s.banner = .OperationInProgress { title: "Merge in progress", subtitle: "Resolve 2 conflicted files before committing the merge.", conflict_count: 2 }
+            s.dialog = .MergeConflicts
+        }
+        "settings" => s.dialog = .Preferences { tab: .Appearance }
+        "settings-ai" => {
+            s.opencode_models = [
+                model("opencode", "deepseek-v4.1-flash-ultra-fast", "DeepSeek V4.1 Flash Ultra Fast"),
+                model("opencode", "deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free"),
+                model("opencode-go", "deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast"),
+                model("google", "gemini-4-helium-eap", "Gemini 4 Helium EAP"),
+            ]
+            s.dialog = .Preferences { tab: .Ai }
+        }
+        "origin-accounts" => s.dialog = .Preferences { tab: .Accounts }
+        "stash-diff" => {
+            s.viewing_stash = true
+            s.active_stash_file = .Some("apps/desktop/src/theme.rs")
+            let shown = std.mem.replace(mut s.active_diff, .None)
+            if move shown is .Some(d) { s.active_diff = .Some(graft.git.FileDiffData { path: "apps/desktop/src/theme.rs", ..d }) }
+        }
+        "shortcuts" => s.dialog = .KeyboardShortcuts
+        "command-palette" => s.dialog = .CommandPalette { selected_index: 0 }
+        "changes-tree" => s.store.prefs.changes_tree_view = true
+        "reflog" => s.dialog = .Reflog
+        "command-log" => s.dialog = .CommandLog
+        "about" => s.dialog = .About
+        "pr-checks" => s.dialog = .PrChecks { pr_number: 42 }
+        "create-pr" => s.execute_context_action(.OpenCreatePrDialog)
+        "origin-pr" => {
+            for r in s.store.repositories { if r.is_origin() { s.store.selected_repo_id = .Some(r.id.clone()) } }
+            s.execute_context_action(.OpenCreatePrDialog)
+        }
+        "origin-clone" => s.dialog = .CloneRepository { tab: .Origin, selected_url: .None }
+        "create-repo" => s.dialog = .CreateRepository { init_readme: true, gitignore_idx: 0, license_idx: 0 }
+        "publish-repo" => s.dialog = .PublishRepository { private: true, account_idx: 0 }
+        "create-branch" => s.dialog = .CreateBranch { from_commit: .None, use_default_branch: true }
+        "delete-branch" => s.dialog = .DeleteBranch { branch_name: "fix/windows-crlf", delete_remote: false, force: false }
+        "merge" => s.dialog = .MergeOrRebase { mode: .Merge, selected_branch: .Some("main") }
+        "dirty-switch" => s.dialog = .SwitchBranchDirty { target_branch: "main", is_remote: false, leave_on_current: true }
+        "discard" => s.dialog = .DiscardChanges { paths: ["apps/desktop/src/diff_view.rs"], discard_all: false }
+        "create-worktree" => s.dialog = .CreateWorktree { repo_id: .None, create_new_branch: true }
+        "repo-settings" => s.dialog = .RepositorySettings { tab: .Remote, draft_fork_behavior: .ContributeToParent }
+        "reset" => s.dialog = .ResetConfirm { sha: s.commits[2].sha.clone(), short_sha: "9e771aa", summary: s.commits[2].summary.clone(), mode: .Mixed }
+        "settings-git" => s.dialog = .Preferences { tab: .Git }
+        "settings-integrations" => s.dialog = .Preferences { tab: .Integrations }
+        "settings-prompts" => s.dialog = .Preferences { tab: .Prompts }
+        "settings-advanced" => s.dialog = .Preferences { tab: .Advanced }
+        "repo-settings-ignored" => s.dialog = .RepositorySettings { tab: .IgnoredFiles, draft_fork_behavior: .ContributeToParent }
+        "repo-settings-git" => s.dialog = .RepositorySettings { tab: .GitConfig, draft_fork_behavior: .ContributeToParent }
+        "repo-settings-fork" => s.dialog = .RepositorySettings { tab: .ForkBehavior, draft_fork_behavior: .ContributeToParent }
+        "clone-url" => s.dialog = .CloneRepository { tab: .Url, selected_url: .None }
+        "clone-github" => s.dialog = .CloneRepository { tab: .GitHubCom, selected_url: .None }
+        "add-local" => s.dialog = .AddLocalRepository
+        "remove-repo" => s.dialog = .ConfirmRemoveRepo { repo_id: s.store.repositories[0].id.clone(), name: s.store.repositories[0].name.clone() }
+        "rename-branch" => s.dialog = .RenameBranch { old_name: "fix/windows-crlf" }
+        "squash" => s.dialog = .SquashCommits { target_sha: s.commits[1].sha.clone(), source_shas: [s.commits[0].sha.clone()] }
+        "cherry-pick" => s.dialog = .CherryPick { shas: [s.commits[1].sha.clone()], target_branch: .None }
+        "create-tag" => s.dialog = .CreateTag { target_sha: s.commits[0].sha.clone(), push_to_remote: true }
+        "force-push" => s.dialog = .ForcePushConfirm { branch: "main" }
+        "reword" => s.dialog = .RewordCommit { sha: s.commits[1].sha.clone(), short_sha: s.commits[1].short_sha.clone() }
+        "drop-commit" => s.dialog = .DropCommitConfirm { sha: s.commits[1].sha.clone(), short_sha: s.commits[1].short_sha.clone(), summary: s.commits[1].summary.clone() }
+        "discard-lines" => s.dialog = .DiscardSelectedLines { path: "apps/desktop/src/diff_view.rs", line_count: 4 }
+        "file-history" => { s.file_history_commits = s.commits.clone(); s.dialog = .FileHistory { path: "apps/desktop/src/diff_view.rs" } }
+        "compare" => { s.active_tab = .History; s.compare_mode = true }
+        "history-tree" => { s.active_tab = .History; s.store.prefs.changes_tree_view = true }
+        "diff-search" => s.diff_search_open = true
+        "diff-options" => s.diff_options_open = true
+        "context-menu" => {
+            s.context_menu = .Some(ContextMenuState { x: 120.0, y: 220.0, items: [
+                .Action { label: "Discard Changes…", shortcut: .None, danger: true, enabled: true, action: .DiscardFile("a") },
+                .Separator,
+                .Action { label: "Copy File Path", shortcut: .Some("⌘⇧C"), danger: false, enabled: true, action: .CopyFilePath("a") },
+                .Action { label: "Open in Editor", shortcut: .None, danger: false, enabled: false, action: .OpenFileInEditor("a") },
+            ] })
+            s.push_toast("Copied file path", false)
+            s.push_toast("fatal: could not read from remote repository", true)
+        }
+        _ => return false
+    }
+    true
+}

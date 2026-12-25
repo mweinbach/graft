@@ -1,0 +1,132 @@
+/// What the diff pane shows instead of lines, and its options popover.
+namespace graft.diff_view
+
+const OPTIONS_W: f32 = 276.0
+
+fn other_body(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.FileDiffData, source: Source, w: f32, h: f32) {
+    match d.kind {
+        .Text { .. } | .Empty => notice(t, mut v, graft.icons.FILE, "Empty file", "", h) { mut _v => {} }
+        .Image { previous, current } => image_body(s, t, mut v, previous, current, w, h)
+        .Binary { old_size, new_size } => {
+            let old: Option<str> = if old_size is .Some(n) { .Some(format_bytes(n)) } else { .None }
+            let new: Option<str> = if new_size is .Some(n) { .Some(format_bytes(n)) } else { .None }
+            notice(t, mut v, graft.icons.FILE, "Binary file", from_to(old, new), h) { mut _v => {} }
+        }
+        .Submodule(m) => {
+            let old: Option<str> = if m.old_oid is .Some(oid) { .Some(short_oid(oid)) } else { .None }
+            let new: Option<str> = if m.new_oid is .Some(oid) { .Some(short_oid(oid)) } else { .None }
+            notice(t, mut v, graft.icons.REPO, "Submodule", from_to(old, new), h) { mut v =>
+                let flags: Vec<str> = []
+                if m.has_modified_changes { flags.push("modified content") }
+                if m.has_untracked_changes { flags.push("untracked content") }
+                if !flags.is_empty() { graft.kit.text(mut v, "flags", std.text.join(flags, ", "), graft.theme.sm(), t.text_secondary) }
+            }
+        }
+        .LargeText { byte_len } => {
+            notice(t, mut v, graft.icons.FILE, "Large file", format_bytes(byte_len), h) { mut v =>
+                if source != .Stash { graft.kit.button(mut v, t, "show", "Show Diff", .Secondary, true, .Diff(.ShowLarge)) }
+            }
+        }
+    }
+}
+
+/// An icon, a title and an optional detail in the middle of the pane, with `more` under them.
+fn notice(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, glyph: str, title: str, detail: str, h: f32, more: |mut ui.View<graft.Msg>| -> ()) {
+    v.col("notice", ui.Box { h: graft.kit.pt(h), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", glyph, 32.0, t.text_muted)
+        graft.kit.text(mut v, "title", title, graft.theme.ui_medium(), t.text)
+        if !detail.is_empty() { graft.kit.text(mut v, "detail", detail, graft.theme.sm_medium(), t.text_secondary) }
+        more(mut v)
+    }
+}
+
+fn from_to(old: Option<str>, new: Option<str>) -> str {
+    if old is .Some(a) && new is .Some(b) { return "$a → $b" }
+    if old is .Some(a) { return a.clone() }
+    if new is .Some(b) { return b.clone() }
+    ""
+}
+
+fn short_oid(oid: str) -> str { if oid.len() > 7 && oid.is_char_boundary(7) { oid[0..7].clone() } else { oid.clone() } }
+
+/// `n` with one decimal in units of `unit`.
+fn tenths(n: u64, unit: u64) -> str {
+    let scaled = (n * 10 + unit / 2) / unit
+    "${scaled / 10}.${scaled % 10}"
+}
+
+fn format_bytes(n: u64) -> str {
+    if n < 1024 { "$n B" } else if n < 1024 * 1024 { "${tenths(n, 1024)} KB" } else { "${tenths(n, 1024 * 1024)} MB" }
+}
+
+fn several_files(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, h: f32) {
+    let count: u64 = 0
+    let additions: u32 = 0
+    let deletions: u32 = 0
+    for f in s.status.files {
+        if s.selected_change_paths.contains(f.path) {
+            count += 1
+            additions += f.additions
+            deletions += f.deletions
+        }
+    }
+    v.col("several-files", ui.Box { h: graft.kit.pt(h), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.icons.FILE, 32.0, t.text_muted)
+        graft.kit.text(mut v, "title", "Multiple Files Selected", graft.theme.md(), t.text)
+        v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            graft.kit.text(mut v, "files", "$count files", graft.theme.ui_font(), t.text_secondary)
+            count_label(mut v, "added", "+$additions", t.diff_add_text)
+            count_label(mut v, "removed", "-$deletions", t.diff_del_text)
+        }
+    }
+}
+
+fn option_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: graft.kit.pt(22.0), gap: 11.0, align: .Center, pad: ui.Insets { left: 3.0 } }) { mut v =>
+        v.on_click(.Diff(move msg))
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        graft.kit.check_mark(mut v, t, "box", graft.kit.Check.of(on))
+        graft.kit.line(mut v, "label", label, graft.theme.ui_font(), t.text)
+    }
+}
+
+/// The Diff Options popover under the gear. A press outside it closes it.
+fn options(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, source: Source) {
+    let hidden = hides_whitespace(s, source)
+    let diff = shown_diff(s, source)
+    let can_expand = source != .Stash && diff is .Some(d) && (d.kind is .Text { .. } || d.kind is .LargeText { .. })
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("options-layer", ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box.fill())
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.Diff(.ToggleOptions)) } else { .Pass } }
+        v.row("place", ui.Box { h: .Hug, justify: .End, pad: ui.Insets { top: HEADER_H + 4.0, right: 6.0 } }) { mut v =>
+            let face = v.style(ui.Style { overlay: false, clip_children: true, ..graft.kit.floating(t, graft.theme.RADIUS) })
+            v.col("options-card", ui.Box { style: face, w: graft.kit.pt(OPTIONS_W), h: .Hug }) { mut v =>
+                v.row("title", ui.Box { h: graft.kit.pt(35.0), align: .Center, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+                    graft.kit.line(mut v, "label", "Diff Options", graft.theme.ui_semibold(), t.text)
+                    graft.kit.icon_button(mut v, t, "close", graft.icons.X, "Close Diff Options", 22.0, false, .Diff(.ToggleOptions))
+                }
+                graft.kit.h_line(mut v, "title-line", t.border)
+                v.col("choices", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                    graft.kit.line(mut v, "display", "Diff display", graft.theme.sm_semibold(), t.text_secondary)
+                    mode_switch(s, t, mut v)
+                    v.col("whitespace", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                        graft.kit.line(mut v, "label", "Whitespace", graft.theme.sm_semibold(), t.text_secondary)
+                    }
+                    option_row(mut v, t, "hide-whitespace", "Hide whitespace changes", hidden, .ToggleWhitespace)
+                    if source == .Changes {
+                        if hidden { graft.kit.para(mut v, "note", "Line selection disabled while hiding whitespace", graft.theme.sm(), t.text_secondary) }
+                        option_row(mut v, t, "check-marks", "Show check marks in the gutter", s.store.prefs.show_diff_checkmarks, .ToggleCheckMarks)
+                    }
+                    if can_expand {
+                        v.col("expand", ui.Box { h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                            graft.kit.button_w(mut v, t, "expand-file", "Expand whole file", .Fill, .Secondary, true, .Diff(.ExpandFile))
+                        }
+                        if diff is .Some(d) && s.diff_context_by_file.contains(d.path) { graft.kit.button_w(mut v, t, "reset", "Reset context", .Fill, .Secondary, true, .Diff(.ResetContext)) }
+                    }
+                    graft.kit.button_w(mut v, t, "file-history", "View File History…", .Fill, .Secondary, true, .Diff(.FileHistory))
+                }
+            }
+        }
+    }
+}

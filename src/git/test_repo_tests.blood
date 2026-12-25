@@ -1,0 +1,55 @@
+/// A throwaway git repository for tests, with its own identity and none of the user's hooks or signing.
+/// Open one with `let r = TestRepo.open("label")?` followed by `defer TestRepo.close(move r)`.
+namespace graft.git
+
+pub linear struct TestRepo {
+    dir: std.r#test.TempDir
+    pub path: str
+}
+
+pub fn TestRepo.open(label: str) -> TestRepo needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let dir = std.r#test.TempDir.with_prefix("graft-$label-")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.path()
+    let g = Session {}
+    let setup: Vec<Vec<str>> = [
+        ["init", "-b", "main"]
+        ["config", "user.name", "Graft Test"]
+        ["config", "user.email", "test@example.com"]
+        ["config", "commit.gpgsign", "false"]
+        ["config", "core.hooksPath", "/dev/null"]
+        ["config", "core.autocrlf", "false"]
+    ]
+    for args in setup {
+        let _ = run_git(mut g, path, args, DEFAULT_TIMEOUT)?
+    }
+    TestRepo { dir: move dir, path }
+}
+
+pub fn TestRepo.close(move r: TestRepo) needs { std.sys.Fs } {
+    let TestRepo { dir, .. } = move r
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+/// Runs git here and returns its trimmed stdout.
+pub fn TestRepo.git(r: TestRepo, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let g = Session {}
+    run_git(mut g, r.path, args, DEFAULT_TIMEOUT)?.text().trim()
+}
+
+pub fn TestRepo.file(r: TestRepo, name: str) -> str { std.path.join(r.path, name) }
+
+pub fn TestRepo.write(r: TestRepo, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = r.file(name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? r.path.clone())?
+    std.sys.write_text(path, text)?
+}
+
+pub fn TestRepo.read(r: TestRepo, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(r.file(name))? }
+
+/// Writes `name`, stages it and commits it.
+pub fn TestRepo.commit(r: TestRepo, name: str, text: str, message: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    r.write(name, text)?
+    let _ = r.git(["add", "--", name.clone()])?
+    let _ = r.git(["commit", "-m", message.clone()])?
+}

@@ -1,0 +1,134 @@
+namespace graft.dialogs.info
+
+fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+fn scene(name: str) -> graft.AppState {
+    let s = graft.AppState {}
+    assert(s.load_scene(name))
+    s.fixture_mode = false
+    s.worker_up = true
+    s
+}
+
+fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds: ui.Cmds<graft.Msg> = ui.Cmds.new()
+    update(mut s, move m, mut cmds)
+}
+
+fn check(status: graft.git.CheckStatus, run: Option<u64>, external: Option<str>) -> graft.git.CheckRun {
+    graft.git.CheckRun { status, workflow_run_id: run, is_rerequestable: external is .Some(_), external_id: external.clone() }
+}
+
+fn body(key: str) -> ui.Id { graft.shell.dialog_body_id().child(key) }
+
+test "conflicts come from the operation, else from the status" {
+    let s = scene("conflicts")
+    assert(conflicted_files(s).len() == 2)
+    s.status.operation = .Bisecting
+    assert(conflicted_files(s).is_empty())
+    s.status.files[0].status = .Conflicted
+    s.status.files[0].conflict_markers = 2
+    let files = conflicted_files(s)
+    assert(files.len() == 1 && files[0].path == s.status.files[0].path && files[0].conflict_markers == 2)
+}
+
+test "the conflicts dialog says what is left to do" {
+    assert(conflicts_subtitle(1, true) == "Resolve 1 conflicted file before continuing.")
+    assert(conflicts_subtitle(2, false) == "Resolve 2 conflicted files before continuing.")
+    assert(conflicts_subtitle(0, true) == "All conflicts are resolved — ready to continue.")
+    assert(conflicts_subtitle(0, false) == "All conflicts are resolved.")
+}
+
+test "continuing waits until every conflict is resolved" {
+    let s = scene("conflicts")
+    send(mut s, .ContinueOperation)
+    assert(s.outbox.is_empty() && s.dialog == .MergeConflicts)
+    s.status.operation = .Merging { source_branch: .None, conflicts: [] }
+    send(mut s, .ContinueOperation)
+    assert(s.outbox.len() == 1 && s.outbox[0].cmd is .ContinueOp { .. })
+    assert(s.dialog == .None)
+}
+
+test "aborting is refused while something else runs" {
+    let s = scene("conflicts")
+    s.progress = .Some(graft.git.GitProgress {})
+    send(mut s, .AbortOperation)
+    assert(s.outbox.is_empty())
+    s.progress = .None
+    send(mut s, .AbortOperation)
+    assert(s.outbox[0].cmd is .AbortOp { .. } && s.dialog == .None)
+}
+
+test "clicking a conflicted path previews the file" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = scene("conflicts")
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    let path = body("files").child("list").child("list").index(0).child("file").child("name").child("path")
+    let .Some(r) = w.rect_of(path) else { assert(false); return }
+    w.input_with(mut s, ui.Input.Down { x: r.x + 10.0, y: r.y + 5.0 }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Up { x: r.x + 10.0, y: r.y + 5.0 }, graft.draw, on)
+    assert(s.conflict_preview_path == .Some("apps/desktop/src/diff_view.rs") && s.conflict_preview_loading)
+    assert(s.outbox[0].cmd is .LoadConflictPreview { .. })
+    s.conflict_preview_loading = false
+    s.conflict_preview_text = "<<<<<<< ours\n=======\n>>>>>>> theirs\n"
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    assert(w.rect_of(body("preview")) is .Some(_))
+}
+
+test "a thousand conflicts still fit the window's nodes" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let s = scene("conflicts")
+    s.status.operation = .Reverting { conflicts: [graft.git.ConflictFile { path: "f$i" } for i in 0..1000] }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+    assert(w.rect_of(body("unmarked")) is .Some(_))
+}
+
+test "times and links of a check" {
+    assert(check_time(48) == "48s" && check_time(60) == "1m 0s" && check_time(3725) == "62m 5s")
+    assert(is_web_url("HTTPS://example.com") && is_web_url("http://x"))
+    assert(!is_web_url("file:///etc/passwd") && !is_web_url(""))
+}
+
+test "each run is asked for once, in order" {
+    let checks = [check(.Failure, .Some(9), .None), check(.Success, .Some(4), .None), check(.Failure, .Some(9), .None), check(.Failure, .None, .None)]
+    assert(workflow_runs(checks, false) == [4, 9])
+    assert(workflow_runs(checks, true) == [9])
+    let origin = [check(.Success, .None, .Some("b")), check(.Failure, .None, .Some("a")), check(.Success, .None, .Some("b"))]
+    assert(origin_checks(origin, false) == ["a", "b"])
+    assert(origin_checks(origin, true) == ["a"])
+}
+
+test "refreshing and re-running checks" {
+    let s = scene("pr-checks")
+    send(mut s, .RefreshChecks { pr: 42 })
+    assert(s.outbox[0].cmd is .FetchCheckRuns { .. })
+    assert(s.toasts.len() > 0)
+    let before = s.outbox.len()
+    send(mut s, .RerunChecks { pr: 42, failed_only: true })
+    assert(s.outbox.len() == before)
+    send(mut s, .RerunChecks { pr: 42, failed_only: false })
+    assert(s.outbox.len() > before && s.outbox[before].cmd is .RerunWorkflow { failed_only: false, .. })
+    s.progress = .Some(graft.git.GitProgress {})
+    let sent = s.outbox.len()
+    send(mut s, .RerunChecks { pr: 42, failed_only: false })
+    send(mut s, .RerunCheck("x"))
+    assert(s.outbox.len() == sent)
+}
+
+test "every dialog draws, with or without its subject" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    let sh = ui.FakeShell {}
+    let s = scene("pr-checks")
+    for d in [graft.Dialog.PrChecks { pr_number: 42 }, graft.Dialog.PrChecks { pr_number: 7 }, graft.Dialog.KeyboardShortcuts, graft.Dialog.About] {
+        s.dialog = d.clone()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+        assert(w.rect_of(ui.key("graft-root").child("dialog").child("centre").child("card")) is .Some(_))
+    }
+}

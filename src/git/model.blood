@@ -1,0 +1,893 @@
+/// Graft's data model: repositories, branches, diffs, commits, accounts and preferences.
+///
+/// The persisted types keep the JSON names the earlier Rust app wrote, so an existing store still opens.
+namespace graft.git
+
+/// A half-open byte range inside a line of text.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+/// Everything a Git, GitHub, Origin, OpenCode or storage operation can fail with.
+@derive(Eq)
+pub enum Error {
+    CommandFailed { code: i32, stderr: str }
+    Timeout { cmd: str, secs: u64 }
+    NotARepository(str)
+    MissingRepository(str)
+    Conflict { files: Vec<ConflictFile> }
+    AuthRequired { host: str }
+    PushRejectedNeedsPull { stderr: str }
+    GitHubApi { status: u16, message: str }
+    Origin(str)
+    OpenCode(str)
+    InvalidInput(str)
+    Io(str)
+    Json(str)
+}
+
+/// The sentence shown to the user for `e`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .CommandFailed { code, stderr } => "git command failed ($code): $stderr"
+        .Timeout { cmd, secs } => "git command timed out after ${secs}s: $cmd"
+        .NotARepository(path) => "not a git repository: $path"
+        .MissingRepository(path) => "repository path is missing: $path"
+        .Conflict { files } => "merge or rebase conflict in ${files.len()} file(s)"
+        .AuthRequired { host } => "authentication required for $host"
+        .PushRejectedNeedsPull { .. } => "remote rejected push (pull required)"
+        .GitHubApi { status, message } => "github api error ($status): $message"
+        .Origin(text) => "origin error: $text"
+        .OpenCode(text) => "opencode error: $text"
+        .InvalidInput(text) => "invalid input: $text"
+        .Io(text) => "i/o error: $text"
+        .Json(text) => "json error: $text"
+    }
+}
+
+/// The OpenCode model that writes commit messages unless another is chosen (`provider/model#variant`).
+pub const DEFAULT_OPENCODE_MODEL: str = "opencode/deepseek-v4.1-flash-ultra-fast#low"
+
+/// Which hosting forge an account or repository belongs to.
+@derive(Copy, Eq)
+pub enum ForgeKind {
+    GitHub
+    Origin
+}
+
+/// Where a repository is hosted, used for grouping in the Repository List foldout.
+@derive(Eq)
+pub enum RepoHost {
+    GitHub { owner: str, name: str, enterprise_host: Option<str> }
+    Origin { owner: str, name: str, host: str }
+    Other
+}
+
+/// Fork workflow preference (mirrors GitHub Desktop Repository Settings -> Fork Behavior).
+@derive(Copy, Eq)
+pub enum ForkBehavior {
+    ContributeToParent
+    ForMyOwnPurposes
+}
+
+/// A local repository entry tracked by the app.
+@derive(Eq)
+pub struct Repository {
+    pub id: str = ""
+    pub path: str = ""
+    pub name: str = ""
+    pub alias: Option<str> = .None
+    pub host: RepoHost = .Other
+    pub remote_url: Option<str> = .None
+    pub is_private: bool = false
+    pub is_fork: bool = false
+    pub parent_full_name: Option<str> = .None
+    pub fork_behavior: ForkBehavior = .ContributeToParent
+    pub default_branch: str = ""
+    pub missing: bool = false
+    pub last_opened_epoch: i64 = 0
+    pub last_fetched_epoch: Option<i64> = .None
+    /// Cached summary indicators for the repository list foldout.
+    pub cached_dirty: bool = false
+    pub cached_branch: str = ""
+    pub cached_ahead: u32 = 0
+    pub cached_behind: u32 = 0
+    /// Origin mirror status (`"inbound"`, `"outbound"`, `"no-mirror"`), when hosted on Origin.
+    pub origin_mirror_status: Option<str> = .None
+}
+
+/// Ahead / behind commit counts against upstream or another ref.
+@derive(Copy, Eq)
+pub struct AheadBehind {
+    pub ahead: u32 = 0
+    pub behind: u32 = 0
+}
+
+/// Local or remote branch reference.
+@derive(Copy, Eq)
+pub enum BranchKind {
+    Local
+    Remote
+}
+
+/// A Git branch entry.
+@derive(Eq)
+pub struct Branch {
+    pub name: str = ""
+    pub short_name: str = ""
+    pub kind: BranchKind = .Local
+    pub upstream: Option<str> = .None
+    pub tip_sha: str = ""
+    pub tip_timestamp: i64 = 0
+    pub tip_author: str = ""
+    pub is_head: bool = false
+    pub is_default: bool = false
+    pub ahead_behind: Option<AheadBehind> = .None
+}
+
+/// A Git worktree entry (GitHub Desktop 3.5.13+ Worktree dropdown).
+@derive(Eq)
+pub struct WorktreeInfo {
+    pub path: str = ""
+    pub name: str = ""
+    pub branch: Option<str> = .None
+    pub head_sha: str = ""
+    pub is_main: bool = false
+    pub is_bare: bool = false
+    pub is_detached: bool = false
+    pub is_locked: bool = false
+    pub lock_reason: Option<str> = .None
+    pub is_prunable: bool = false
+    pub missing: bool = false
+}
+
+/// Active multi-step Git operation detected in `.git/`.
+@derive(Eq)
+pub enum RepoOperationState {
+    None
+    Merging { source_branch: Option<str>, conflicts: Vec<ConflictFile> }
+    Rebasing { onto_branch: Option<str>, current_step: u32, total_steps: u32, conflicts: Vec<ConflictFile> }
+    CherryPicking { commits_remaining: u32, conflicts: Vec<ConflictFile> }
+    Reverting { conflicts: Vec<ConflictFile> }
+    Bisecting
+}
+
+/// A file currently containing merge/rebase conflict markers.
+@derive(Eq)
+pub struct ConflictFile {
+    pub path: str = ""
+    pub conflict_markers: u64 = 0
+    pub our_status: str = ""
+    pub their_status: str = ""
+}
+
+/// Dry-run merge preview computed via `git merge-tree`.
+@derive(Eq)
+pub struct MergeTreePreview {
+    pub target_branch: str = ""
+    pub source_branch: str = ""
+    pub commits_to_merge: u32 = 0
+    pub conflicting_files: Vec<str> = []
+    pub is_already_up_to_date: bool = false
+}
+
+/// Status of a changed file in the working tree or commit.
+@derive(Copy, Eq)
+pub enum FileStatusKind {
+    New
+    Modified
+    Deleted
+    Renamed
+    Copied
+    Conflicted
+    Untracked
+}
+
+/// Partial staging selection for a single changed file.
+@derive(Eq)
+pub enum LineSelection {
+    All
+    None
+    Partial(Vec<u64>)
+}
+
+/// One changed file in the working tree (Changes tab) or in a commit (History tab).
+@derive(Eq)
+pub struct FileChange {
+    pub path: str = ""
+    pub old_path: Option<str> = .None
+    pub status: FileStatusKind = .Modified
+    pub staged_status: Option<u8> = .None
+    pub unstaged_status: Option<u8> = .None
+    pub is_submodule: bool = false
+    pub conflict_markers: u64 = 0
+    pub additions: u32 = 0
+    pub deletions: u32 = 0
+    pub selection: LineSelection = .All
+}
+
+/// Full working-tree status snapshot returned by `status::read_status`.
+@derive(Eq)
+pub struct WorkingTreeStatus {
+    pub current_branch: Option<str> = .None
+    pub head_sha: Option<str> = .None
+    pub is_detached: bool = false
+    pub is_unborn: bool = false
+    pub upstream: Option<str> = .None
+    pub ahead_behind: AheadBehind = AheadBehind {}
+    pub files: Vec<FileChange> = []
+    pub operation: RepoOperationState = .None
+    pub has_stash_for_branch: bool = false
+    pub stashes: Vec<StashEntry> = []
+    pub repo_path: str = ""
+}
+
+/// Kind of line inside a diff hunk.
+@derive(Copy, Eq)
+pub enum DiffLineKind {
+    Context
+    Added
+    Removed
+    HunkHeader
+}
+
+/// One line in a parsed text diff.
+@derive(Eq)
+pub struct DiffLine {
+    pub kind: DiffLineKind = .Context
+    pub old_line: Option<u32> = .None
+    pub new_line: Option<u32> = .None
+    pub text: str = ""
+    pub no_newline: bool = false
+    /// Intra-line word-diff byte ranges inside `text`.
+    pub word_highlights: Vec<Span> = []
+    /// Stable flat index inside the file's diff (used for partial line selection).
+    pub flat_index: u64 = 0
+}
+
+/// One hunk in a parsed text diff.
+@derive(Eq)
+pub struct DiffHunk {
+    pub header: str = ""
+    pub section_heading: str = ""
+    pub old_start: u32 = 0
+    pub old_count: u32 = 0
+    pub new_start: u32 = 0
+    pub new_count: u32 = 0
+    pub lines: Vec<DiffLine> = []
+    /// True if there are hidden context lines immediately above this hunk.
+    pub can_expand_up: bool = false
+    /// True if there are hidden context lines immediately below this hunk.
+    pub can_expand_down: bool = false
+}
+
+/// Image payload for visual image diffing (2-up, Swipe, Onion Skin, Diff).
+@derive(Eq)
+pub struct ImageBlob {
+    pub bytes: Vec<u8> = []
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub byte_len: u64 = 0
+    pub mime: str = ""
+}
+
+/// Submodule diff metadata.
+@derive(Eq)
+pub struct SubmoduleDiff {
+    pub full_path: str = ""
+    pub old_oid: Option<str> = .None
+    pub new_oid: Option<str> = .None
+    pub has_modified_changes: bool = false
+    pub has_untracked_changes: bool = false
+}
+
+/// Structured diff content for one file.
+@derive(Eq)
+pub enum FileDiffKind {
+    Text { hunks: Vec<DiffHunk>, max_line_number: u32, is_eof_newline_changed: bool, total_lines: u64 }
+    Image { previous: Option<ImageBlob>, current: Option<ImageBlob> }
+    Binary { old_size: Option<u64>, new_size: Option<u64> }
+    Submodule(SubmoduleDiff)
+    LargeText { byte_len: u64 }
+    Empty
+}
+
+/// Complete parsed diff for one selected file.
+@derive(Eq)
+pub struct FileDiffData {
+    pub path: str = ""
+    pub old_path: Option<str> = .None
+    pub status: FileStatusKind = .Modified
+    pub additions: u32 = 0
+    pub deletions: u32 = 0
+    pub kind: FileDiffKind = .Empty
+    pub raw_patch: str = ""
+}
+
+/// A Git commit in History.
+@derive(Eq)
+pub struct Commit {
+    pub sha: str = ""
+    pub short_sha: str = ""
+    pub parent_shas: Vec<str> = []
+    pub summary: str = ""
+    pub body: str = ""
+    pub author_name: str = ""
+    pub author_email: str = ""
+    pub author_timestamp: i64 = 0
+    pub committer_name: str = ""
+    pub committer_email: str = ""
+    pub committer_timestamp: i64 = 0
+    pub co_authors: Vec<CoAuthor> = []
+    pub tags: Vec<str> = []
+    /// Branch/HEAD ref decorations parsed from `git log %D` (excluding `tag: `).
+    pub refs: Vec<str> = []
+    pub is_unpushed: bool = false
+}
+
+/// Co-author entry parsed from or written to `Co-authored-by:` trailers.
+@derive(Eq)
+pub struct CoAuthor {
+    pub name: str = ""
+    pub email: str = ""
+    pub username: Option<str> = .None
+}
+
+/// Detailed view of a selected commit (or multi-commit range) in History.
+@derive(Eq)
+pub struct CommitDetails {
+    pub commits: Vec<Commit> = []
+    pub files: Vec<FileChange> = []
+    pub total_additions: u32 = 0
+    pub total_deletions: u32 = 0
+}
+
+/// A Git stash entry (GitHub Desktop surfaces one stash per branch plus full list).
+@derive(Eq)
+pub struct StashEntry {
+    pub index: u64 = 0
+    pub ref_name: str = ""
+    pub branch_name: str = ""
+    pub message: str = ""
+    pub timestamp: i64 = 0
+    pub files: Vec<FileChange> = []
+    /// Whether `files` has been lazily fetched via `load_stash_files`.
+    pub files_loaded: bool = false
+}
+
+/// A Git tag entry.
+@derive(Eq)
+pub struct TagInfo {
+    pub name: str = ""
+    pub target_sha: str = ""
+    pub is_annotated: bool = false
+    pub is_pushed: bool = false
+}
+
+/// Branch comparison result (History -> Compare to Branch).
+@derive(Eq)
+pub struct BranchCompare {
+    pub base_branch: str = ""
+    pub ahead: Vec<Commit> = []
+    pub behind: Vec<Commit> = []
+}
+
+/// Undoable last local commit (drives the Undo Commit animated banner).
+@derive(Eq)
+pub struct UndoCommitInfo {
+    pub sha: str = ""
+    pub short_sha: str = ""
+    pub summary: str = ""
+    pub body: str = ""
+    pub co_authors: Vec<CoAuthor> = []
+    pub timestamp: i64 = 0
+}
+
+/// GitHub account (GitHub.com or GitHub Enterprise).
+@derive(Eq)
+pub struct GitAccount {
+    pub id: str = ""
+    pub login: str = ""
+    pub name: str = ""
+    pub email: str = ""
+    pub endpoint: str = ""
+    pub avatar_url: Option<str> = .None
+    /// Token kept in memory / keychain; redacted in Debug.
+    pub token: str = ""
+    pub is_enterprise: bool = false
+    pub forge: ForgeKind = .GitHub
+}
+
+/// Remote repository returned by GitHub API for the Clone dialog.
+@derive(Eq)
+pub struct RemoteRepoInfo {
+    pub full_name: str = ""
+    pub owner: str = ""
+    pub name: str = ""
+    pub description: Option<str> = .None
+    pub clone_url: str = ""
+    pub ssh_url: str = ""
+    pub html_url: str = ""
+    pub is_private: bool = false
+    pub is_fork: bool = false
+    pub default_branch: str = ""
+    pub updated_at: str = ""
+    pub is_enterprise: bool = false
+    pub account_id: str = ""
+    pub forge: ForgeKind = .GitHub
+    pub mirror_status: Option<str> = .None
+}
+
+/// CI check conclusion / status.
+@derive(Copy, Eq)
+pub enum CheckStatus {
+    Success
+    Failure
+    Pending
+    Neutral
+    Skipped
+    Cancelled
+}
+
+/// A single GitHub Actions / Check Run item.
+@derive(Eq)
+pub struct CheckRun {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub app_name: str = ""
+    pub status: CheckStatus = .Pending
+    pub conclusion: Option<str> = .None
+    pub details_url: Option<str> = .None
+    pub duration_secs: Option<u64> = .None
+    pub workflow_run_id: Option<u64> = .None
+    /// String check-run identifier on Origin (used for `POST .../check-runs/{id}/rerequest`).
+    pub external_id: Option<str> = .None
+    /// Whether this check run can be re-requested individually (Origin).
+    pub is_rerequestable: bool = false
+}
+
+/// An open Pull Request on GitHub.
+@derive(Eq)
+pub struct PullRequest {
+    pub number: u64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub author_login: str = ""
+    pub head_ref: str = ""
+    pub head_sha: str = ""
+    pub head_repo_clone_url: Option<str> = .None
+    pub base_ref: str = ""
+    pub draft: bool = false
+    pub html_url: str = ""
+    pub updated_at: str = ""
+    pub ci_status: Option<CheckStatus> = .None
+    pub checks: Vec<CheckRun> = []
+    /// Parent pull request number when this PR is stacked on Origin.
+    pub stack_parent_number: Option<u64> = .None
+}
+
+/// GitHub Issue / Collaborator item for commit message `#` / `@` autocompletion.
+@derive(Eq)
+pub struct AutocompleteItem {
+    pub key: str = ""
+    pub label: str = ""
+    pub subtitle: str = ""
+    pub insert_text: str = ""
+    pub is_issue: bool = false
+}
+
+/// Diff display layout mode.
+@derive(Copy, Eq)
+pub enum DiffLayoutMode {
+    Unified
+    Split
+}
+
+/// Image diff comparison mode (mirrors GitHub Desktop 4 modes).
+@derive(Copy, Eq)
+pub enum ImageDiffMode {
+    TwoUp
+    Swipe
+    OnionSkin
+    Difference
+}
+
+/// App theme preference.
+@derive(Copy, Eq)
+pub enum ThemePreference {
+    Dark
+    Light
+    System
+}
+
+/// Detected external editor on the host OS.
+@derive(Eq)
+pub struct ExternalEditor {
+    pub id: str = ""
+    pub name: str = ""
+    pub command: str = ""
+    pub bundle_id: Option<str> = .None
+}
+
+/// Detected external shell/terminal on the host OS.
+@derive(Eq)
+pub struct ExternalShell {
+    pub id: str = ""
+    pub name: str = ""
+    pub command: str = ""
+}
+
+/// Git reset mode.
+@derive(Copy, Eq)
+pub enum ResetMode {
+    Soft
+    Mixed
+    Hard
+}
+
+/// Per-repository persisted UI preferences.
+@derive(Eq)
+pub struct RepoUiPrefs {
+    pub last_branch: Option<str> = .None
+    pub last_worktree: Option<str> = .None
+}
+
+/// Global application preferences persisted to disk.
+@derive(Eq)
+pub struct AppPrefs {
+    pub theme: ThemePreference = .Dark
+    pub diff_mode: DiffLayoutMode = .Unified
+    pub hide_whitespace_changes: bool = false
+    pub hide_whitespace_history: bool = false
+    pub show_diff_checkmarks: bool = true
+    pub prefer_absolute_dates: bool = false
+    pub confirm_discard_changes: bool = true
+    pub confirm_discard_changes_permanently: bool = true
+    pub confirm_force_push: bool = true
+    pub confirm_undo_commit: bool = false
+    pub confirm_branch_delete: bool = true
+    pub confirm_stash_overwrite: bool = true
+    pub confirm_repo_removal: bool = true
+    pub background_fetch_enabled: bool = true
+    pub background_fetch_interval_secs: u64 = 300
+    pub selected_editor_id: str = "cursor"
+    pub selected_shell_id: str = "terminal"
+    pub default_branch_name: str = "main"
+    pub git_user_name: str = ""
+    pub git_user_email: str = ""
+    pub clone_base_dir: str = ""
+    pub sidebar_width: u32 = 260
+    pub commit_files_width: u32 = 240
+    pub repo_prefs: Map<str, RepoUiPrefs> = []
+    pub changes_tree_view: bool = false
+    pub history_tree_view: bool = false
+    pub history_all_branches: bool = false
+    pub show_commit_graph: bool = true
+    pub diff_wrap_lines: bool = false
+    pub window_width: Option<u32> = .None
+    pub window_height: Option<u32> = .None
+    pub opencode_model: str = DEFAULT_OPENCODE_MODEL
+}
+
+/// Complete persisted app store saved atomically to disk.
+pub struct PersistedStore {
+    pub repositories: Vec<Repository> = []
+    pub selected_repo_id: Option<str> = .None
+    pub accounts: Vec<GitAccount> = []
+    pub prefs: AppPrefs = AppPrefs {}
+}
+
+/// Progress update emitted during long-running git operations (fetch, pull, push, clone).
+pub struct GitProgress {
+    pub title: str = ""
+    pub description: str = ""
+    /// 0.0..=1.0, or None for indeterminate.
+    pub fraction: Option<f32> = .None
+}
+
+/// Options for initializing a new repository.
+@derive(Eq)
+pub struct InitRepoOptions {
+    pub path: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub init_readme: bool = false
+    pub gitignore_template: Option<str> = .None
+    pub license_template: Option<str> = .None
+    pub default_branch: str = ""
+}
+
+/// Options for publishing a local repository to GitHub.
+@derive(Eq)
+pub struct PublishRepoOptions {
+    pub name: str = ""
+    pub description: str = ""
+    pub private: bool = false
+    pub org: Option<str> = .None
+}
+
+/// Commit options passed to `commit_ops::create_commit`.
+@derive(Eq)
+pub struct CommitRequest {
+    pub summary: str = ""
+    pub description: str = ""
+    pub co_authors: Vec<CoAuthor> = []
+    pub amend: bool = false
+    pub files: Vec<FileChange> = []
+}
+
+/// A configured Git remote (fetch and push URLs).
+@derive(Eq)
+pub struct RemoteInfo {
+    pub name: str = ""
+    pub fetch_url: str = ""
+    pub push_url: str = ""
+}
+
+/// A Git reflog entry for history inspection and recovery.
+@derive(Eq)
+pub struct ReflogEntry {
+    pub selector: str = ""
+    pub sha: str = ""
+    pub short_sha: str = ""
+    pub action: str = ""
+    pub message: str = ""
+    pub timestamp: i64 = 0
+}
+
+/// Options for creating a pull request (GitHub or Origin).
+@derive(Eq)
+pub struct CreatePrOptions {
+    pub title: str = ""
+    pub body: str = ""
+    pub head: str = ""
+    pub base: str = ""
+    pub draft: bool = false
+    /// Optional parent pull request number to stack onto (Origin only).
+    pub stack_on: Option<u64> = .None
+}
+
+/// Recorded execution of a git command for the Activity / Command Log viewer.
+@derive(Eq)
+pub struct GitCommandLog {
+    pub id: u64 = 0
+    pub command: str = ""
+    pub repo_name: str = ""
+    pub exit_code: i32 = 0
+    pub duration_ms: u64 = 0
+    pub stderr: str = ""
+    pub stdout_preview: str = ""
+    pub timestamp_epoch: i64 = 0
+}
+
+/// Resolution strategy for a conflicted working-tree file.
+@derive(Copy, Eq)
+pub enum ConflictResolution {
+    Ours
+    Theirs
+    Both
+    MarkResolved
+}
+
+/// A chat model exposed by the local OpenCode service (`GET /api/model`).
+@derive(Eq)
+pub struct OpenCodeModelInfo {
+    pub provider_id: str = ""
+    pub model_id: str = ""
+    pub name: str = ""
+    pub variants: Vec<str> = []
+}
+
+/// Summary and optional body produced by read-only commit message generation.
+@derive(Eq)
+pub struct GeneratedCommitMessage {
+    pub summary: str = ""
+    pub description: str = ""
+}
+
+/// Computed multi-lane graph topology for one commit row in History.
+@derive(Eq)
+pub struct CommitGraphRow {
+    pub lane: u64 = 0
+    pub color: u64 = 0
+    pub width_lanes: u64 = 0
+    /// Lanes entering the top of the row: `(lane, color)`.
+    pub incoming: Vec<(u64, u64)> = []
+    /// Edges exiting the row downward: `(from_lane, to_lane, color)`.
+    pub outgoing: Vec<(u64, u64, u64)> = []
+    pub is_merge: bool = false
+}
+
+
+pub fn ForgeKind.display_name(k: ForgeKind) -> str { if k == .Origin { "Origin" } else { "GitHub" } }
+
+/// `owner` and `name` on the host, when the repository has one.
+@derive(Eq)
+pub struct OwnerRepo {
+    pub owner: str
+    pub name: str
+}
+
+pub fn RepoHost.is_origin(h: RepoHost) -> bool { h is .Origin { .. } }
+
+pub fn RepoHost.forge_name(h: RepoHost) -> str {
+    match h {
+        .GitHub { .. } => "GitHub"
+        .Origin { .. } => "Origin"
+        .Other => "Remote"
+    }
+}
+
+pub fn RepoHost.owner_repo(h: RepoHost) -> Option<OwnerRepo> {
+    match h {
+        .GitHub { owner, name, .. } => .Some(OwnerRepo { owner: owner.clone(), name: name.clone() })
+        .Origin { owner, name, .. } => .Some(OwnerRepo { owner: owner.clone(), name: name.clone() })
+        .Other => .None
+    }
+}
+
+/// The alias the user gave the repository, else its name.
+pub fn Repository.display_name(r: Repository) -> str {
+    match r.alias {
+        .Some(alias) => alias.clone()
+        .None => r.name.clone()
+    }
+}
+
+pub fn Repository.is_origin(r: Repository) -> bool { r.host.is_origin() }
+
+pub fn Repository.is_origin_inbound_mirror(r: Repository) -> bool {
+    if !r.is_origin() { return false }
+    if r.origin_mirror_status is .Some(status) { status == "inbound" } else { false }
+}
+
+/// The heading the repository sits under in the repository list.
+pub fn Repository.group_name(r: Repository) -> str {
+    match r.host {
+        .GitHub { enterprise_host, .. } => if enterprise_host is .Some(host) { host.clone() } else { "GitHub.com" }
+        .Origin { host, .. } => if lower(host) == "origin.cursor.com" { "Origin" } else { "Origin ($host)" }
+        .Other => "Other"
+    }
+}
+
+pub fn Repository.owner_repo(r: Repository) -> Option<OwnerRepo> { r.host.owner_repo() }
+
+/// ASCII lower case of `text`; other bytes stay as they are.
+pub fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn FileStatusKind.short_label(k: FileStatusKind) -> str {
+    match k {
+        .New => "A"
+        .Untracked => "A"
+        .Modified => "M"
+        .Deleted => "D"
+        .Renamed => "R"
+        .Copied => "C"
+        .Conflicted => "!"
+    }
+}
+
+pub fn LineSelection.is_all(s: LineSelection) -> bool { s is .All }
+
+pub fn LineSelection.is_none(s: LineSelection) -> bool { s is .None }
+
+/// Where `value` is, or would go, in the ascending `items`.
+priv fn lower_bound(items: Vec<u64>, value: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid] < value { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether the ascending `items` hold `value`.
+pub fn sorted_contains(items: Vec<u64>, value: u64) -> bool {
+    let at = lower_bound(items, value)
+    at < items.len() && items[at] == value
+}
+
+pub fn LineSelection.is_line_selected(s: LineSelection, flat: u64) -> bool {
+    match s {
+        .All => true
+        .None => false
+        .Partial(lines) => sorted_contains(lines, flat)
+    }
+}
+
+/// The selected lines of a file whose changed lines are `diffable`, in ascending order.
+pub fn LineSelection.lines(s: LineSelection, diffable: Vec<u64>) -> Vec<u64> {
+    match s {
+        .All => diffable.clone()
+        .None => []
+        .Partial(lines) => lines.clone()
+    }
+}
+
+/// Selects or clears every line in `lines`, given all the changed lines of the file in ascending order.
+pub fn LineSelection.set_range(mut s: LineSelection, lines: Vec<u64>, selected: bool, diffable: Vec<u64>) {
+    let wanted = lines.clone()
+    wanted.sort()
+    let current = s.lines(diffable)
+    let kept: Vec<u64> = []
+    for line in diffable {
+        let on = if sorted_contains(wanted, line) { selected } else { sorted_contains(current, line) }
+        if on { kept.push(line) }
+    }
+    s = LineSelection.normalize(move kept, diffable)
+}
+
+pub fn LineSelection.toggle_line(mut s: LineSelection, flat: u64, diffable: Vec<u64>) {
+    let on = !s.is_line_selected(flat)
+    s.set_range([flat], on, diffable)
+}
+
+/// The simplest selection for `lines`: everything, nothing, or just those.
+pub fn LineSelection.normalize(move lines: Vec<u64>, diffable: Vec<u64>) -> LineSelection {
+    let kept = move lines
+    kept.retain { line => sorted_contains(diffable, line) }
+    if kept.is_empty() { return .None }
+    if kept.len() == diffable.len() { return .All }
+    .Partial(move kept)
+}
+
+/// The last component of `path`.
+pub fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' { break }
+        i -= 1
+    }
+    let tail: view str = path[i..path.len()]
+    tail.clone()
+}
+
+/// Everything before the last component of `path`, without its slash.
+pub fn dir_name(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == '/' {
+            let head: view str = path[0..i - 1]
+            return .Some(head.to_owned())
+        }
+        i -= 1
+    }
+    .None
+}
+
+pub fn FileChange.file_name(f: FileChange) -> str { base_name(f.path) }
+
+pub fn FileChange.dir(f: FileChange) -> Option<str> { dir_name(f.path) }
+
+/// The flat indices of every added or removed line, ascending.
+pub fn FileDiffData.diffable_lines(d: FileDiffData) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if d.kind is .Text { hunks, .. } {
+        for hunk in hunks {
+            for line in hunk.lines {
+                if line.kind is .Added | .Removed { out.push(line.flat_index) }
+            }
+        }
+    }
+    out
+}
+
+pub fn GitAccount.is_origin(a: GitAccount) -> bool { a.forge == .Origin }
+
+pub fn GitAccount.provider_label(a: GitAccount) -> str {
+    if a.is_origin() { return "Origin" }
+    if a.is_enterprise { "Enterprise" } else { "GitHub.com" }
+}
+
+/// `provider/model`, without a variant.
+pub fn OpenCodeModelInfo.key(m: OpenCodeModelInfo) -> str { "${m.provider_id}/${m.model_id}" }

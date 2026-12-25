@@ -1,0 +1,36 @@
+namespace graft
+
+fn request(seq: u64, move cmd: BgCommand) -> BgRequest { BgRequest { generation: 1, seq, cmd: move cmd } }
+
+test "a commit waits for a fetch of the same repository" {
+    let q = Scheduler {}
+    let fetch = q.submit(request(1, .Fetch { repo_path: "/r" }), .Some("/r"))
+    assert fetch is .Some((lane, _)) && lane == .Net
+    assert q.submit(request(2, .UndoLastCommit { repo_path: "/r" }), .Some("/r")) is .None
+    // Reads, and other repositories, go ahead.
+    assert q.submit(request(3, .ListRemotes { repo_path: "/r" }), .None) is .Some(_)
+    assert q.submit(request(4, .UndoLastCommit { repo_path: "/other" }), .Some("/other")) is .Some(_)
+    // A later write keeps its place behind the held one, though its own lane is free.
+    assert q.submit(request(5, .Push { repo_path: "/r", branch: "main", set_upstream: false, force_with_lease: false }), .Some("/r")) is .None
+
+    assert q.finished(4).is_empty()
+    let ready = q.finished(1)
+    assert ready.len() == 1 && ready[0].1.seq == 2 && ready[0].0 == .Local
+    let next = q.finished(2)
+    assert next.len() == 1 && next[0].1.seq == 5 && next[0].0 == .Net
+    assert q.finished(5).is_empty() && q.writers.is_empty() && q.held.is_empty()
+}
+
+test "writes on one lane need no waiting" {
+    let q = Scheduler {}
+    assert q.submit(request(1, .UndoLastCommit { repo_path: "/r" }), .Some("/r")) is .Some(_)
+    assert q.submit(request(2, .DiscardAll { repo_path: "/r" }), .Some("/r")) is .Some(_)
+    assert q.submit(request(3, .Fetch { repo_path: "/r" }), .Some("/r")) is .None
+    assert q.finished(1).is_empty()
+    assert q.finished(2).len() == 1
+}
+
+test "a remote delete uses the network lane" {
+    assert lane_for(.DeleteTag { repo_path: "/r", name: "v1", delete_remote: true }) == .Net
+    assert lane_for(.DeleteTag { repo_path: "/r", name: "v1", delete_remote: false }) == .Local
+}

@@ -1,0 +1,127 @@
+namespace graft.git
+
+fn named(s: WorkingTreeStatus, path: str) -> FileChange fails { std.NotFound } { s.files.get(s.files.find_index({ f => f.path == path }) ?? s.files.len())? }
+
+fn records(lines: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for line in lines {
+        out.push_bytes(line)
+        out.push(0)
+    }
+    out
+}
+
+test "porcelain v2 records give the branch and every kind of file" {
+    let s = parse_porcelain_v2_z(records([
+        "# branch.oid abcdef1234567890abcdef1234567890abcdef12"
+        "# branch.head main"
+        "# branch.upstream origin/main"
+        "# branch.ab +3 -2"
+        "1 .M N... 100644 100644 100644 1111111 2222222 modified.txt"
+        "2 R. N... 100644 100644 100644 1111111 1111111 R100 new name.txt"
+        "old name.txt"
+        "u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict.txt"
+        "1 AM S.M. 000000 160000 160000 0000000 2222222 lib/sub module"
+        "? untracked.txt"
+    ]), "/repo")
+    assert s.repo_path == "/repo"
+    assert s.head_sha == .Some("abcdef1234567890abcdef1234567890abcdef12")
+    assert s.current_branch == .Some("main") && s.upstream == .Some("origin/main")
+    assert s.ahead_behind == AheadBehind { ahead: 3, behind: 2 }
+    assert !s.is_detached && !s.is_unborn
+
+    let modified = named(s, "modified.txt")?
+    assert modified.status == .Modified && modified.staged_status is .None && modified.unstaged_status == .Some('M')
+    let renamed = named(s, "new name.txt")?
+    assert renamed.status == .Renamed && renamed.old_path == .Some("old name.txt")
+    assert renamed.staged_status == .Some('R') && renamed.unstaged_status is .None
+    let conflict = named(s, "conflict.txt")?
+    assert conflict.status == .Conflicted && conflict.staged_status == .Some('U') && conflict.unstaged_status == .Some('U')
+    let sub = named(s, "lib/sub module")?
+    assert sub.is_submodule && sub.status == .New
+    assert named(s, "untracked.txt")?.status == .Untracked
+    for i in 1..s.files.len() { assert s.files[i - 1].path < s.files[i].path }
+}
+
+test "an unborn or detached head and broken records are handled" {
+    let unborn = parse_porcelain_v2_z(records(["# branch.oid (initial)", "# branch.head main"]), "/r")
+    assert unborn.is_unborn && unborn.head_sha is .None
+    let detached = parse_porcelain_v2_z(records(["# branch.oid abc", "# branch.head (detached)"]), "/r")
+    assert detached.is_detached && detached.current_branch is .None
+    let odd = parse_porcelain_v2_z(records(["", "1", "1 ", "1 .M N...", "# branch.ab +x -99999999999", "! ignored", "2 R. N... 1 1 1 1 1 R100 cut"]), "/r")
+    assert odd.files.len() == 1 && odd.files[0].path == "cut" && odd.files[0].old_path is .None
+    assert odd.ahead_behind == AheadBehind {}
+}
+
+test "a path that isn't UTF-8 is shown with replacement characters" {
+    let bytes: Vec<u8> = b"? caf\xe9.txt\x00"
+    let s = parse_porcelain_v2_z(bytes, "/r")
+    assert s.files.len() == 1 && s.files[0].path == "caf\u{fffd}.txt"
+}
+
+test "relative paths lose their dots and may not leave the repository" {
+    assert validate_relative_path("./sub//file.txt")? == "sub/file.txt"
+    for bad in ["", ".", "..", "../outside", "a/../b", "/etc/passwd"] {
+        assert (try validate_relative_path(bad)) is .Err(.InvalidInput(_))
+    }
+}
+
+const CONFLICTED: str = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> side\nmid\n<<<<<<< HEAD\nc\n=======\nd\n>>>>>>> side\n"
+
+test "conflict markers are counted only in regular files inside the repository" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("markers")?
+        defer TestRepo.close(move r)
+        let outside = std.r#test.TempDir.with_prefix("graft-outside-")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let secret = std.path.join(outside.path(), "outside.txt")
+        std.sys.write_text(secret, CONFLICTED)?
+        let escape = std.path.join("..", std.path.join(std.path.file_name(outside.path())?, "outside.txt"))
+        for bad in ["..", escape, secret.clone(), "missing.txt"] { assert count_conflict_markers(r.path, bad) == 0 }
+        let _ = std.sys.run_bytes(std.sys.Command { args: ["-s", secret, r.file("link.txt")], ..std.sys.command("ln") }, 1000)?
+        assert std.sys.Fs.stat(r.file("link.txt"))?.kind is .Symlink
+        assert count_conflict_markers(r.path, "link.txt") == 0
+        r.write("regular.txt", CONFLICTED)?
+        assert count_conflict_markers(r.path, "regular.txt") == 2
+    }
+}
+
+test "status follows a repository from unborn through a merge conflict" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("status")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("a file.txt", "one\n")?
+        let unborn = read_status(mut g, r.path)?
+        assert unborn.is_unborn && unborn.current_branch == .Some("main")
+        assert unborn.files.len() == 1 && unborn.files[0].status == .Untracked && unborn.operation is .None
+
+        r.commit("a file.txt", "one\n", "base")?
+        let _ = r.git(["checkout", "-b", "side"])?
+        r.commit("a file.txt", "side\n", "side")?
+        let _ = r.git(["checkout", "main"])?
+        r.commit("a file.txt", "main\n", "main")?
+        let _ = run_git_allow_fail(mut g, r.path, ["merge", "side"], DEFAULT_TIMEOUT)?
+        let merging = read_status(mut g, r.path)?
+        assert merging.files.len() == 1 && merging.files[0].status == .Conflicted && merging.files[0].conflict_markers == 1
+        assert merging.operation == .Merging {
+            source_branch: .Some("side")
+            conflicts: [ConflictFile { path: "a file.txt", conflict_markers: 1, our_status: "U", their_status: "U" }]
+        }
+
+        let _ = r.git(["merge", "--abort"])?
+        let _ = run_git_allow_fail(mut g, r.path, ["cherry-pick", "side"], DEFAULT_TIMEOUT)?
+        let picking = read_status(mut g, r.path)?.operation
+        assert picking is .CherryPicking { commits_remaining: 1, .. }
+        let _ = r.git(["cherry-pick", "--abort"])?
+
+        let _ = run_git_allow_fail(mut g, r.path, ["rebase", "side"], DEFAULT_TIMEOUT)?
+        let rebasing = read_status(mut g, r.path)?.operation
+        let .Rebasing { onto_branch, current_step, total_steps, conflicts } = rebasing else { assert false; return }
+        assert onto_branch == .Some("main") && current_step == 1 && total_steps == 1 && conflicts.len() == 1
+        let _ = r.git(["rebase", "--abort"])?
+
+        let _ = r.git(["bisect", "start"])?
+        assert read_status(mut g, r.path)?.operation is .Bisecting
+    }
+}

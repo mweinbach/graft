@@ -1,0 +1,23 @@
+namespace graft
+
+test "a menu item's number leads back to its command" {
+    assert menu_command(0) is .None && menu_command(34) is .None
+    assert menu_command(1) == .Some(.About) && menu_command(33) == .Some(.KeyboardShortcuts)
+}
+
+test "menu items carry their key and whether they can run" {
+    let none = menu_spec(AppState {})
+    assert none.starts_with("menu\tGraft\nitem\t1\tAbout Graft\t\t0\t1\nline\n")
+    assert none.contains("\tPush\tp\t0\t0\n")
+    let s = AppState {}
+    assert s.load_scene("changes-dark")
+    let open = menu_spec(s)
+    assert open.contains("\tPush\tp\t0\t1\n") && open.contains("\tNew Branch…\tn\t1\t1\n")
+    assert open.contains("\tToggle Split Diff\t")
+    // Every line is complete, and every item names a command.
+    for line in open.lines() {
+        let parts = line.split("\t")
+        assert (parts[0] == "line" && parts.len() == 1) || (parts[0] == "menu" && parts.len() == 2) || (parts[0] == "item" && parts.len() == 6)
+        if parts[0] == "item" { assert menu_command(std.num.parse_u64(parts[1])?.to_u32()) is .Some(_) }
+    }
+}

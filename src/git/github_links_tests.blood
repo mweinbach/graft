@@ -1,0 +1,32 @@
+namespace graft.git
+
+test "links open on the host the repository lives on" {
+    let origin = RepoHost.Origin { owner: "acme", name: "widget", host: "origin.cursor.com" }
+    assert web_repo_url_for_host(origin) == .Some("https://cursor.com/codebase/acme/widget")
+    assert web_commit_url_for_host(origin, "abc123") == .Some("https://cursor.com/codebase/acme/widget/commit/abc123")
+    assert web_new_issue_url_for_host(origin) is .None
+
+    let github = RepoHost.GitHub { owner: "acme", name: "widget", enterprise_host: .None }
+    assert web_repo_url_for_host(github) == .Some("https://github.com/acme/widget")
+    assert web_commit_url_for_host(github, "abc123") == .Some("https://github.com/acme/widget/commit/abc123")
+    assert web_new_issue_url_for_host(github) == .Some("https://github.com/acme/widget/issues/new")
+
+    assert web_repo_url_for_host(.Other) is .None
+    assert web_new_issue_url_for_host(.Other) is .None
+}
+
+test "enterprise hosts are cleaned up and names are percent-encoded" {
+    assert web_repo_url("my org", "repo%1?a#b", .Some("  HTTPS://http://ghe.example.com/// ")) == "https://ghe.example.com/my%20org/repo%251%3Fa%23b"
+    assert web_repo_url("acme", "widget", .Some("HTTP://HTTPS://")) == "https://github.com/acme/widget"
+    assert web_repo_url("..", "/a/./é", .None) == "https://github.com/.%2E//a/%2E/%C3%A9"
+    assert web_new_issue_url("acme", "my repo", .Some("http://HTTP://ghe.example.com/")) == "https://ghe.example.com/acme/my%20repo/issues/new"
+    assert web_repo_url("acme", "widget", .Some("https://ghe.example.com/api/v3/")) == "https://ghe.example.com/acme/widget"
+    assert web_repo_url("acme", "widget", .Some("https://ghe.example.com/API/V3")) == "https://ghe.example.com/acme/widget"
+}
+
+test "a path segment that could change the path is refused" {
+    for bad in ["", ".", "..", "a\nb", "a\u{85}b"] {
+        assert (try encode_path_segment(bad)) is .Err(.InvalidInput(_))
+    }
+    assert encode_path_segment("a/b?c#d")? == "a%2Fb%3Fc%23d"
+}

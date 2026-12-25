@@ -1,0 +1,226 @@
+/// Branch, worktree, merge, reset and discard dialogs.
+namespace graft.dialogs.branch
+
+pub enum Msg {
+    /// Do what the open dialog asks about.
+    Submit
+    SetMergeMode(graft.MergeDialogMode)
+    PickMergeBranch(str)
+    ToggleNewBranch
+    /// Drop the stash the dialog showed, if it is still the same one.
+    DropStash { index: u64, branch: str, message: str, timestamp: i64 }
+    Scroll(f32)
+    ScrollCommits(f32)
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    /// Offset of the dialog's long list, and of the commit list above it.
+    pub scroll: f32 = 0.0
+    pub commits_scroll: f32 = 0.0
+}
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    match s.dialog {
+        .CreateBranch { from_commit, use_default_branch } => create_branch(s, t, mut v, from_commit, use_default_branch)
+        .RenameBranch { old_name } => rename_branch(s, t, mut v, old_name)
+        .DeleteBranch { branch_name, delete_remote, force } => delete_branch(s, t, mut v, branch_name, delete_remote, force)
+        .MergeOrRebase { mode, selected_branch } => merge_or_rebase(s, t, mut v, mode, selected_branch)
+        .SwitchBranchDirty { target_branch, is_remote, leave_on_current } => switch_branch_dirty(s, t, mut v, target_branch, is_remote, leave_on_current)
+        .SquashCommits { target_sha, source_shas } => squash_commits(s, t, mut v, target_sha, source_shas)
+        .CherryPick { shas, target_branch } => cherry_pick(s, t, mut v, shas, target_branch)
+        .CreateWorktree { repo_id, create_new_branch } => create_worktree(s, t, mut v, repo_id, create_new_branch)
+        .RenameWorktree { old_path, old_name } => rename_worktree(s, t, mut v, old_path, old_name)
+        .DeleteWorktree { path, name, force } => delete_worktree(s, t, mut v, path, name, force)
+        .CreateTag { target_sha, push_to_remote } => create_tag(s, t, mut v, target_sha, push_to_remote)
+        .DiscardChanges { paths, discard_all } => discard_changes(s, t, mut v, paths, discard_all)
+        .ConfirmDiscardStash { index, branch } => confirm_discard_stash(s, t, mut v, index, branch)
+        .ForcePushConfirm { branch } => force_push_confirm(s, t, mut v, branch)
+        .ResetConfirm { sha, short_sha, summary, mode } => reset_confirm(s, t, mut v, sha, short_sha, summary, mode)
+        _ => ()
+    }
+}
+
+/// The text field to focus when `d` opens, if it has one.
+pub fn first_field(d: graft.Dialog) -> Option<ui.Id> {
+    match d {
+        .CreateBranch { .. } | .RenameBranch { .. } | .RenameWorktree { .. } | .CreateTag { .. } | .SquashCommits { .. } => .Some(form_field_id("name"))
+        .CreateWorktree { .. } => .Some(form_field_id("branch"))
+        .MergeOrRebase { .. } => .Some(graft.shell.dialog_field("filter"))
+        _ => .None
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .Submit => submit(mut s)
+        .SetMergeMode(mode) => {
+            if s.dialog.clone() is .MergeOrRebase { selected_branch, .. } { show_merge(mut s, mode, selected_branch) }
+        }
+        .PickMergeBranch(name) => {
+            if s.dialog.clone() is .MergeOrRebase { mode, .. } { show_merge(mut s, mode, .Some(name.clone())) }
+        }
+        .ToggleNewBranch => {
+            if s.dialog.clone() is .CreateWorktree { repo_id, create_new_branch } {
+                s.modal_field_2.set("")
+                s.dialog = .CreateWorktree { repo_id: repo_id.clone(), create_new_branch: !create_new_branch }
+            }
+        }
+        .DropStash { index, branch, message, timestamp } => drop_stash(mut s, index, branch, message, timestamp)
+        .Scroll(y) => s.branch_dialogs_ui.scroll = y
+        .ScrollCommits(y) => s.branch_dialogs_ui.commits_scroll = y
+    }
+}
+
+fn close(mut s: graft.AppState) {
+    s.dismiss_dialog()
+    s.branch_dialogs_ui = Local {}
+}
+
+/// Show the merge dialog on `branch` and ask how that merge would go.
+fn show_merge(mut s: graft.AppState, mode: graft.MergeDialogMode, branch: Option<str>) {
+    s.merge_preview = .None
+    s.dialog = .MergeOrRebase { mode, selected_branch: branch.clone() }
+    if !can_mutate(s) || s.status.is_unborn { return }
+    let .Some(name) = branch else { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    if mode == .Rebase {
+        s.send_bg(.PreviewRebase { repo_path: move repo_path, base_branch: name.clone() })
+    } else {
+        s.send_bg(.PreviewMerge { repo_path: move repo_path, source_branch: name.clone() })
+    }
+}
+
+fn drop_stash(mut s: graft.AppState, index: u64, branch: str, message: str, timestamp: i64) {
+    if s.stash_in_flight || !can_mutate(s) { return }
+    let same = s.status.stashes.find_index { st => st.index == index && st.branch_name == branch && st.message == message && st.timestamp == timestamp }
+    if same is .None {
+        s.push_toast("Stash list changed; please re-select the stash.", true)
+        close(mut s)
+        return
+    }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    if s.try_send_bg(.DropStash { repo_path: move repo_path, index }) is .Some(_) { s.stash_in_flight = true }
+    close(mut s)
+}
+
+fn submit(mut s: graft.AppState) {
+    let dialog = s.dialog.clone()
+    let .Some(cmd) = command(s) else {
+        if dialog is .DeleteWorktree { path, .. } && can_mutate(s) && worktree(s, path) is .Some(wt) {
+            s.push_toast(if wt.is_main { "The main worktree cannot be removed." } else { "This worktree is locked; enable force delete to remove it." }, true)
+        } else if dialog is .DiscardChanges { .. } && can_mutate(s) {
+            // The files are already clean.
+            close(mut s)
+        }
+        return
+    }
+    let sent = s.try_send_bg(move cmd) is .Some(_)
+    if dialog is .CreateTag { push_to_remote: true, .. } && sent {
+        if default_remote(s) is .Some(remote) && s.active_repo_path() is .Some(repo_path) {
+            s.send_bg(.PushTag { repo_path: repo_path.clone(), remote: remote.clone(), tag: s.modal_field_1.value.trim().clone() })
+        }
+    } else if dialog is .ForcePushConfirm { branch } && sent {
+        s.progress = .Some(graft.git.GitProgress { title: "Force pushing…", description: branch.clone(), fraction: .None })
+    }
+    close(mut s)
+}
+
+/// What confirming the open dialog would send, or `.None` while its fields don't allow it.
+fn command(s: graft.AppState) -> Option<graft.BgCommand> {
+    if s.dialog is .CreateWorktree { repo_id, create_new_branch } { return new_worktree(s, repo_id, create_new_branch) }
+    if !can_mutate(s) { return .None }
+    let .Some(repo_path) = s.active_repo_path() else { return .None }
+    match s.dialog {
+        .CreateBranch { from_commit, use_default_branch } => {
+            let name = graft.git.sanitize_branch_name(s.modal_field_1.value)
+            if !branch_error(s, name).is_empty() { return .None }
+            .Some(.CreateBranch { repo_path: move repo_path, name: move name, start_point: start_point(s, from_commit, use_default_branch) })
+        }
+        .RenameBranch { old_name } => {
+            let new_name = graft.git.sanitize_branch_name(s.modal_field_1.value)
+            if new_name == old_name || !branch_error(s, new_name).is_empty() { return .None }
+            .Some(.RenameBranch { repo_path: move repo_path, old_name: old_name.clone(), new_name: move new_name })
+        }
+        .DeleteBranch { branch_name, delete_remote, force } =>
+            .Some(.DeleteBranch { repo_path: move repo_path, name: branch_name.clone(), force, delete_remote: delete_remote && upstream_remote(s, branch_name).is_some() })
+        .MergeOrRebase { mode, selected_branch } => {
+            if s.status.is_unborn { return .None }
+            let .Some(branch) = selected_branch else { return .None }
+            if mode == .Rebase { return .Some(.RebaseBranch { repo_path: move repo_path, base_branch: branch.clone() }) }
+            .Some(.MergeBranch { repo_path: move repo_path, source_branch: branch.clone(), squash: mode == .SquashAndMerge })
+        }
+        .SwitchBranchDirty { target_branch, is_remote, leave_on_current } =>
+            .Some(.SwitchBranch { repo_path: move repo_path, name: target_branch.clone(), is_remote, stash_first: leave_on_current && !s.status.is_unborn })
+        .SquashCommits { target_sha, source_shas } => {
+            let summary = s.modal_field_1.value.trim().clone()
+            if summary.is_empty() || source_shas.is_empty() { return .None }
+            .Some(.SquashCommits { repo_path: move repo_path, target_sha: target_sha.clone(), source_shas: source_shas.clone(), summary: move summary, description: s.modal_textarea.text.trim().clone() })
+        }
+        .CherryPick { shas, target_branch } => {
+            let target = pick_target(s, target_branch)
+            if shas.is_empty() || !has_local_branch(s, target) { return .None }
+            .Some(.CherryPick { repo_path: move repo_path, target_branch: move target, shas: shas.clone() })
+        }
+        .RenameWorktree { old_path, old_name } => {
+            let new_name = s.modal_field_1.value.trim().clone()
+            if new_name.is_empty() || new_name == old_name || !is_folder_name(new_name) { return .None }
+            if worktree(s, old_path) is .Some(wt) && (wt.is_main || wt.is_locked) { return .None }
+            .Some(.RenameWorktree { repo_path: move repo_path, old_path: old_path.clone(), new_name: move new_name })
+        }
+        .DeleteWorktree { path, force, .. } => {
+            if worktree(s, path) is .Some(wt) && (wt.is_main || (wt.is_locked && !force)) { return .None }
+            .Some(.DeleteWorktree { repo_path: move repo_path, path: path.clone(), force })
+        }
+        .CreateTag { target_sha, .. } => {
+            let name = s.modal_field_1.value.trim().clone()
+            if !tag_error(s, name).is_empty() { return .None }
+            let message = s.modal_textarea.text.trim().clone()
+            let message: Option<str> = if message.is_empty() { .None } else { .Some(move message) }
+            .Some(.CreateTag { repo_path: move repo_path, name: move name, target_sha: target_sha.clone(), message: move message })
+        }
+        .DiscardChanges { paths, discard_all } => {
+            if discard_all { return .Some(.DiscardAll { repo_path: move repo_path }) }
+            let wanted: Set<str> = []
+            for p in paths { let _ = wanted.insert(p.clone()) }
+            let files: Vec<graft.git.FileChange> = []
+            for f in s.status.files { if wanted.contains(f.path) { files.push(f.clone()) } }
+            if files.is_empty() { return .None }
+            .Some(.DiscardFiles { repo_path: move repo_path, files: move files, permanently: false })
+        }
+        .ForcePushConfirm { branch } => {
+            if s.status.is_unborn { return .None }
+            .Some(.Push { repo_path: move repo_path, branch: branch.clone(), set_upstream: false, force_with_lease: true })
+        }
+        .ResetConfirm { sha, mode, .. } => .Some(.ResetToCommit { repo_path: move repo_path, sha: sha.clone(), mode })
+        _ => .None
+    }
+}
+
+fn new_worktree(s: graft.AppState, repo_id: Option<str>, create_new_branch: bool) -> Option<graft.BgCommand> {
+    let .Some(repo) = worktree_repo(s, repo_id) else { return .None }
+    if repo.missing || s.progress is .Some(_) { return .None }
+    let start = s.modal_field_2.value.trim().clone()
+    let branch = if create_new_branch { s.modal_field_1.value.trim().clone() } else { start.clone() }
+    let selected = is_selected_repo(s, repo_id)
+    if branch.is_empty() || !worktree_branch_error(s, branch, create_new_branch && selected).is_empty() { return .None }
+    let start_point: Option<str> = .None
+    if create_new_branch {
+        if !start.is_empty() {
+            if !ref_error(start).is_empty() { return .None }
+            start_point = .Some(move start)
+        } else if selected {
+            start_point = s.status.current_branch.clone()
+        }
+    }
+    let typed = s.modal_field_3.value.trim()
+    let folder = if typed.is_empty() { worktree_folder(repo.name, branch) } else { typed.clone() }
+    .Some(.CreateWorktree {
+        repo_path: repo.path.clone()
+        target_path: std.path.join(parent_or_self(repo.path), folder)
+        branch_name: move branch
+        create_new_branch
+        start_point: move start_point
+    })
+}

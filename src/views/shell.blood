@@ -1,0 +1,387 @@
+/// The window's frame: sidebar tabs, banners, dialog cards, the context menu and toasts.
+namespace graft.shell
+
+pub enum Msg {
+    ContinueOp
+    AbortOp
+}
+
+pub const DIALOG_HEADER_H: f32 = 50.0
+pub const DIALOG_FOOTER_H: f32 = 56.0
+const DIALOG_RADIUS: f32 = 10.0
+const MENU_ROW_H: f32 = 26.0
+const TOAST_SECS: f64 = 4.0
+
+/// Draws the Changes and History tabs across the top of the sidebar.
+pub fn tab_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    v.row("tabs", ui.Box { h: .Fixed { pt: graft.theme.TAB_BAR_H - 1.0 } }) { mut v =>
+        tab(mut v, t, "changes", "Changes", s.status.files.len(), .Changes, s.active_tab == .Changes)
+        graft.kit.v_line(mut v, "between", t.border)
+        tab(mut v, t, "history", "History", 0, .History, s.active_tab == .History)
+    }
+    graft.kit.h_line(mut v, "tabs-line", t.border)
+}
+
+fn tab(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, count: u64, target: graft.SidebarTab, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(t.tab_bg), hover_bg: .Some(t.tab_hover_bg), pressed_bg: .Some(graft.theme.mix(t.tab_hover_bg, t.text, 0.06)) })
+    v.stack(key, ui.Box { style, h: .Fill }) { mut v =>
+        v.on_click(.SetTab(target))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        v.row("face", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "label", label, .Hug, if on { graft.theme.ui_medium() } else { graft.theme.ui_font() }, if on { t.text } else { t.text_secondary })
+            if count > 0 { graft.kit.badge(mut v, "count", "$count", t.tab_count_bg, t.text) }
+        }
+        if on {
+            v.col("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                let bar = graft.kit.fill(mut v, t.tab_active_bar)
+                v.rect("fill", ui.Box { style: bar, h: .Fixed { pt: 2.5 } })
+            }
+        }
+    }
+}
+
+/// Draws the screen shown when no repository has been added.
+pub fn no_repositories(t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    v.col("no-repositories", ui.Box { h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "repo", graft.icons.REPO, 44.0, t.text_muted)
+        graft.kit.text(mut v, "title", "Let's get started!", graft.theme.lg(), t.text)
+        graft.kit.text(mut v, "body", "Add a local Git repository, clone one from GitHub, or create a new repository.", graft.theme.ui_font(), t.text_secondary)
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+            graft.kit.button(mut v, t, "clone", "Clone a repository…", .Primary, true, .Act(.OpenCloneDialog))
+            graft.kit.button(mut v, t, "create", "Create a new repository…", .Secondary, true, .Act(.OpenCreateRepoDialog))
+            graft.kit.button(mut v, t, "add", "Add an existing repository…", .Secondary, true, .Act(.OpenAddLocalDialog))
+        }
+    }
+}
+
+@derive(Copy)
+struct Tone {
+    bg: ui.Color
+    accent: ui.Color
+    border: ui.Color
+}
+
+fn banner_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, border: ui.Color, enabled: bool, move msg: graft.Msg) {
+    let look = ui.Style { radius: graft.theme.RADIUS_SM, border_w: 1.0, border: .Some(border), pad: ui.Insets.xy(10.0, 0.0), font: graft.theme.ui_medium(), color: .Some(t.text), text_align: .Some(.Center), text_trim: .Cap, bg: .Some(ui.Color.clear()), hover_bg: .Some(if enabled { t.wash(t.text, 0.08) } else { ui.Color.clear() }), opacity: if enabled { 1.0 } else { 0.45 } }
+    let style = v.style(look)
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, style, if enabled { move msg } else { .CloseMenu })
+    if !enabled { v.describe(ui.DISABLED, "") }
+}
+
+/// The banner's title, with an empty subtitle when it has none.
+fn banner_text(b: graft.Banner) -> (str, str) {
+    match b {
+        .None => ("", "")
+        .OperationInProgress { title, subtitle, .. } => (title.clone(), subtitle.clone())
+        .PushRejected { branch } => ("Push rejected", "The remote contains work on $branch that you do not have locally.")
+        .Success { message } => (message.clone(), "")
+        .Error { message } => (message.clone(), "")
+    }
+}
+
+fn wrapped_h(mut v: ui.View<graft.Msg>, text: str, w: f32, font: ui.Font) -> f32 {
+    if text.is_empty() { return 0.0 }
+    graft.kit.wrap(text, w, { part => v.measure_text(part, font) }).len().to_f32() * font.line_height
+}
+
+/// The height `banner` takes at window width `w`; 0 when there is none.
+pub fn banner_h(s: graft.AppState, mut v: ui.View<graft.Msg>, w: f32) -> f32 {
+    if s.banner is .None { return 0.0 }
+    let (title, subtitle) = banner_text(s.banner)
+    let room = std.num.max(w - (if s.banner is .OperationInProgress { .. } { 370.0 } else { 200.0 }), 120.0)
+    let text = wrapped_h(mut v, title, room, graft.theme.ui_semibold()) + wrapped_h(mut v, subtitle, room, graft.theme.sm())
+    std.num.max(44.0, text + 13.0)
+}
+
+/// Whether the interrupted Git operation can be continued or aborted now.
+fn can_mutate(s: graft.AppState) -> bool {
+    !(s.status.operation is .None | .Bisecting) && s.has_present_repo() && s.progress is .None
+}
+
+fn live_conflicts(s: graft.AppState, count: u64) -> u64 {
+    if count > 0 { return count }
+    let n: u64 = 0
+    for f in s.status.files { if f.status == .Conflicted { n += 1 } }
+    n
+}
+
+/// Draws the strip under the toolbar: an operation in progress, a rejected push or a result.
+pub fn banner(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, h: f32) {
+    let warning = Tone { bg: t.warning_bg, accent: t.warning, border: t.warning_border }
+    let tone = match s.banner {
+        .None => return
+        .Success { .. } => Tone { bg: t.success_bg, accent: t.success, border: t.success_border }
+        .Error { .. } => Tone { bg: t.danger_bg, accent: t.danger, border: t.danger_border }
+        _ => warning
+    }
+    let (title, subtitle) = banner_text(s.banner)
+    let style = graft.kit.fill(mut v, tone.bg)
+    v.col("banner", ui.Box { style, h: .Fixed { pt: h } }) { mut v =>
+        v.row("row", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+            graft.kit.icon(mut v, "glyph", if s.banner is .Success { .. } { graft.icons.CHECK } else { graft.icons.ALERT }, 16.0, tone.accent)
+            v.col("info", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                graft.kit.para(mut v, "title", title, graft.theme.ui_semibold(), t.text)
+                if !subtitle.is_empty() { graft.kit.para(mut v, "subtitle", subtitle, graft.theme.sm(), t.text_secondary) }
+            }
+            match s.banner {
+                .OperationInProgress { conflict_count, .. } => {
+                    let conflicts = live_conflicts(s, conflict_count)
+                    let can = can_mutate(s)
+                    banner_button(mut v, t, "resolve", "Resolve Conflicts", t.warning_border, conflicts > 0, .OpenDialog(.MergeConflicts))
+                    banner_button(mut v, t, "continue", "Continue", t.warning_border, can && conflicts == 0, .Shell(.ContinueOp))
+                    banner_button(mut v, t, "abort", "Abort", t.warning_border, can, .Shell(.AbortOp))
+                }
+                .PushRejected { .. } => {
+                    let remote = "origin"
+                    if s.status.upstream is .Some(up) {
+                        let at = up.find("/") catch { std.NotFound { .. } => 0 }
+                        if at > 0 { remote = up[0..at].clone() }
+                    }
+                    banner_button(mut v, t, "pull", "Pull $remote", t.warning_border, s.has_present_repo() && s.progress is .None, .Act(.PullOrigin))
+                    graft.kit.icon_button(mut v, t, "close", graft.icons.X, "Dismiss", 24.0, false, .CloseBanner)
+                }
+                _ => graft.kit.icon_button(mut v, t, "close", graft.icons.X, "Dismiss", 24.0, false, .CloseBanner)
+            }
+        }
+        graft.kit.h_line(mut v, "line", tone.border)
+    }
+}
+
+/// Applies a banner button.
+pub fn update(mut s: graft.AppState, move m: Msg) {
+    if !can_mutate(s) { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let op = s.status.operation.clone()
+    match m {
+        .ContinueOp => s.send_bg(.ContinueOp { repo_path, op })
+        .AbortOp => s.send_bg(.AbortOp { repo_path, op })
+    }
+}
+
+/// The dialog's own size limits in this window.
+pub fn dialog_max_h(v: ui.View<graft.Msg>) -> f32 { std.num.max(std.num.min(v.vp().h - 48.0, 720.0), 160.0) }
+
+pub fn dialog_w(v: ui.View<graft.Msg>, w: f32) -> f32 { std.num.min(w, std.num.max(v.vp().w - 48.0, 200.0)) }
+
+/// A modal card centred over the dimmed window: `card` fills it, and Escape or a click outside sends `.CloseDialog`.
+/// Its focus path is `ui.key("graft-root").child("dialog").child("card")`.
+pub fn modal(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str, w: f32, card: |mut ui.View<graft.Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay_scrim) })
+    let w = dialog_w(v, w)
+    let max_h = dialog_max_h(v)
+    v.stack("dialog", ui.Box { style: scrim, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, graft.kit.no_mods(), .Close)
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.CloseDialog)
+        v.describe(0, "Close")
+        v.col("centre", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let face = v.style(ui.Style { overlay: false, clip_children: true, ..graft.kit.overlay(t, DIALOG_RADIUS) })
+            v.col("card", ui.Box { style: face, w: .Fixed { pt: w }, max_h }) { mut v =>
+                v.describe_dialog()
+                v.describe(0, label)
+                card(mut v)
+            }
+            v.on_input { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+        }
+    }
+}
+
+/// The 50-point title bar of a dialog, with its close button.
+pub fn dialog_header(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, title: str) {
+    v.row("header", ui.Box { h: .Fixed { pt: DIALOG_HEADER_H - 1.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 20.0, right: 12.0 } }) { mut v =>
+        graft.kit.line(mut v, "title", title, graft.theme.md(), t.text)
+        graft.kit.icon_button(mut v, t, "close", graft.icons.X, "Close", 24.0, false, .CloseDialog)
+    }
+    graft.kit.h_line(mut v, "header-line", t.border)
+}
+
+/// The 56-point button bar of a dialog; `body` declares the buttons, left to right.
+pub fn dialog_footer(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, body: |mut ui.View<graft.Msg>| -> ()) {
+    graft.kit.h_line(mut v, "footer-line", t.border)
+    v.row("footer", ui.Box { h: .Fixed { pt: DIALOG_FOOTER_H - 1.0 }, gap: 8.0, align: .Center, justify: .End, pad: ui.Insets.xy(20.0, 0.0) }) { mut v => body(mut v) }
+}
+
+/// A whole dialog: title bar, a padded body that scrolls when it is too tall, and a footer.
+/// The body's focus path is `ui.key("graft-root").child("dialog").child("centre").child("card").child("body").child("pad")`.
+pub fn dialog(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, title: str, w: f32, body: |mut ui.View<graft.Msg>| -> (), footer: |mut ui.View<graft.Msg>| -> ()) {
+    let max_h = dialog_max_h(v) - DIALOG_HEADER_H - DIALOG_FOOTER_H
+    modal(mut v, t, title, w) { mut v =>
+        dialog_header(mut v, t, title)
+        v.scroll("body", ui.Box { h: .Hug, max_h }) { mut v =>
+            v.col("pad", ui.Box { h: .Hug, gap: 14.0, pad: ui.Insets.all(20.0) }) { mut v => body(mut v) }
+        }
+        dialog_footer(mut v, t) { mut v => footer(mut v) }
+    }
+}
+
+/// The focus id of a field drawn with `graft.kit.input` or `search` directly in `dialog`'s body.
+pub fn dialog_field(key: str) -> ui.Id { graft.kit.field_at(dialog_body_id(), key) }
+
+/// The id of `dialog`'s body, for fields nested deeper in it.
+pub fn dialog_body_id() -> ui.Id { ui.key("graft-root").child("dialog").child("centre").child("card").child("body").child("pad") }
+
+/// The line under a dialog's title that says what it does.
+pub fn subtitle(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, text: str) {
+    graft.kit.para(mut v, "subtitle", text, graft.theme.ui_font(), t.text_secondary)
+}
+
+pub fn cancel(mut v: ui.View<graft.Msg>, t: graft.theme.Theme) {
+    graft.kit.button(mut v, t, "cancel", "Cancel", .Secondary, true, .CloseDialog)
+}
+
+/// A labelled path field with a button that fills it from the system's folder picker.
+pub fn path_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, placeholder: str, f: ui.TextField, id: graft.FieldId, start: str) {
+    let from = if f.value.trim().is_empty() { start.clone() } else { f.value.trim().clone() }
+    graft.kit.form_field(mut v, t, key, label) { mut v =>
+        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.input(mut v, t, "path", placeholder, f, id)
+            graft.kit.button(mut v, t, "choose", "Choose…", .Secondary, true, .ChooseFolder { field: id, start: from.clone() })
+        }
+    }
+}
+
+/// One tab above a dialog's body.
+pub fn dialog_tab(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, on: bool, move msg: graft.Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.box_hover_bg), pad: ui.Insets.xy(10.0, 0.0) })
+    v.col(key, ui.Box { style, w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        v.row("face", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "label", label, .Hug, if on { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }, if on { t.text } else { t.text_secondary })
+        }
+        let bar = graft.kit.fill(mut v, if on { t.accent } else { ui.Color.clear() })
+        v.rect("bar", ui.Box { style: bar, h: .Fixed { pt: 2.0 } })
+    }
+}
+
+/// One entry of the list down the left of the settings dialogs.
+pub fn nav_item(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, glyph: str, on: bool, move msg: graft.Msg) {
+    let rest = if on { t.box_selected_bg } else { ui.Color.clear() }
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(rest), hover_bg: .Some(if on { t.box_selected_bg } else { t.hover_overlay }) })
+    v.row(key, ui.Box { style, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+        graft.kit.icon(mut v, "glyph", glyph, 16.0, if on { t.text } else { t.text_secondary })
+        graft.kit.line(mut v, "label", label, if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, if on { t.text } else { t.text_secondary })
+    }
+}
+
+/// A short scrolling list of names, one of which is chosen.
+pub fn choice_list(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, names: [str], chosen: u64, pick: |u64| -> graft.Msg) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, border_w: 1.0, border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.55) } else { t.border }), bg: .Some(t.bg), clip_children: true })
+    v.col(key, ui.Box { style, h: .Fixed { pt: 104.0 }, pad: ui.Insets.all(2.0) }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            for i in 0..names.len() {
+                let on = i == chosen
+                let row = v.style(ui.Style { radius: 2.0, bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() }), hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg }) })
+                v.row_ix(i, ui.Box { style: row, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    v.on_click(pick(i))
+                    v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), names[i])
+                    graft.kit.line(mut v, "name", names[i], if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, t.text)
+                }
+            }
+        }
+    }
+}
+
+/// `sha` as its short form and summary when the commit is loaded.
+pub fn commit_label(s: graft.AppState, sha: str) -> str {
+    for c in s.commits { if c.sha == sha { return "${c.short_sha} ${c.summary}" } }
+    sha[0..std.num.min(sha.len(), 7)].clone()
+}
+
+fn menu_w(mut v: ui.View<graft.Msg>, menu: graft.ContextMenuState) -> f32 {
+    let w: f32 = 220.0
+    for item in menu.items {
+        if item is .Action { label, shortcut, .. } {
+            let keys = if shortcut is .Some(k) { v.measure_text(k, graft.theme.sm()) + 16.0 } else { 0.0 }
+            w = std.num.max(w, v.measure_text(label, graft.theme.ui_font()) + keys + 26.0)
+        }
+    }
+    std.num.min(w, 320.0)
+}
+
+/// Draws the right-click menu, moved up or left where it would leave the window.
+pub fn context_menu(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let .Some(menu) = s.context_menu else { return }
+    if menu.items.is_empty() { return }
+    let w = menu_w(mut v, menu)
+    let full: f32 = 8.0
+    for item in menu.items { full += if item is .Separator { 9.0 } else { MENU_ROW_H } }
+    let vp = v.vp()
+    let h = std.num.min(full, std.num.max(vp.h - 16.0, 40.0))
+    let x = std.num.clamp(menu.x, 4.0, std.num.max(vp.w - w - 4.0, 4.0))
+    let y = if menu.y + h + 4.0 <= vp.h { menu.y } else { std.num.max(std.num.min(menu.y, vp.h) - h, 4.0) }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("menu-layer", ui.Box { style: layer, h: .Fill }) { mut v =>
+        v.key(.Escape, graft.kit.no_mods(), .CloseMenu)
+        v.rect("backdrop", ui.Box.fill())
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.CloseMenu) } else { .Pass } }
+        v.col("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+            let face = v.style(ui.Style { overlay: false, clip_children: true, ..graft.kit.floating(t, 8.0) })
+            v.col("menu", ui.Box { style: face, w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(4.0) }) { mut v =>
+                v.scroll("items", ui.Box { h: .Fill }) { mut v =>
+                    for i in 0..menu.items.len() { menu_item(mut v, t, i, menu.items[i]) }
+                }
+            }
+        }
+    }
+}
+
+fn menu_item(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, i: u64, item: graft.ContextMenuItem) {
+    match item {
+        .Separator => graft.kit.divider(mut v, t, "separator-$i")
+        .Action { label, shortcut, danger, enabled, action } => {
+            let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), hover_bg: .Some(if enabled { t.accent } else { ui.Color.clear() }), opacity: if enabled { 1.0 } else { 0.45 } })
+            v.row_ix(i, ui.Box { style, h: .Fixed { pt: MENU_ROW_H }, gap: 16.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                if enabled { v.on_click(.Act(action.clone())) }
+                v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+                let hover = if enabled { t.text_on_accent } else { t.text }
+                let ink = v.style(ui.Style { font: graft.theme.ui_font(), color: .Some(if danger { t.danger } else { t.text }), hover_color: .Some(hover), inherit_hover: enabled })
+                v.text_box("label", label, .Fill, .Fixed { pt: 16.0 }, ink)
+                if shortcut is .Some(keys) {
+                    let dim = v.style(ui.Style { font: graft.theme.sm(), color: .Some(t.text_muted), hover_color: .Some(hover), inherit_hover: enabled })
+                    v.text_box("keys", keys, .Hug, .Fixed { pt: 15.0 }, dim)
+                }
+            }
+        }
+    }
+}
+
+/// Draws the notices in the bottom-right corner, each with the time it has left.
+pub fn toasts(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    if s.toasts.is_empty() { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box { style: layer, h: .Fill, gap: 8.0, align: .End, justify: .End, pad: ui.Insets.all(16.0) }) { mut v =>
+        for n in s.toasts { toast(s, t, mut v, n) }
+    }
+}
+
+fn toast(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, n: graft.ToastNotice) {
+    let accent = if n.is_error { t.danger } else { t.success }
+    let w: f32 = if n.is_error { 340.0 } else { 300.0 }
+    let left = std.num.clamp((n.expires_at - s.clock_secs) / TOAST_SECS, 0.0, 1.0).to_f32()
+    let face = v.style(ui.Style { overlay: false, ..graft.kit.floating(t, 8.0) })
+    v.col("toast-${n.id}", ui.Box { style: face, w: .Fixed { pt: w } }) { mut v =>
+        v.on_click(.CloseToast(n.id))
+        v.describe(0, n.message)
+        v.row("content", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            graft.kit.icon(mut v, "glyph", if n.is_error { graft.icons.ALERT } else { graft.icons.CHECK }, 14.0, accent)
+            graft.kit.para(mut v, "message", n.message, graft.theme.ui_font(), t.text)
+            if n.is_error {
+                small_button(mut v, t, "copy", "Copy", .CopyText { text: n.message.clone(), toast: "Copied error" })
+                small_button(mut v, t, "log", "Log", .Act(.OpenCommandLog))
+            }
+        }
+        v.row("time", ui.Box { h: .Fixed { pt: 5.0 }, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+            let bar = graft.kit.fill(mut v, accent, 1.0)
+            v.rect("left", ui.Box { style: bar, w: .Fixed { pt: (w - 16.0) * left }, h: .Fixed { pt: 2.0 } })
+        }
+    }
+}
+
+/// A 20-point button for tight rows.
+pub fn small_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, move msg: graft.Msg) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.box_alt_bg), hover_bg: .Some(t.box_hover_bg), border_w: 1.0, border: .Some(t.border_muted), pad: ui.Insets.xy(6.0, 0.0), font: graft.theme.sm_medium(), color: .Some(t.text_secondary), text_align: .Some(.Center), text_trim: .Cap })
+    v.button_box(key, label, .Hug, .Fixed { pt: 20.0 }, style, move msg)
+}

@@ -1,0 +1,205 @@
+namespace graft.git
+
+const EXAMPLE: str = "diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -5,3 +5,4 @@ fn example()\n line5\n-line6\n+line6_mod\n+line6_extra\n line7\n"
+
+fn text_hunks(d: FileDiffData) -> Vec<DiffHunk> { if d.kind is .Text { hunks, .. } { hunks.clone() } else { [] } }
+
+test "a hunk gives its lines, their numbers and what can be expanded" {
+    let d = parse_unified_diff(EXAMPLE, "file.txt", .None, .Modified)
+    assert d.additions == 2 && d.deletions == 1 && d.raw_patch == EXAMPLE
+    let .Text { hunks, max_line_number, is_eof_newline_changed, total_lines } = d.kind else { assert false; return }
+    assert hunks.len() == 1 && max_line_number == 8 && !is_eof_newline_changed && total_lines == 5
+    let h = hunks[0].clone()
+    assert h.header == "@@ -5,3 +5,4 @@ fn example()" && h.section_heading == "fn example()"
+    assert h.can_expand_up && !h.can_expand_down
+    let kinds: Vec<DiffLineKind> = [.Context, .Removed, .Added, .Added, .Context]
+    let old: Vec<Option<u32>> = [.Some(5), .Some(6), .None, .None, .Some(7)]
+    let new: Vec<Option<u32>> = [.Some(5), .None, .Some(6), .Some(7), .Some(8)]
+    for i in 0..5 { assert h.lines[i].kind == kinds[i] && h.lines[i].old_line == old[i] && h.lines[i].new_line == new[i] && h.lines[i].flat_index == i }
+    assert h.lines[2].text == "line6_mod"
+
+    assert text_hunks(parse_unified_diff(EXAMPLE, "file.txt", .None, .Modified, .Some(20)))[0].can_expand_down
+    assert !text_hunks(parse_unified_diff(EXAMPLE, "file.txt", .None, .Modified, .Some(8)))[0].can_expand_down
+}
+
+test "several hunks, missing newlines and odd headers" {
+    let d = parse_unified_diff("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+b\n@@ -2,0 +3,2 @@\n+x\n+y\n@@ -10,1 +13,0 @@\n-z\n@@@ -1 -1 +1 @@@\n@@ -a +b @@\n", "f", .None, .Modified)
+    let .Text { hunks, is_eof_newline_changed, total_lines, .. } = d.kind else { assert false; return }
+    assert hunks.len() == 3 && is_eof_newline_changed && total_lines == 5
+    assert !hunks[0].can_expand_up && hunks[0].can_expand_down && hunks[0].lines[0].no_newline && !hunks[0].lines[1].no_newline
+    assert hunks[1].can_expand_up && hunks[1].can_expand_down && hunks[2].can_expand_up && !hunks[2].can_expand_down
+    assert parse_unified_diff("", "f", .None, .Modified).kind is .Empty
+    assert parse_unified_diff("diff --git a/x b/x\nBinary files a/x and b/x differ\n", "x", .None, .Modified).kind is .Binary { .. }
+    // Cut short, or with numbers no file has.
+    assert text_hunks(parse_unified_diff("@@ -4294967295,2 +4294967295,2 @@\n a\n b", "f", .None, .Modified))[0].lines.len() == 2
+    assert parse_unified_diff("@@ -99999999999999999999 +1 @@\n a\n", "f", .None, .Modified).kind is .Empty
+}
+
+fn changed_words(old: str, new: str) -> str {
+    let w = WordDiffer {}
+    let spans = w.compare(old, new)
+    let out = ""
+    for s in spans.0 { out.push("-[${old[s.start..s.end]}]") }
+    for s in spans.1 { out.push("+[${new[s.start..s.end]}]") }
+    out
+}
+
+test "changed words are found between paired lines" {
+    let line = text_hunks(parse_unified_diff("@@ -1,2 +1,2 @@\n-let a = 1;\n-gone\n+let b = 1;\n+here\n", "f", .None, .Modified))[0].lines.clone()
+    assert line[0].word_highlights == [Span { start: 4, end: 5 }] && line[2].word_highlights == [Span { start: 4, end: 5 }]
+    assert changed_words("same words", "same words") == ""
+    assert changed_words("", "all new") == "+[all new]"
+    assert changed_words("a b c d", "a c d") == "-[b ]"
+    assert changed_words("fn f(a: u32)", "fn f(a: u32, b: u32)") == "+[u32, b: ]"
+    assert changed_words("caf\u{e9}\u{a0}x", "caf\u{e9}\u{a0}y") == "-[x]+[y]"
+    let long = std.text.repeat("word ", 1638)
+    assert changed_words(long, "${long}x") == "+[x]"
+    assert changed_words("${long}yyyy", "${long}x") == ""
+}
+
+test "submodule patches give both commits" {
+    let oids = parse_subproject_oids("--- a/s\n+++ b/s\n@@ -1 +1 @@\n-Subproject commit aaa\n+Subproject commit bbb-dirty\n")
+    assert oids.0 == .Some("aaa") && oids.1 == .Some("bbb")
+}
+
+test "working tree diffs cover new, changed, deleted, renamed, binary and large files" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("diffs")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("staged.txt", "one\n")?
+        let _ = r.git(["add", "staged.txt"])?
+        let unborn = read_working_tree_diff(mut g, r.path, FileChange { path: "staged.txt", status: .New }, false, 3, false)?
+        assert unborn.additions == 1
+
+        r.commit("many.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", "base")?
+        r.write("many.txt", "1\n2\n3\n4\nfive  \n6\n7\n8\n9\n10\n")?
+        let many = FileChange { path: "many.txt" }
+        let near = text_hunks(read_working_tree_diff(mut g, r.path, many, false, 1, false)?)
+        assert near.len() == 1 && near[0].lines.len() == 4 && near[0].can_expand_up && near[0].can_expand_down
+        let all = text_hunks(read_working_tree_diff(mut g, r.path, many, false, 100, true)?)
+        assert all[0].lines.len() == 11 && !all[0].can_expand_up && !all[0].can_expand_down
+
+        r.write("many.txt", "1\n2\n3\n4\n5  \n6\n7\n8\n9\n10\n")?
+        assert read_working_tree_diff(mut g, r.path, many, true, 3, false)?.kind is .Empty
+
+        r.write("new file.txt", "caf\u{e9}\nlast")?
+        let fresh = FileChange { path: "new file.txt", status: .Untracked }
+        let added = read_working_tree_diff(mut g, r.path, fresh, false, 3, false)?
+        assert added.additions == 2 && text_hunks(added)[0].lines[1].no_newline
+        assert read_working_tree_diff(mut g, r.path, FileChange { path: "nowhere", status: .Untracked }, false, 3, false)?.kind is .Empty
+
+        std.sys.Fs.write(r.file("data.bin"), [1, 0, 2])?
+        let binary = read_working_tree_diff(mut g, r.path, FileChange { path: "data.bin", status: .Untracked }, false, 3, false)?
+        assert binary.kind == .Binary { old_size: .None, new_size: .Some(3) }
+
+        std.sys.Fs.write(r.file("latin.txt"), [0x63, 0xe9, '\n'])?
+        let latin = read_working_tree_diff(mut g, r.path, FileChange { path: "latin.txt", status: .Untracked }, false, 3, false)?
+        assert text_hunks(latin)[0].lines[0].text == "c\u{fffd}"
+
+        r.write("big.txt", std.text.repeat("0123456789abcde\n", 70000))?
+        let big = FileChange { path: "big.txt", status: .Untracked }
+        assert read_working_tree_diff(mut g, r.path, big, false, 3, false)?.kind == .LargeText { byte_len: 1120000 }
+        assert read_working_tree_diff(mut g, r.path, big, false, 3, true)?.additions == 70000
+
+        let _ = r.git(["checkout", "many.txt"])?
+        let _ = r.git(["mv", "many.txt", "moved.txt"])?
+        let moved = read_working_tree_diff(mut g, r.path, FileChange { path: "moved.txt", old_path: .Some("many.txt"), status: .Renamed }, false, 3, false)?
+        assert moved.kind is .Empty && moved.raw_patch.contains("rename from many.txt")
+        std.sys.Fs.remove(r.file("staged.txt"))?
+        assert read_working_tree_diff(mut g, r.path, FileChange { path: "staged.txt", status: .Deleted }, false, 3, false)?.deletions == 1
+    }
+}
+
+/// A 2 by 1 pixel GIF.
+const TINY_GIF: [u8; 37] = b"GIF89a\x02\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x02\x00\x01\x00\x00\x02\x02\x04\x0a\x00\x3b\x00\x00"
+
+test "images are compared as images" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("images")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let gif: Vec<u8> = []
+        for b in TINY_GIF { gif.push(b) }
+        std.sys.Fs.write(r.file("pic.GIF"), gif)?
+        let pic = FileChange { path: "pic.GIF", status: .Untracked }
+        let fresh = read_working_tree_diff(mut g, r.path, pic, false, 3, false)?
+        let .Image { previous, current } = fresh.kind else { assert false; return }
+        assert previous is .None
+        let .Some(blob) = current else { assert false; return }
+        assert blob.mime == "image/gif" && blob.bytes == gif && blob.byte_len == gif.len() && blob.width == 2 && blob.height == 1
+
+        let _ = r.git(["add", "."])?
+        let _ = r.git(["commit", "-m", "pic"])?
+        let root = read_commit_file_diff(mut g, r.path, [r.git(["rev-parse", "HEAD"])?], pic, false, 3, false)?
+        assert root.kind is .Image { previous: .None, current: .Some(_) }
+        std.sys.Fs.remove(r.file("pic.GIF"))?
+        let gone = read_working_tree_diff(mut g, r.path, FileChange { path: "pic.GIF", status: .Deleted }, false, 3, false)?
+        assert gone.kind is .Image { previous: .Some(_), current: .None }
+    }
+}
+
+test "commit diffs reach back to the root and compare merges with their first parent" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("commit-diffs")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("f.txt", "one\n", "root")?
+        let root = r.git(["rev-parse", "HEAD"])?
+        r.commit("f.txt", "one\ntwo\n", "second")?
+        let second = r.git(["rev-parse", "HEAD"])?
+        let file = FileChange { path: "f.txt" }
+        assert read_commit_file_diff(mut g, r.path, [], file, false, 3, false)?.kind is .Empty
+        assert read_commit_file_diff(mut g, r.path, [second.clone()], file, false, 3, false)?.additions == 1
+        assert read_commit_file_diff(mut g, r.path, [root.clone()], file, false, 3, false)?.additions == 1
+        assert read_commit_file_diff(mut g, r.path, [second.clone(), root.clone()], file, false, 3, false)?.additions == 2
+        assert (try read_commit_file_diff(mut g, r.path, ["nope"], file, false, 3, false)) is .Err(.CommandFailed { .. })
+
+        let _ = r.git(["checkout", "-b", "side", root.clone()])?
+        r.commit("side.txt", "side\n", "side")?
+        let _ = r.git(["checkout", "main"])?
+        let _ = r.git(["merge", "--no-ff", "-m", "merge", "side"])?
+        let merged = read_commit_file_diff(mut g, r.path, [r.git(["rev-parse", "HEAD"])?], FileChange { path: "side.txt", status: .New }, false, 3, false)?
+        assert merged.additions == 1
+    }
+}
+
+test "stash diffs show tracked and untracked files" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("stash-diffs")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("tracked.txt", "original\n", "init")?
+        r.write("tracked.txt", "modified\n")?
+        r.write("untracked.txt", "brand new\n")?
+        let _ = r.git(["stash", "push", "--include-untracked"])?
+        assert read_stash_file_diff(mut g, r.path, "stash@{0}", FileChange { path: "tracked.txt" }, false)?.raw_patch.contains("+modified")
+        for status in [FileStatusKind.Untracked, .New] {
+            let fresh = read_stash_file_diff(mut g, r.path, "stash@{0}", FileChange { path: "untracked.txt", status }, false)?
+            assert fresh.additions == 1 && fresh.raw_patch.contains("@@ -0,0 +1,1 @@\n+brand new\n")
+        }
+    }
+}
+
+test "a submodule shows the commits it moved between and what is dirty inside" {
+    provide { std.sys.Host } {
+        let inner = TestRepo.open("sub-inner")?
+        defer TestRepo.close(move inner)
+        inner.commit("a.txt", "a\n", "first")?
+        let first = inner.git(["rev-parse", "HEAD"])?
+        let r = TestRepo.open("sub-outer")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let _ = r.git(["-c", "protocol.file.allow=always", "submodule", "add", inner.path.clone(), "lib"])?
+        let _ = r.git(["commit", "-m", "add lib"])?
+        std.sys.write_text(r.file("lib/new.txt"), "new\n")?
+        let lib = FileChange { path: "lib", is_submodule: true }
+        let dirty = read_working_tree_diff(mut g, r.path, lib, false, 3, false)?
+        let .Submodule(sub) = dirty.kind else { assert false; return }
+        assert sub.old_oid == .Some(first.clone()) && sub.new_oid == .Some(first.clone())
+        assert sub.has_untracked_changes && !sub.has_modified_changes
+        let added = read_commit_file_diff(mut g, r.path, [r.git(["rev-parse", "HEAD"])?], lib, false, 3, false)?
+        let .Submodule(now) = added.kind else { assert false; return }
+        assert now.old_oid is .None && now.new_oid == .Some(first)
+    }
+}

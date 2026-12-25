@@ -1,0 +1,136 @@
+/// Resolving the conflicts of a merge, rebase, cherry-pick or revert.
+namespace graft.dialogs.info
+
+const CONFLICT_H: f32 = 64.0
+const CONFLICT_STEP: f32 = CONFLICT_H + 2.0
+const CONFLICTS_MAX_H: f32 = 254.0
+
+/// The files the operation reports, or else those the status calls conflicted.
+fn conflicted_files(s: graft.AppState) -> Vec<graft.git.ConflictFile> {
+    let listed: Vec<graft.git.ConflictFile> = match s.status.operation {
+        .Merging { conflicts, .. } => conflicts.clone()
+        .Rebasing { conflicts, .. } => conflicts.clone()
+        .CherryPicking { conflicts, .. } => conflicts.clone()
+        .Reverting { conflicts } => conflicts.clone()
+        _ => []
+    }
+    if !listed.is_empty() { return listed }
+    [graft.git.ConflictFile { path: f.path.clone(), conflict_markers: f.conflict_markers } for f in s.status.files if f.status == .Conflicted]
+}
+
+fn conflicts_subtitle(count: u64, in_operation: bool) -> str {
+    if count > 0 {
+        "Resolve ${counted(count, "conflicted file")} before continuing."
+    } else if in_operation {
+        "All conflicts are resolved — ready to continue."
+    } else {
+        "All conflicts are resolved."
+    }
+}
+
+fn conflicts(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let files = conflicted_files(s)
+    let in_operation = s.status.operation != .None
+    let ready = can_mutate(s)
+    graft.shell.dialog(mut v, t, "Resolve conflicts", 600.0, { mut v =>
+        graft.shell.subtitle(mut v, t, conflicts_subtitle(files.len(), in_operation))
+        let box = v.style(ui.Style { radius: graft.theme.RADIUS_SM, border_w: 1.0, border: .Some(t.border), bg: .Some(t.box_bg) })
+        v.col("files", ui.Box { style: box, h: .Hug, pad: ui.Insets { bottom: 2.0, ..ui.Insets.all(4.0) } }) { mut v =>
+            if files.is_empty() {
+                v.row("none", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.all(10.0) }) { mut v =>
+                    graft.kit.icon(mut v, "glyph", graft.icons.CHECK, 14.0, t.success)
+                    graft.kit.line(mut v, "text", "No conflicts remaining.", graft.theme.ui_font(), t.text_secondary)
+                }
+            } else {
+                let height = std.num.min(files.len().to_f32() * CONFLICT_STEP, CONFLICTS_MAX_H)
+                graft.kit.rows(mut v, t, "list", files.len(), CONFLICT_STEP, height, s.info_dialogs_ui.conflicts_scroll, { y => .InfoDialog(.ScrollConflicts(y)) }, { mut v, i => conflict_row(s, t, mut v, files[i], ready) })
+            }
+        }
+        if s.conflict_preview_path is .Some(path) && files.any({ f => f.path == path }) { conflict_preview(s, t, mut v, path) }
+        if files.any({ f => f.conflict_markers == 0 }) {
+            graft.kit.hint(mut v, t, "unmarked", "Binary or delete/modify conflicts show 0 markers and still exist until resolved with Use Ours, Use Theirs, Mark Resolved, or your editor.")
+        }
+    }, { mut v =>
+        if in_operation {
+            graft.kit.button(mut v, t, "abort", "Abort", .Secondary, ready, .InfoDialog(.AbortOperation))
+            graft.kit.button(mut v, t, "continue", "Continue", .Primary, ready && files.is_empty(), .InfoDialog(.ContinueOperation))
+        } else if files.is_empty() {
+            graft.kit.button(mut v, t, "done", "Done", .Primary, true, .CloseDialog)
+        } else {
+            close(mut v, t)
+        }
+    })
+}
+
+fn conflict_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, f: graft.git.ConflictFile, ready: bool) {
+    let previewed = s.conflict_preview_path is .Some(p) && p == f.path
+    let face = graft.kit.fill(mut v, if previewed { t.box_selected_bg } else { ui.Color.clear() }, graft.theme.RADIUS_SM)
+    v.col("file", ui.Box { style: face, h: graft.kit.pt(CONFLICT_H), gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("name", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.icon(mut v, "glyph", graft.icons.ALERT, 14.0, t.status_conflicted)
+            let link = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.box_hover_bg) })
+            v.row("path", ui.Box { style: link, h: .Hug }) { mut v =>
+                v.on_click(.InfoDialog(.PreviewConflict(f.path.clone())))
+                v.describe(0, "Preview ${f.path}")
+                graft.kit.line(mut v, "text", f.path, graft.theme.ui_font(), t.text)
+            }
+            if f.conflict_markers == 0 {
+                v.row("unresolved", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    graft.kit.icon(mut v, "glyph", graft.icons.ALERT, 12.0, t.warning)
+                    graft.kit.line_w(mut v, "text", "Unresolved", .Hug, graft.theme.sm_semibold(), t.warning)
+                }
+            } else {
+                graft.kit.line_w(mut v, "markers", counted(f.conflict_markers, "marker"), .Hug, graft.theme.sm(), t.text_muted)
+            }
+        }
+        v.row("choices", ui.Box { h: .Hug, gap: 4.0, justify: .End }) { mut v =>
+            graft.kit.button(mut v, t, "open", "Open in Editor", .Secondary, s.has_present_repo() && s.selected_editor() is .Some(_), .Act(.OpenFileInEditor(f.path.clone())))
+            resolve_button(mut v, t, "ours", "Use Ours", ready, f.path, .Ours)
+            resolve_button(mut v, t, "theirs", "Use Theirs", ready, f.path, .Theirs)
+            resolve_button(mut v, t, "both", "Use Both", ready && f.conflict_markers > 0, f.path, .Both)
+            resolve_button(mut v, t, "mark", "Mark Resolved", ready, f.path, .MarkResolved)
+        }
+    }
+}
+
+fn resolve_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, enabled: bool, path: str, mode: graft.git.ConflictResolution) {
+    graft.kit.button(mut v, t, key, label, .Secondary, enabled, .Act(.ResolveConflictWith { path: path.clone(), mode }))
+}
+
+fn conflict_preview(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, path: str) {
+    v.col("preview", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        graft.kit.line(mut v, "title", "Preview: $path", graft.theme.sm_semibold(), t.text_secondary)
+        let box = v.style(ui.Style { radius: graft.theme.RADIUS_SM, border_w: 1.0, border: .Some(t.border), bg: .Some(t.diff_bg), clip_children: true })
+        v.scroll("text", ui.Box { style: box, h: .Hug, max_h: 180.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            if s.conflict_preview_loading {
+                graft.kit.hint(mut v, t, "note", "Loading preview…")
+            } else if s.conflict_preview_text.is_empty() {
+                graft.kit.hint(mut v, t, "note", "(empty file)")
+            } else {
+                graft.kit.para(mut v, "content", std.text.join([graft.kit.expand_tabs(line) for line in s.conflict_preview_text.lines()], "\n"), graft.theme.mono_sm(), t.text)
+            }
+        }
+    }
+}
+
+fn preview_conflict(mut s: graft.AppState, move path: str) {
+    if !s.has_present_repo() { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    s.conflict_preview_path = .Some(path.clone())
+    s.conflict_preview_text = ""
+    s.conflict_preview_loading = s.try_send_bg(.LoadConflictPreview { repo_path: move repo_path, path: move path }) is .Some(_)
+}
+
+fn abort_operation(mut s: graft.AppState) {
+    if !can_mutate(s) { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let op = s.status.operation.clone()
+    if s.try_send_bg(.AbortOp { repo_path: move repo_path, op: move op }) is .Some(_) { s.dismiss_dialog() }
+}
+
+fn continue_operation(mut s: graft.AppState) {
+    if !can_mutate(s) || !conflicted_files(s).is_empty() { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let op = s.status.operation.clone()
+    if s.try_send_bg(.ContinueOp { repo_path: move repo_path, op: move op }) is .Some(_) { s.dismiss_dialog() }
+}

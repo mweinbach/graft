@@ -1,0 +1,353 @@
+/// Cursor Origin, reached through its own `origin` command line tool.
+namespace graft.git
+
+pub const DEFAULT_ORIGIN_HOST: str = "origin.cursor.com"
+pub const DEFAULT_ORIGIN_ENDPOINT: str = "https://origin.cursor.com"
+
+const MISSING_ORIGIN_CLI: str = "Origin CLI not found. Install it from https://downloads.cursor.com/origin/install.sh and run `origin auth login`."
+const STACK_SUBCOMMANDS: Vec<str> = ["restack", "push", "sync", "get", "up", "down", "top", "bottom"]
+/// Settings of the user's own that would override the account Graft is acting for.
+const ORIGIN_ACCOUNT_VARS: Vec<str> = ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_ORIGIN_ENDPOINT"]
+
+/// The `origin` program on `PATH` or where its installer puts it.
+pub fn find_origin_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let others: Vec<str> = []
+    if std.sys.home_dir() is .Some(home) { others.push("$home/.local/bin/origin") }
+    others.push("/opt/homebrew/bin/origin")
+    others.push("/usr/local/bin/origin")
+    find_program("origin", others)
+}
+
+struct EndpointParts {
+    host: str
+    path: str
+}
+
+/// Whether `endpoint` is Origin's: `origin*.cursor.com`, `api2.cursor.sh`, or `api.cursor.com` under
+/// `/v1/origin`.
+pub fn is_origin_endpoint(endpoint: str) -> bool {
+    let .Some(parts) = split_endpoint(endpoint) else { return false }
+    let host = std.text.ascii_lower_str(parts.host)
+    if is_origin_host(host) || host == "api2.cursor.sh" { return true }
+    host == "api.cursor.com" && std.text.ascii_lower_str(parts.path).contains("/v1/origin")
+}
+
+/// The host that serves git for an API endpoint.
+pub fn origin_host_from_endpoint(endpoint: str) -> str {
+    let .Some(parts) = split_endpoint(endpoint) else { return DEFAULT_ORIGIN_HOST.clone() }
+    let host = std.text.ascii_lower_str(parts.host)
+    if host == "api.cursor.com" || host == "api2.cursor.sh" { DEFAULT_ORIGIN_HOST } else { host }
+}
+
+fn split_endpoint(endpoint: str) -> Option<EndpointParts> {
+    let trimmed = endpoint.trim()
+    let rest = strip_http_scheme(trimmed) ?? trimmed
+    let end = rest.skip_bytes(0) { b => b != '/' && b != '?' && b != '#' }
+    let host = after_last_at(rest[0..end].clone()).split(":")[0].clone()
+    if host.is_empty() { return .None }
+    .Some(EndpointParts { host, path: rest[end..].clone() })
+}
+
+fn normalize_origin_endpoint(endpoint: str) -> str {
+    let trimmed = trim_end_slashes(endpoint.trim())
+    if trimmed.is_empty() { return DEFAULT_ORIGIN_ENDPOINT.clone() }
+    let .Some(rest) = strip_http_scheme(trimmed) else { return "https://$trimmed" }
+    if starts_with_fold(trimmed, "https://") { "https://$rest" } else { "http://$rest" }
+}
+
+/// The account the `origin` tool is signed in to.
+pub fn discover_origin_cli_account(mut g: Session) -> Option<GitAccount> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Ok(status) = try origin_auth_status(mut g, .None, 5) else { return .None }
+    let endpoint = if status.endpoint is .Some(reported) { normalize_origin_endpoint(reported) } else { "" }
+    if !is_origin_endpoint(endpoint) { endpoint = DEFAULT_ORIGIN_ENDPOINT.clone() }
+    let slug = pick_namespace(fetch_namespaces(mut g, .None), false)
+    .Some(read_origin_account(status, endpoint, "", slug))
+}
+
+/// The account `token` belongs to: an installation token (`oit_...`), a personal Cursor API key, or
+/// with an empty token the tool's own login for that endpoint.
+pub fn authenticate_origin_token(mut g: Session, endpoint: str, token: str) -> GitAccount needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let address = normalize_origin_endpoint(endpoint)
+    let secret = token.trim()
+    let probe: Option<GitAccount> = .Some(GitAccount { id: "origin:probe", endpoint: address.clone(), token: secret.clone(), forge: .Origin })
+    let status = origin_auth_status(mut g, probe, 15)?
+    let slug = pick_namespace(fetch_namespaces(mut g, probe), false)
+    read_origin_account(status, address, secret, slug)
+}
+
+fn origin_auth_status(mut g: Session, account: Option<GitAccount>, timeout_secs: u64) -> OriginStatusJson needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let fields = "authenticated,authMethod,endpoint,tokenValid,account,team,organization"
+    let status: OriginStatusJson = parse_json(call_origin(mut g, account, "auth status", ["auth", "status", "--json", fields], .None, timeout_secs)?)?
+    if !status.authenticated || !status.token_valid { fail .Origin("HTTP 401: Origin authentication failed or token is invalid") }
+    status
+}
+
+/// Signs in through the browser, at `hostname` when given, and returns the account.
+pub fn login_browser(mut g: Session, hostname: Option<str>) -> GitAccount needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = ["auth", "login"]
+    let host = filled_trimmed(hostname)
+    if host is .Some(name) {
+        if !is_origin_host(name) && std.text.ascii_lower_str(name) != "localhost" && name != "127.0.0.1" { fail .InvalidInput("invalid Origin hostname: $name") }
+        args.push("--hostname")
+        args.push(name.clone())
+    }
+    let _ = call_origin(mut g, .None, "auth login", args, .None, 180)?
+    if host is .Some(name) && is_origin_host(name) && std.text.ascii_lower_str(name) != DEFAULT_ORIGIN_HOST {
+        return authenticate_origin_token(mut g, "https://$name", "")?
+    }
+    let .Some(account) = discover_origin_cli_account(mut g) else { fail .Origin("HTTP 401: Origin login completed, but no authenticated session was reported by `origin auth status`") }
+    account
+}
+
+fn list_origin_repos(mut g: Session, account: GitAccount) -> Vec<RemoteRepoInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = ["repo", "list", "--json", "org,name,defaultBranch,mirrorStatus,visibility,cloneUrl,updatedAt"]
+    let repos: Vec<OriginRepoJson> = parse_json(call_origin(mut g, .Some(account.clone()), "repo list", args, .None, 30)?)?
+    let host = origin_host_from_endpoint(account.endpoint)
+    let out: Vec<RemoteRepoInfo> = []
+    for repo in repos {
+        let full_name = "${repo.org}/${repo.name}"
+        out.push(RemoteRepoInfo {
+            full_name
+            owner: repo.org.clone()
+            name: repo.name.clone()
+            clone_url: filled(.Some(repo.clone_url.clone())) ?? "https://$host/$full_name.git"
+            ssh_url: "git@$host:$full_name.git"
+            html_url: origin_web_repo_url(repo.org, repo.name)
+            is_private: repo.visibility == "private"
+            default_branch: repo.default_branch.clone()
+            updated_at: repo.updated_at.clone()
+            account_id: account.id.clone()
+            forge: .Origin
+            mirror_status: filled_trimmed(.Some(repo.mirror_status.clone()))
+        })
+    }
+    out
+}
+
+/// `"inbound"` or `"outbound"` when the repository mirrors another host.
+pub fn get_repo_mirror_status(mut g: Session, account: GitAccount, owner: str, repo: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let found: OriginRepoMetaJson = parse_json(get_origin(mut g, account, repo_path(owner, repo)?, 15)?)?
+    if found.mirror is .Some(mirror) { filled_trimmed(mirror.status) } else { .None }
+}
+
+fn publish_origin_repository(mut g: Session, account: GitAccount, repo: str, opts: PublishRepoOptions) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let branch = run_git(mut g, repo, ["symbolic-ref", "--short", "HEAD"], DEFAULT_TIMEOUT)?.text().trim()
+    if branch.is_empty() { fail .InvalidInput("cannot publish repository without a checked-out branch") }
+    let chosen = filled_trimmed(opts.org)
+    if chosen is .None { chosen = pick_namespace(fetch_namespaces(mut g, .Some(account.clone())), true) }
+    if chosen is .None { chosen = filled_trimmed(.Some(account.login.clone())) }
+    let .Some(owner) = chosen else { fail .InvalidInput("could not determine an Origin namespace for publishing") }
+
+    let body = std.json.encode(NewOriginRepoJson {
+        name: opts.name.clone()
+        default_branch: branch.clone()
+        visibility: if opts.private { "private" } else { "internal" }
+    })
+    let created: CreatedOriginRepoJson = parse_json(post_origin(mut g, account, .Some(repo.clone()), "/repos/${encode_path_segment(owner)?}", body)?)?
+    let clone_url = filled(created.clone_url) ?? "https://${origin_host_from_endpoint(account.endpoint)}/$owner/${opts.name}.git"
+    let web_url = filled(created.web_url) ?? origin_web_repo_url(owner, opts.name)
+
+    let made = "repository was created at $web_url but"
+    set_origin_url(mut g, repo, clone_url) catch { e => fail .Origin("$made setting origin remote failed: ${e.message()}") }
+    // Origin takes only installation tokens as a git password; other logins go through its credential helper.
+    let token: Option<str> = if account.token.starts_with("oit_") { .Some(account.token.clone()) } else { .None }
+    push_with_token(mut g, repo, "origin", branch, true, false, token) catch { e => fail .Origin("$made initial push failed: ${e.message()}") }
+    web_url
+}
+
+/// Checks that `repo` is set up for Origin and returns what the tool found.
+pub fn run_repo_doctor(mut g: Session, account: Option<GitAccount>, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    run_in_repo(mut g, account, repo, ["repo", "doctor"], 30)?
+}
+
+/// Brings an Origin mirror up to date with the host it mirrors.
+pub fn sync_mirror(mut g: Session, account: Option<GitAccount>, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    run_in_repo(mut g, account, repo, ["repo", "mirror", "sync"], 60)?
+}
+
+/// Pushes to the Origin side of an inbound mirror.
+pub fn push_local(mut g: Session, account: Option<GitAccount>, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    run_in_repo(mut g, account, repo, ["push", "local"], 60)?
+}
+
+/// Runs `origin stack <subcmd>`, one of the subcommands Graft offers.
+pub fn stack_action(mut g: Session, account: Option<GitAccount>, repo: str, subcmd: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !STACK_SUBCOMMANDS.contains(subcmd) { fail .InvalidInput("unsupported origin stack subcommand: $subcmd") }
+    run_in_repo(mut g, account, repo, ["stack", subcmd.clone()], 120)?
+}
+
+/// What the command printed: its stdout, or its stderr when that is blank.
+fn run_in_repo(mut g: Session, account: Option<GitAccount>, repo: str, args: Vec<str>, timeout_secs: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_origin(mut g, account, .Some(repo.clone()), args, .None, timeout_secs)?
+    if output.exit_code != 0 { fail origin_cli_error(std.text.join(args, " "), output) }
+    filled_trimmed(.Some(output.stdout.clone())) ?? output.stderr.trim()
+}
+
+fn pick_namespace(entries: Vec<OriginNamespaceEntryJson>, prefer_writable: bool) -> Option<str> {
+    let first: Option<str> = .None
+    for entry in entries {
+        let slug = filled(.Some(entry.space.slug.clone()))
+        if slug is .None { continue }
+        if !prefer_writable || entry.viewer_can_create_repositories { return slug }
+        if first is .None { first = slug }
+    }
+    first
+}
+
+/// The namespaces the account sees; none when they can't be listed.
+fn fetch_namespaces(mut g: Session, account: Option<GitAccount>) -> Vec<OriginNamespaceEntryJson> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Ok(body) = try call_origin(mut g, account, "api", ["api", "/namespaces"], .None, 5) else { return [] }
+    let found: Result<OriginNamespacesJson, Error> = try parse_json(body)
+    if found is .Ok(list) { list.namespaces.clone() } else { [] }
+}
+
+fn read_origin_account(status: OriginStatusJson, endpoint: str, token: str, slug: Option<str>) -> GitAccount {
+    let who = status.account ?? OriginPersonJson {}
+    let email = filled_trimmed(who.email) ?? ""
+    let user_id: Option<str> = if who.user_id is .Some(id) { .Some("$id") } else { .None }
+    let uid = filled_trimmed(who.public_user_id) ?? user_id ?? filled(.Some(email.clone())) ?? slug.clone() ?? "cli"
+    let login = filled_trimmed(slug) ?? filled_trimmed(.Some(email.split("@")[0].clone())) ?? uid.clone()
+    GitAccount {
+        id: "origin:$uid"
+        login: login.clone()
+        name: filled_trimmed(if who.display_name is .Some(_) { who.display_name } else { who.name }) ?? login
+        email
+        endpoint: endpoint.clone()
+        token: token.clone()
+        forge: .Origin
+    }
+}
+
+/// GETs an Origin API path.
+fn get_origin(mut g: Session, account: GitAccount, path: str, timeout_secs: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    call_origin(mut g, .Some(account.clone()), "api $path", ["api", path.clone()], .None, timeout_secs)?
+}
+
+/// POSTs `json` to an Origin API path.
+fn post_origin(mut g: Session, account: GitAccount, cwd: Option<str>, path: str, json: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_origin(mut g, .Some(account.clone()), cwd, ["api", "-X", "POST", path.clone(), "--input", "-"], .Some(json.clone()), 30)?
+    if output.exit_code != 0 { fail origin_cli_error("api POST $path", output) }
+    output.stdout
+}
+
+/// Runs `origin` and returns its stdout, failing with `action` in the message unless it exits with zero.
+fn call_origin(mut g: Session, account: Option<GitAccount>, action: str, args: Vec<str>, stdin: Option<str>, timeout_secs: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_origin(mut g, account, .None, args, stdin, timeout_secs)?
+    if output.exit_code != 0 { fail origin_cli_error(action, output) }
+    output.stdout
+}
+
+struct OriginOutput {
+    stdout: str
+    stderr: str
+    exit_code: i32
+}
+
+fn origin_cli_error(action: str, output: OriginOutput) -> Error {
+    let detail = filled_trimmed(.Some(output.stderr.clone())) ?? output.stdout.trim()
+    let what = "origin $action failed (exit ${output.exit_code})"
+    .Origin(if detail.is_empty() { what } else { "$what: $detail" })
+}
+
+/// Runs `origin` as `account`, or as whoever the tool is signed in to, whatever the exit code.
+fn run_origin(mut g: Session, account: Option<GitAccount>, cwd: Option<str>, args: Vec<str>, stdin: Option<str>, timeout_secs: u64) -> OriginOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let .Some(binary) = find_origin_binary() else { fail .InvalidInput(MISSING_ORIGIN_CLI) }
+    let label = "origin ${std.text.join(redact_args(args), " ")}"
+    let cmd = std.sys.Command {
+        args: args.clone()
+        cwd: (cwd ?? "").clone()
+        env: .Some(origin_env(account))
+        timeout_ns: timeout_secs * SECOND_NS
+        ..std.sys.command(binary)
+    }
+    let input: Option<Vec<u8>> = if stdin is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
+    let started = std.sys.Clock.now()
+    let raw = run_tool(cmd, input) catch { e => fail if e.kind == .TimedOut { Error.Timeout { cmd: label, secs: timeout_secs } } else { Error.Io(io_text(e)) } }
+    let output = OriginOutput { stdout: std.text.from_utf8_lossy(raw.stdout), stderr: raw.stderr.clone(), exit_code: raw.exit_code }
+    if output.exit_code != 0 || !is_origin_housekeeping(args) {
+        let place = std.path.file_name(cwd ?? "") ?? ""
+        g.record_external(place, label, output.exit_code, elapsed_ms(started), output.stdout, output.stderr)
+    }
+    output
+}
+
+/// Whether `args` is one of the commands Graft runs for itself, which the command log leaves out.
+fn is_origin_housekeeping(args: Vec<str>) -> bool { (args.len() >= 2 && args[0] == "auth" && args[1] == "status") || args == ["api", "/namespaces"] }
+
+fn origin_env(account: Option<GitAccount>) -> Vec<str> needs { std.sys.Env } {
+    let env = child_env(["NO_COLOR=1"])
+    env.retain { entry => !ORIGIN_ACCOUNT_VARS.contains(entry.split("=")[0]) }
+    if account is .Some(a) {
+        let token = a.token.trim()
+        if !token.is_empty() { env.push(if token.starts_with("oit_") { "CURSOR_AUTH_TOKEN=$token" } else { "CURSOR_API_KEY=$token" }) }
+        let host = origin_host_from_endpoint(a.endpoint)
+        if host != DEFAULT_ORIGIN_HOST && is_origin_host(host) { env.push("CURSOR_ORIGIN_ENDPOINT=${a.endpoint.trim()}") }
+    }
+    env
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginStatusJson {
+    authenticated: bool = false
+    endpoint: Option<str>
+    token_valid: bool = false
+    account: Option<OriginPersonJson>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginPersonJson {
+    email: Option<str> = .None
+    public_user_id: Option<str> = .None
+    user_id: Option<u64> = .None
+    name: Option<str> = .None
+    display_name: Option<str> = .None
+}
+
+@derive(std.Json)
+struct OriginNamespacesJson { namespaces: Vec<OriginNamespaceEntryJson> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginNamespaceEntryJson {
+    @std.Json(rename: "namespace")
+    space: OriginNamespaceJson
+    viewer_can_create_repositories: bool = false
+}
+
+@derive(std.Json)
+struct OriginNamespaceJson { slug: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginRepoJson {
+    org: str
+    name: str
+    default_branch: str = ""
+    mirror_status: str = ""
+    visibility: str = ""
+    clone_url: str = ""
+    updated_at: str = ""
+}
+
+@derive(std.Json)
+struct OriginRepoMetaJson { mirror: Option<OriginMirrorJson> }
+
+@derive(std.Json)
+struct OriginMirrorJson { status: Option<str> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct NewOriginRepoJson {
+    name: str
+    default_branch: str
+    visibility: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CreatedOriginRepoJson {
+    clone_url: Option<str>
+    web_url: Option<str>
+}

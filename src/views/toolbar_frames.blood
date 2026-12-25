@@ -1,0 +1,105 @@
+/// Where the toolbar's segments sit, shared with the panels that hang from them.
+namespace graft.toolbar
+
+const COMPACT_BELOW: f32 = 1100.0
+const REPO_MIN_W: f32 = 120.0
+const WORKTREE_W: f32 = 165.0
+const BRANCH_W: f32 = 285.0
+const SYNC_W: f32 = 235.0
+const ARROW_W: f32 = 34.0
+const SEGMENT_PAD: f32 = 10.0
+pub const PALETTE_W: f32 = 122.0
+pub const ICON_BUTTON: f32 = 30.0
+/// The quick actions and the 8 points right of them.
+const ACTIONS_W: f32 = 262.0
+const COMPACT_ACTIONS_W: f32 = 166.0
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub x: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+pub fn Span.end(s: Span) -> f32 { s.x + s.w }
+
+/// Each segment's left edge and width; its right divider is its own last point.
+@derive(Copy, Eq, Show)
+pub struct Frames {
+    /// Whether the command palette is an icon button like its neighbours.
+    pub compact: bool
+    pub repo: Span
+    /// Zero wide when the repository has one worktree.
+    pub worktree: Span
+    pub branch: Span
+    pub sync: Span
+    pub arrow: Span
+}
+
+@derive(Copy)
+struct Flex {
+    w: f32
+    /// Its share of a shortfall; 0 keeps the width.
+    weight: f32
+    min: f32
+}
+
+/// Takes what does not fit in `room` out of `items` by weight, none below its minimum.
+fn shrink(items: [Flex; 4], room: f32) -> [f32; 4] {
+    let out: [f32; 4] = [items[0].w, items[1].w, items[2].w, items[3].w]
+    let at_min: [bool; 4] = [false, false, false, false]
+    for _round in 0..4 {
+        let over = 0.0 - room
+        let weight: f32 = 0.0
+        for i in 0..4 {
+            over += if at_min[i] { out[i] } else { items[i].w }
+            if !at_min[i] { weight += items[i].weight }
+        }
+        if over <= 0.0 || weight <= 0.0 { return out }
+        let settled = true
+        for i in 0..4 {
+            if at_min[i] || items[i].weight <= 0.0 { continue }
+            out[i] = items[i].w - over * items[i].weight / weight
+            if out[i] < items[i].min {
+                out[i] = items[i].min
+                at_min[i] = true
+                settled = false
+            }
+        }
+        if settled { return out }
+    }
+    out
+}
+
+fn snap(x: f32) -> f32 { std.f32.floor(x * 2.0 + 0.5) / 2.0 }
+
+/// The segments of a `window_w`-point window, the repository one as wide as the sidebar.
+pub fn frames_for(sidebar_w: f32, worktrees: bool, window_w: f32) -> Frames {
+    let compact = window_w < COMPACT_BELOW
+    let repo_w = std.num.max(sidebar_w, REPO_MIN_W)
+    let repo_gives = compact || repo_w + 720.0 > window_w
+    let worktree_w: f32 = if worktrees { WORKTREE_W } else { 0.0 }
+    let inner = SEGMENT_PAD * 2.0
+    let w = shrink([
+        Flex { w: repo_w, weight: if repo_gives { repo_w - inner } else { 0.0 }, min: 160.0 },
+        Flex { w: worktree_w, weight: std.num.max(worktree_w - inner, 0.0), min: 104.0 },
+        Flex { w: BRANCH_W, weight: BRANCH_W - inner, min: 132.0 },
+        Flex { w: SYNC_W, weight: SYNC_W, min: 112.0 },
+    ], window_w - ARROW_W - (if compact { COMPACT_ACTIONS_W } else { ACTIONS_W }))
+    let a = snap(w[0])
+    let b = snap(w[0] + w[1])
+    let c = snap(w[0] + w[1] + w[2])
+    let d = snap(w[0] + w[1] + w[2] + w[3])
+    Frames { compact, repo: Span { x: 0.0, w: a }, worktree: Span { x: a, w: b - a }, branch: Span { x: b, w: c - b }, sync: Span { x: c, w: d - c }, arrow: Span { x: d, w: ARROW_W } }
+}
+
+pub fn frames(s: graft.AppState, window_w: f32) -> Frames { frames_for(s.sidebar_width, s.shows_worktrees(), window_w) }
+
+/// The segment `foldout` hangs from.
+pub fn segment(f: Frames, foldout: graft.Foldout) -> Span {
+    match foldout {
+        .None => Span {}
+        .Repositories => f.repo
+        .Worktrees => f.worktree
+        .Branches => f.branch
+    }
+}

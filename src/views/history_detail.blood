@@ -1,0 +1,409 @@
+/// The right side of the History tab: the commit's message and figures, its files and their diff.
+namespace graft.history
+
+const TITLE_H: f32 = 19.0
+const TITLE_BUTTON_H: f32 = 22.0
+const TEXT_H: f32 = 16.0
+const META_H: f32 = 20.0
+const GAP: f32 = 6.0
+/// Left and right padding of the header.
+const HEADER_PAD: f32 = 16.0
+
+pub fn detail(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    if s.commit_details is .Some(d) && !d.commits.is_empty() {
+        v.col("history-detail", ui.Box { h: .Fill }) { mut v =>
+            let used = if d.commits.len() > 1 { selection_header(s, t, mut v, w, d) } else { commit_header(s, t, mut v, w, h, d) }
+            detail_body(s, t, mut v, w, std.num.max(h - used, 0.0), d)
+        }
+        return
+    }
+    v.col("history-detail-empty", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.icons.GIT_COMMIT, 28.0, t.text_muted)
+        graft.kit.text(mut v, "text", "No commit selected", graft.theme.ui_font(), t.text_secondary)
+    }
+}
+
+priv fn detail_body(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32, d: graft.git.CommitDetails) {
+    let files_w = s.commit_files_width
+    v.stack("detail-body", ui.Box { h: graft.kit.pt(h) }) { mut v =>
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            commit_files(s, t, mut v, files_w - 1.0, h, d)
+            graft.kit.v_line(mut v, "line", t.border)
+            v.col("diff", ui.Box { style: v.style(ui.Style { clip_children: true }), h: .Fill }) { mut v =>
+                graft.diff_view.commit_pane(s, t, mut v, std.num.max(w - files_w, 0.0), h)
+            }
+        }
+        v.row("grip-layer", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: files_w - 3.0 } }) { mut v =>
+            let lit = t.wash(t.accent, 0.45)
+            let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(lit), pressed_bg: .Some(lit) })
+            v.rect("grip", ui.Box { style, w: graft.kit.pt(5.0), h: .Fill })
+            v.on_drag { e =>
+                match e.kind {
+                    .Move => .Some(.ResizeCommitFiles(e.rect.x + 3.0 + e.x - e.start_x - s.sidebar_width - graft.theme.CONTENT_INSET))
+                    .End => .Some(.History(.FilesResized { keep: true }))
+                    .Cancel => .Some(.History(.FilesResized { keep: false }))
+                    _ => .None
+                }
+            }
+            v.describe(0, "Resize file list")
+        }
+    }
+}
+
+/// The title, with Expand when there is a description, the description's first line or all of it,
+/// and a line with the authors, the SHA, the tags and the totals. Returns its height.
+priv fn commit_header(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32, d: graft.git.CommitDetails) -> f32 {
+    let c = d.commits[0]
+    let body = c.body.trim()
+    let room = std.num.max(w - 2.0 * HEADER_PAD, 0.0)
+    let title_h = if body.is_empty() { TITLE_H } else { TITLE_BUTTON_H }
+    let lines = if s.commit_summary_expanded { graft.kit.wrap(body, room, { part => v.measure_text(part, graft.theme.ui_font()) }) } else { [] }
+    let body_h = if body.is_empty() { 0.0 } else if s.commit_summary_expanded { std.num.min(lines.len().to_f32() * TEXT_H, std.num.max(h * 0.5, TEXT_H)) } else { TEXT_H }
+    let meta = meta_layout(s, mut v, d, room)
+    let total = 12.0 + title_h + (if body.is_empty() { 0.0 } else { GAP + body_h }) + GAP + meta.h + 10.0
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.col("commit-summary", ui.Box { style, h: graft.kit.pt(total), gap: GAP, pad: ui.Insets { left: HEADER_PAD, right: HEADER_PAD, top: 12.0 } }) { mut v =>
+        edge(mut v, w, t.border, .End)
+        v.row("title", ui.Box { h: graft.kit.pt(title_h), gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.line(mut v, "text", c.summary, graft.theme.md(), t.text)
+            if !body.is_empty() { expand_button(mut v, t, s.commit_summary_expanded) }
+        }
+        if !body.is_empty() && s.commit_summary_expanded {
+            graft.kit.rows(mut v, t, "description", lines.len(), TEXT_H, body_h, s.history_ui.description_y, { y => .History(.ScrollDescription(y)) }) { mut v, i =>
+                graft.kit.line(mut v, "line", body[lines[i].start..lines[i].end], graft.theme.ui_font(), t.text_secondary)
+            }
+        } else if !body.is_empty() {
+            graft.kit.line(mut v, "description", first_line(body), graft.theme.ui_font(), t.text_secondary)
+        }
+        meta_lines(s, t, mut v, d, meta, room)
+    }
+    total
+}
+
+priv fn first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    text[0..end].trim().clone()
+}
+
+priv fn expand_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, expanded: bool) {
+    let label = if expanded { "Collapse" } else { "Expand" }
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover_overlay) })
+    v.row("expand", ui.Box { style, w: .Hug, h: graft.kit.pt(TITLE_BUTTON_H), gap: 3.0, align: .Center, pad: ui.Insets { left: 4.0, right: 7.0 } }) { mut v =>
+        v.on_click(.History(.ToggleDescription))
+        v.describe(0, label)
+        graft.kit.icon(mut v, "chevron", if expanded { graft.icons.CHEVRON_DOWN } else { graft.icons.CHEVRON_RIGHT }, 12.0, t.text_secondary)
+        graft.kit.line_w(mut v, "label", label, .Hug, graft.theme.sm_medium(), t.text_secondary)
+    }
+}
+
+/// How the line under the message breaks: the authors, then the SHA, the tags and the totals.
+/// Those sit at the right of the authors when both fit, and on lines of their own otherwise.
+priv struct MetaLayout {
+    beside: bool
+    /// Index of the first tag of each line of badges after the first; `tags.len()` is the totals.
+    breaks: Vec<u64>
+    authors_w: f32
+    names_w: f32
+    h: f32
+}
+
+/// Points of the author line that are not names: the avatars, the time, "and"s and gaps.
+priv fn author_fixed_w(s: graft.AppState, mut v: ui.View<graft.Msg>, c: graft.git.Commit) -> f32 {
+    let others = c.co_authors.len().to_f32()
+    18.0 + 13.0 * others + 2.0 * GAP + others * (8.0 + v.measure_text("and", graft.theme.sm())) + v.measure_text(committed_text(s, c), graft.theme.sm())
+}
+
+priv fn committed_text(s: graft.AppState, c: graft.git.Commit) -> str { "committed ${time_text(s, c.author_timestamp)}" }
+
+priv fn stats_w(mut v: ui.View<graft.Msg>, d: graft.git.CommitDetails) -> f32 {
+    let font = graft.theme.sm_medium()
+    32.0 + v.measure_text(files_text(d.files.len()), font) + v.measure_text("+${d.total_additions}", font) + v.measure_text("-${d.total_deletions}", font)
+}
+
+priv fn meta_layout(s: graft.AppState, mut v: ui.View<graft.Msg>, d: graft.git.CommitDetails, room: f32) -> MetaLayout {
+    let c = d.commits[0]
+    let names_w = v.measure_text(c.author_name, graft.theme.sm_medium())
+    for a in c.co_authors { names_w += v.measure_text(a.name, graft.theme.sm_medium()) }
+    let authors_w = names_w + author_fixed_w(s, mut v, c)
+    let breaks: Vec<u64> = []
+    let all: f32 = v.measure_text(c.short_sha, graft.theme.mono_sm()) + 27.0
+    let line = all
+    for k in 0..=c.tags.len() {
+        let next = GAP + (if k == c.tags.len() { stats_w(mut v, d) } else { pill_w(mut v, c.tags[k], graft.icons.TAG) })
+        all += next
+        if line + next > room {
+            breaks.push(k)
+            line = next - GAP
+        } else {
+            line += next
+        }
+    }
+    let beside = authors_w + 2.0 * GAP + 8.0 + all <= room
+    let badge_lines = (breaks.len() + 1).to_f32()
+    MetaLayout { beside, breaks: move breaks, authors_w, names_w, h: if beside { META_H } else { 18.0 + badge_lines * (GAP + META_H) } }
+}
+
+priv fn meta_lines(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.CommitDetails, m: MetaLayout, room: f32) {
+    let tags = d.commits[0].tags.len()
+    if m.beside {
+        v.row("meta", ui.Box { h: graft.kit.pt(META_H), gap: GAP, align: .Center }) { mut v =>
+            authors(s, t, mut v, d.commits[0], m, room)
+            graft.kit.grow(mut v, "gap")
+            badges(t, mut v, d, true, 0, tags + 1)
+        }
+        return
+    }
+    v.row("authors", ui.Box { h: graft.kit.pt(18.0), align: .Center }) { mut v => authors(s, t, mut v, d.commits[0], m, room) }
+    for k in 0..=m.breaks.len() {
+        let from = if k == 0 { 0 } else { m.breaks[k - 1] }
+        let to = if k == m.breaks.len() { tags + 1 } else { m.breaks[k] }
+        v.row("badges$k", ui.Box { h: graft.kit.pt(META_H), gap: GAP, align: .Center }) { mut v => badges(t, mut v, d, k == 0, from, to) }
+    }
+}
+
+/// Overlapping avatars for the author and every co-author, their names and when they committed.
+priv fn authors(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, c: graft.git.Commit, m: MetaLayout, room: f32) {
+    let squeeze = if m.authors_w > room && m.names_w > 0.0 { std.num.max(room - (m.authors_w - m.names_w), 0.0) / m.names_w } else { 1.0 }
+    let n = c.co_authors.len()
+    v.row("who", ui.Box { w: .Hug, h: graft.kit.pt(18.0), gap: GAP, align: .Center }) { mut v =>
+        v.stack("avatars", ui.Box { w: graft.kit.pt(18.0 + 13.0 * n.to_f32()), h: graft.kit.pt(18.0) }) { mut v =>
+            for k in 0..=n {
+                v.row("spot$k", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: 13.0 * k.to_f32() } }) { mut v =>
+                    let ring = graft.kit.fill(mut v, t.box_alt_bg, 9.0)
+                    v.row("ring", ui.Box { style: ring, w: graft.kit.pt(18.0), h: graft.kit.pt(18.0), align: .Center, justify: .Center }) { mut v =>
+                        graft.kit.avatar(mut v, "avatar", if k == 0 { c.author_name } else { c.co_authors[k - 1].name }, 16.0)
+                    }
+                }
+            }
+        }
+        v.row("names", ui.Box { w: .Hug, h: graft.kit.pt(15.0), gap: 4.0, align: .Center }) { mut v =>
+            name_part(mut v, t, "author", c.author_name, squeeze)
+            for k in 0..n {
+                graft.kit.line_w(mut v, "and$k", "and", .Hug, graft.theme.sm(), t.text_muted)
+                name_part(mut v, t, "name$k", c.co_authors[k].name, squeeze)
+            }
+        }
+        graft.kit.line_w(mut v, "when", committed_text(s, c), .Hug, graft.theme.sm(), t.text_secondary)
+    }
+}
+
+priv fn name_part(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, name: str, squeeze: f32) {
+    let w = v.measure_text(name, graft.theme.sm_medium())
+    snug(mut v, key, name, w * squeeze, graft.theme.sm_medium(), t.text)
+}
+
+/// The SHA if `sha`, then tags `from..to`, where one past the last tag stands for the totals.
+priv fn badges(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.CommitDetails, sha: bool, from: u64, to: u64) {
+    let c = d.commits[0]
+    let ink = RowInk { lit: false, base: t.box_alt_bg, text: t.text, muted: t.text_secondary }
+    if sha { sha_button(mut v, t, c) }
+    for k in from..to { if k < c.tags.len() { tag_pill(mut v, t, "tag$k", c.tags[k], ink) } else { stats(mut v, t, d) } }
+}
+
+priv fn sha_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, c: graft.git.Commit) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.raised_bg), hover_bg: .Some(t.secondary_btn_hover_bg), border_w: 1.0, border: .Some(t.border) })
+    v.row("sha", ui.Box { style, w: .Hug, h: graft.kit.pt(META_H), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(.CopyText { text: c.sha.clone(), toast: "Copied commit SHA" })
+        v.describe(0, "Copy commit SHA")
+        graft.kit.icon(mut v, "copy", graft.icons.COPY, 11.0, t.text_muted)
+        graft.kit.line_w(mut v, "text", c.short_sha, .Hug, graft.theme.mono_sm(), t.text_secondary)
+    }
+}
+
+priv fn files_text(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+priv fn stats(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, d: graft.git.CommitDetails) {
+    v.row("stats", ui.Box { w: .Hug, h: graft.kit.pt(15.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("files", ui.Box { w: .Hug, h: graft.kit.pt(15.0), gap: 4.0, align: .Center }) { mut v =>
+            graft.kit.icon(mut v, "glyph", graft.icons.FILE, 12.0, t.text_muted)
+            graft.kit.line_w(mut v, "count", files_text(d.files.len()), .Hug, graft.theme.sm_medium(), t.text_secondary)
+        }
+        graft.kit.line_w(mut v, "added", "+${d.total_additions}", .Hug, graft.theme.sm_medium(), t.diff_add_text)
+        graft.kit.line_w(mut v, "removed", "-${d.total_deletions}", .Hug, graft.theme.sm_medium(), t.diff_del_text)
+    }
+}
+
+/// What stands above the files when several commits are selected. Returns its height.
+priv fn selection_header(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, d: graft.git.CommitDetails) -> f32 {
+    let contiguous = selection_contiguous(s)
+    let free = can_mutate(s)
+    let total: f32 = 12.0 + graft.theme.CONTROL_H + (if contiguous { 0.0 } else { 23.0 }) + 8.0 + 15.0 + 12.0
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.col("commit-summary", ui.Box { style, h: graft.kit.pt(total), gap: 8.0, pad: ui.Insets { left: HEADER_PAD, right: HEADER_PAD, top: 12.0 } }) { mut v =>
+        edge(mut v, w, t.border, .End)
+        v.row("title", ui.Box { h: graft.kit.pt(graft.theme.CONTROL_H), gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.line(mut v, "text", "${d.commits.len()} commits selected", graft.theme.md(), t.text)
+            graft.kit.button(mut v, t, "squash", "Squash", .Secondary, free && contiguous, .History(.SquashSelected))
+            graft.kit.button(mut v, t, "cherry-pick", "Cherry-pick", .Secondary, free, .History(.CherryPickSelected))
+        }
+        if !contiguous { graft.kit.line(mut v, "hint", "Squash needs a contiguous range of commits.", graft.theme.sm(), t.text_secondary) }
+        stats(mut v, t, d)
+    }
+    total
+}
+
+/// Squash the selected commits into the oldest of them.
+priv fn squash_selected(mut s: graft.AppState) {
+    if !can_mutate(s) || !selection_contiguous(s) { return }
+    let commits: Vec<graft.git.Commit> = if s.commit_details is .Some(d) { d.commits.clone() } else { [] }
+    if commits.is_empty() { return }
+    let last = commits.len() - 1
+    let sources = shas_of(commits[0..last])
+    ask_squash(mut s, commits[last], move sources)
+}
+
+priv fn commit_files(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32, d: graft.git.CommitDetails) {
+    let row_h = graft.theme.FILE_ROW_H
+    let as_tree = s.store.prefs.history_tree_view
+    let tree: Vec<graft.TreeRow> = if as_tree {
+        let all: Vec<u64> = []
+        for i in 0..d.files.len() { all.push(i) }
+        graft.tree_rows(d.files, all, s.collapsed_history_dirs)
+    } else {
+        []
+    }
+    let count = if as_tree { tree.len() } else { d.files.len() }
+    let height = std.num.max(h - row_h, 0.0)
+    let total = count.to_f32() * row_h
+    let scroll = graft.kit.clamp_scroll(s.history_ui.files_y, total, height)
+    v.col("commit-files", ui.Box { w: graft.kit.pt(w), h: .Fill }) { mut v =>
+        let head = graft.kit.fill(mut v, t.box_alt_bg)
+        v.row("files-header", ui.Box { style: head, h: graft.kit.pt(row_h), gap: GAP, align: .Center, pad: ui.Insets { left: PAD, right: 5.0 } }) { mut v =>
+            edge(mut v, w, t.border, .End)
+            graft.kit.line(mut v, "count", if d.files.len() == 1 { "1 changed file" } else { "${d.files.len()} changed files" }, graft.theme.ui_font(), t.text_secondary)
+            graft.kit.icon_button(mut v, t, "tree", if as_tree { graft.icons.LIST_UNORDERED } else { graft.icons.LIST_TREE }, "Toggle file tree view", 22.0, as_tree, .History(.ToggleTree))
+        }
+        graft.kit.rows(mut v, t, "files", count, row_h, height, scroll, { y => .History(.ScrollFiles(y)) }) { mut v, i =>
+            if as_tree {
+                match tree[i] {
+                    .Folder { key, display, depth, collapsed, files } => folder_row(t, mut v, key, display, depth, collapsed, files.len())
+                    .File { index, name, depth } => file_row(s, t, mut v, d.files[index], w, name, depth)
+                }
+            } else {
+                file_row(s, t, mut v, d.files[i], w, "", 0)
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { button: .Right, .. } => {
+                        let index: Option<u64> = if !as_tree { .Some(i) } else if tree[i] is .File { index, .. } { .Some(index) } else { .None }
+                        if index is .Some(f) { .Send(.History(.OpenFileMenu { path: d.files[f].path.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass }
+                    }
+                    .Wheel { dy, .. } => {
+                        let to = graft.kit.clamp_scroll(scroll + dy, total, height)
+                        if to == scroll { .Pass } else { .Send(.History(.ScrollFiles(to))) }
+                    }
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+priv fn folder_row(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, key: str, display: str, depth: u64, collapsed: bool, files: u64) {
+    let style = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.box_hover_bg), pressed_bg: .Some(t.box_hover_bg) })
+    v.row("folder", ui.Box { style, h: .Fill, gap: GAP, align: .Center, pad: ui.Insets { left: PAD + depth.to_f32() * 14.0, right: PAD_END } }) { mut v =>
+        v.on_click(.History(.ToggleFolder(key.clone())))
+        v.describe(0, display)
+        graft.kit.icon(mut v, "chevron", if collapsed { graft.icons.CHEVRON_RIGHT } else { graft.icons.CHEVRON_DOWN }, 12.0, t.text_secondary)
+        graft.kit.icon(mut v, "glyph", graft.icons.FOLDER, 14.0, t.text_secondary)
+        graft.kit.line(mut v, "name", display, graft.theme.ui_medium(), t.text)
+        graft.kit.line_w(mut v, "count", "$files", .Hug, graft.theme.xs(), t.text_muted)
+    }
+}
+
+/// One changed file: its `name` in the tree, or its whole path when that is empty.
+priv fn file_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, f: graft.git.FileChange, w: f32, name: str, depth: u64) {
+    let on = s.active_commit_file is .Some(p) && p == f.path
+    let hover = if on { t.box_selected_bg } else { t.box_hover_bg }
+    let style = v.style(ui.Style { bg: .Some(if on { t.box_selected_bg } else { t.bg }), hover_bg: .Some(hover), pressed_bg: .Some(hover) })
+    let figures = graft.theme.sm_medium()
+    let added = if f.additions > 0 { "+${f.additions}" } else { "" }
+    let removed = if f.deletions > 0 { "-${f.deletions}" } else { "" }
+    v.row("file", ui.Box { style, h: .Fill, gap: GAP, align: .Center, pad: ui.Insets { left: PAD + depth.to_f32() * 14.0, right: PAD_END } }) { mut v =>
+        v.on_click(.History(.PickFile(f.path.clone())))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), f.path)
+        if !name.is_empty() {
+            graft.kit.line(mut v, "name", name, graft.theme.ui_medium(), t.text)
+        } else {
+            let room = w - PAD - PAD_END - 16.0 - GAP
+            if !added.is_empty() { room -= v.measure_text(added, figures) + GAP }
+            if !removed.is_empty() { room -= v.measure_text(removed, figures) + GAP }
+            paths(mut v, t, f, std.num.max(room, 0.0))
+        }
+        if !added.is_empty() { graft.kit.line_w(mut v, "added", added, .Hug, figures, t.diff_add_text) }
+        if !removed.is_empty() { graft.kit.line_w(mut v, "removed", removed, .Hug, figures, t.diff_del_text) }
+        graft.kit.icon(mut v, "status", graft.theme.status_icon(f.status), 16.0, t.status_color(f.status))
+    }
+}
+
+priv fn path_w(mut v: ui.View<graft.Msg>, path: str) -> f32 {
+    let cut = path.len() - graft.git.base_name(path).len()
+    v.measure_text(path[0..cut], graft.theme.ui_font()) + v.measure_text(path[cut..path.len()], graft.theme.ui_medium())
+}
+
+/// A path cut from the front to `w` points, its file name a little heavier than its folder.
+priv fn path_line(mut v: ui.View<graft.Msg>, key: str, path: str, w: f32, dir_ink: ui.Color, name_ink: ui.Color) {
+    let cut = path.len() - graft.git.base_name(path).len()
+    let name = graft.kit.fit_path(mut v, path[cut..path.len()].clone(), w, graft.theme.ui_medium())
+    let left = w - v.measure_text(name, graft.theme.ui_medium())
+    v.row(key, ui.Box { w: graft.kit.pt(w), h: graft.kit.pt(TEXT_H), align: .Center }) { mut v =>
+        if cut > 0 && left > 0.0 {
+            let dir = graft.kit.fit_path(mut v, path[0..cut].clone(), left, graft.theme.ui_font())
+            graft.kit.line_w(mut v, "dir", dir, .Hug, graft.theme.ui_font(), dir_ink)
+        }
+        graft.kit.line_w(mut v, "name", name, .Hug, graft.theme.ui_medium(), name_ink)
+    }
+}
+
+/// The path, led by the old one after a rename.
+priv fn paths(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, f: graft.git.FileChange, room: f32) {
+    let font = graft.theme.ui_font()
+    if f.old_path is .Some(old) {
+        let arrow_w = v.measure_text("→", font) + 8.0
+        let both = std.num.max(room - arrow_w, 0.0)
+        let old_w = std.num.min(path_w(mut v, old), std.num.max(both - path_w(mut v, f.path), both * 0.5))
+        v.row("renamed", ui.Box { w: graft.kit.pt(room), h: graft.kit.pt(TEXT_H), gap: 4.0, align: .Center }) { mut v =>
+            path_line(mut v, "old", old, old_w, t.text_muted, t.text_muted)
+            graft.kit.line_w(mut v, "arrow", "→", .Hug, font, t.text_muted)
+            path_line(mut v, "new", f.path, both - old_w, t.text_secondary, t.text)
+        }
+    } else {
+        path_line(mut v, "path", f.path, room, t.text_secondary, t.text)
+    }
+}
+
+priv fn commit_file(s: graft.AppState, path: str) -> Option<view graft.git.FileChange> {
+    if s.commit_details is .Some(d) {
+        for i in 0..d.files.len() { if d.files[i].path == path { return d.files.get_view(i) } }
+    }
+    .None
+}
+
+priv fn pick_file(mut s: graft.AppState, path: str) {
+    s.active_commit_file = .Some(path.clone())
+    if s.fixture_mode { return }
+    s.commit_file_diff = .None
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let file: Option<graft.git.FileChange> = if commit_file(s, path) is .Some(f) { .Some(f.to_owned()) } else { .None }
+    let .Some(file) = move file else { return }
+    let shas: Vec<str> = if s.commit_details is .Some(d) { shas_of(d.commits) } else { [] }
+    s.send_bg(.LoadCommitFileDiff { repo_path: move repo_path, commit_shas: move shas, file: move file, hide_whitespace: s.store.prefs.hide_whitespace_history, context_lines: s.context_lines_for(path), force_large: false })
+}
+
+priv fn open_file_menu(mut s: graft.AppState, path: str, x: f32, y: f32) {
+    let here = s.has_present_repo()
+    let on_disk = here && !(commit_file(s, path) is .Some(f) && f.status == .Deleted)
+    s.context_menu = .Some(graft.ContextMenuState {
+        x
+        y
+        items: [
+            graft.kit.menu_item("Open in External Editor", "", on_disk, .OpenFileInEditor(path.clone()))
+            graft.kit.menu_item("Show in Finder", "", on_disk, .RevealFile(path.clone()))
+            .Separator
+            graft.kit.menu_item("Copy Full Path", "", true, .CopyFilePath(path.clone()))
+            graft.kit.menu_item("Copy Relative Path", "", true, .CopyRelativePath(path.clone()))
+            .Separator
+            graft.kit.menu_item("View File History…", "", here, .ViewFileHistory(path.clone()))
+        ]
+    })
+}

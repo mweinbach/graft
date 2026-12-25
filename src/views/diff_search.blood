@@ -1,0 +1,79 @@
+/// Finding text in the shown diff.
+namespace graft.diff_view
+
+const SEARCH_H: f32 = 34.0
+
+/// The matches of one query, as the row of each in order.
+pub struct Found {
+    stamp: Stamp = Stamp {}
+    split: bool = false
+    query: str = ""
+    rows: Vec<u64> = []
+}
+
+fn search_query(s: graft.AppState) -> str { if s.diff_search_open { s.diff_search.value.clone() } else { "" } }
+
+fn Layout.shows(l: Layout, stamp: Stamp, split: bool) -> bool { l.split == split && l.stamp == stamp }
+
+fn Found.answers(f: Found, stamp: Stamp, split: bool, query: str) -> bool { f.split == split && f.query == query && f.stamp == stamp }
+
+/// `raw` as the number of an existing match.
+fn Found.wrap(f: Found, raw: u64) -> u64 { if f.rows.is_empty() { 0 } else { raw % f.rows.len() } }
+
+fn Found.of(d: graft.git.FileDiffData, l: Layout, query: str) -> Found {
+    let f = Found { stamp: l.stamp.clone(), split: l.split, query: query.clone() }
+    if query.is_empty() { return f }
+    for i in 0..l.rows.len() {
+        if line_at(d, l.rows[i], .Old) is .Some(line) { f.push_matches(i, line.text) }
+        if l.split && line_at(d, l.rows[i], .New) is .Some(line) { f.push_matches(i, line.text) }
+    }
+    f
+}
+
+fn Found.push_matches(mut f: Found, row: u64, text: str) {
+    for _r in find_all(text, f.query) { f.rows.push(row) }
+}
+
+/// The focus id of the search field of the pane whose column has the id `pane`.
+fn search_id(pane: ui.Id) -> ui.Id { graft.kit.field_at(pane.child("search"), "query") }
+
+fn step_match(mut s: graft.AppState, down: bool) {
+    let n = s.diff_ui.found.rows.len()
+    if n == 0 || !s.diff_search_open { return }
+    let at = s.diff_search_match_index % n
+    let to = if down { (at + 1) % n } else { (at + n - 1) % n }
+    s.diff_search_match_index = to
+    scroll_to(mut s, .None, std.num.max(s.diff_ui.found.rows[to].to_f32() * graft.theme.DIFF_LINE_H - 120.0, 0.0))
+}
+
+fn step_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, glyph: str, label: str, enabled: bool, down: bool) {
+    let look = ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(ui.Color.clear()), opacity: if enabled { 1.0 } else { 0.5 } }
+    if enabled { look.hover_bg = .Some(t.hover_overlay) }
+    let style = v.style(look)
+    v.row(key, ui.Box { style, w: graft.kit.pt(24.0), h: graft.kit.pt(24.0), align: .Center, justify: .Center }) { mut v =>
+        if enabled { v.on_click(.Diff(.StepMatch { down })) }
+        v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+        graft.kit.icon(mut v, "glyph", glyph, 14.0, if enabled { t.text_secondary } else { t.text_muted })
+    }
+}
+
+fn search_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, total: u64, active: u64) {
+    let query = s.diff_search.value
+    let label = if query.is_empty() { "" } else if total == 0 { "No matches" } else { "${active + 1} of $total" }
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.row("search", ui.Box { style, h: graft.kit.pt(SEARCH_H - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let frame = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.raised_bg), border_w: 1.0, border: .Some(t.border) })
+        v.row("query-frame", ui.Box { style: frame, w: graft.kit.pt(220.0), h: graft.kit.pt(24.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let ink = graft.kit.field_ink(mut v, t, s.diff_search, 24.0)
+            v.text_field("query", "Find in diff…", s.diff_search, ui.FieldSpec { w: .Fill, h: .Fill, style: ink }, { move change => .Field { id: .DiffSearch, change: move change } })
+            v.on_key(.Enter, graft.kit.no_mods(), .Diff(.StepMatch { down: true }))
+            v.on_key(.Enter, ui.Mods { shift: true }, .Diff(.StepMatch { down: false }))
+        }
+        graft.kit.line_w(mut v, "count", label, .Hug, graft.theme.sm_medium(), if total == 0 && !query.is_empty() { t.warning } else { t.text_secondary })
+        step_button(mut v, t, "previous", graft.icons.CHEVRON_UP, "Previous match", total > 0, false)
+        step_button(mut v, t, "next", graft.icons.CHEVRON_DOWN, "Next match", total > 0, true)
+        graft.kit.grow(mut v, "space")
+        graft.kit.icon_button(mut v, t, "close", graft.icons.X, "Close find bar", 24.0, false, .Diff(.CloseFind))
+    }
+    graft.kit.h_line(mut v, "search-line", t.border)
+}

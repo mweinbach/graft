@@ -1,0 +1,382 @@
+/// A multi-line text field: editing state, wrapping and drawing.
+namespace graft.kit
+
+const HISTORY_MAX: u64 = 64
+const TYPING_GROUP_NS: u64 = 750_000_000
+
+struct Snapshot {
+    text: str
+    anchor: u64
+    caret: u64
+}
+
+/// Text being edited. `anchor` and `caret` are byte offsets on grapheme boundaries.
+pub struct TextArea {
+    pub text: str = ""
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// Uncommitted input-method text, shown at the caret.
+    pub composing: str = ""
+    pub focused: bool = false
+    /// The pointer went down in the text and is still held.
+    pub dragging: bool = false
+    /// First visible point of the wrapped text.
+    pub scroll: f32 = 0.0
+    undo: Vec<Snapshot> = []
+    redo: Vec<Snapshot> = []
+    typing: bool = false
+    typed_ns: u64 = 0
+}
+
+/// What the text area widget reports; `AppState.apply_area` puts it into effect.
+pub enum AreaChange {
+    Type { text: str, ns: u64 }
+    Paste(str)
+    Compose(str)
+    Place { at: u64, extend: bool }
+    /// A pointer press, which starts a selection drag until `Release`.
+    Press { at: u64, extend: bool }
+    Release
+    Select { anchor: u64, caret: u64 }
+    Move { unit: ui.CaretUnit, right: bool, extend: bool }
+    Delete { unit: ui.CaretUnit, right: bool }
+    SelectAll
+    Copy
+    Cut
+    AskPaste
+    Undo
+    Redo
+    Focus(bool)
+    Scroll(f32)
+}
+
+pub fn TextArea.of(text: str) -> TextArea { TextArea { text: text.clone(), anchor: text.len(), caret: text.len() } }
+
+/// Replace the whole text, as a new document without history.
+pub fn TextArea.set(mut a: TextArea, text: str) {
+    let focused = a.focused
+    a = TextArea { focused, ..TextArea.of(text) }
+}
+
+pub fn TextArea.clear(mut a: TextArea) { a.set("") }
+
+pub fn TextArea.start(a: TextArea) -> u64 { std.num.min(a.anchor, a.caret) }
+
+pub fn TextArea.end(a: TextArea) -> u64 { std.num.max(a.anchor, a.caret) }
+
+pub fn TextArea.selected(a: TextArea) -> str { a.text[a.start()..a.end()].clone() }
+
+fn TextArea.remember(mut a: TextArea) {
+    if a.undo.len() >= HISTORY_MAX { let _ = a.undo.remove(0) catch { NotFound { .. } => return } }
+    a.undo.push(Snapshot { text: a.text.clone(), anchor: a.anchor, caret: a.caret })
+    a.redo.clear()
+}
+
+fn TextArea.splice(mut a: TextArea, lo: u64, hi: u64, text: str) {
+    a.text = "${a.text[0..lo]}$text${a.text[hi..a.text.len()]}"
+    a.caret = lo + text.len()
+    a.anchor = a.caret
+}
+
+/// Put `text` over the selection. Quick runs of typing undo together.
+pub fn TextArea.insert(mut a: TextArea, text: str, ns: u64 = 0) {
+    if text.is_empty() { return }
+    let joins = a.typing && ns > 0 && ns >= a.typed_ns && ns - a.typed_ns < TYPING_GROUP_NS && a.anchor == a.caret
+    if !joins { a.remember() }
+    let lo = a.start()
+    let hi = a.end()
+    a.splice(lo, hi, text)
+    a.typing = ns > 0 && text != "\n"
+    a.typed_ns = ns
+    a.composing = ""
+}
+
+fn TextArea.restore(mut a: TextArea, back: bool) {
+    let snap = try { if back { a.undo.pop()? } else { a.redo.pop()? } } catch { NotFound { .. } => return }
+    let now = Snapshot { text: a.text.clone(), anchor: a.anchor, caret: a.caret }
+    if back { a.redo.push(move now) } else { a.undo.push(move now) }
+    a.anchor = snap.anchor
+    a.caret = snap.caret
+    a.text = move snap.text
+    a.typing = false
+}
+
+/// The hard line around `at`: its start and its end, without the newline.
+fn line_around(s: str, at: u64) -> (u64, u64) {
+    let lo = at
+    while lo > 0 && s.byte(lo - 1) != '\n' { lo -= 1 }
+    let hi = at
+    while hi < s.len() && s.byte(hi) != '\n' { hi += 1 }
+    (lo, hi)
+}
+
+fn TextArea.step(a: TextArea, right: bool, unit: ui.CaretUnit) -> u64 {
+    if unit is .Line {
+        let (lo, hi) = line_around(a.text, a.caret)
+        return if right { hi } else { lo }
+    }
+    ui.edit_step(a.text, 0, a.text.len(), a.caret, right, unit)
+}
+
+/// Apply one edit. The host work for `Copy`, `Cut` and `AskPaste` is the caller's.
+pub fn TextArea.apply(mut a: TextArea, change: AreaChange) {
+    match change {
+        .Type { text, ns } => a.insert(text, ns)
+        .Paste(text) => a.insert(text.replace("\r\n", "\n"))
+        .Compose(text) => a.composing = text.clone()
+        .Place { at, extend } => {
+            a.caret = std.num.min(at, a.text.len())
+            if !extend { a.anchor = a.caret }
+            a.typing = false
+        }
+        .Press { at, extend } => {
+            a.caret = std.num.min(at, a.text.len())
+            if !extend { a.anchor = a.caret }
+            a.typing = false
+            a.dragging = true
+        }
+        .Release => a.dragging = false
+        .Select { anchor, caret } => {
+            a.anchor = std.num.min(anchor, a.text.len())
+            a.caret = std.num.min(caret, a.text.len())
+            a.typing = false
+        }
+        .Move { unit, right, extend } => {
+            if !extend && a.anchor != a.caret && unit is .Grapheme {
+                a.caret = if right { a.end() } else { a.start() }
+            } else {
+                a.caret = a.step(right, unit)
+            }
+            if !extend { a.anchor = a.caret }
+            a.typing = false
+        }
+        .Delete { unit, right } => {
+            let lo = a.start()
+            let hi = a.end()
+            if lo == hi {
+                let to = a.step(right, unit)
+                lo = std.num.min(to, a.caret)
+                hi = std.num.max(to, a.caret)
+            }
+            if lo < hi { a.remember(); a.splice(lo, hi, ""); a.typing = false }
+        }
+        .Cut => {
+            let lo = a.start()
+            let hi = a.end()
+            if lo < hi { a.remember(); a.splice(lo, hi, ""); a.typing = false }
+        }
+        .SelectAll => { a.anchor = 0; a.caret = a.text.len() }
+        .Undo => a.restore(true)
+        .Redo => a.restore(false)
+        .Focus(on) => { a.focused = on; a.composing = "" }
+        .Scroll(y) => a.scroll = y
+        .Copy | .AskPaste => ()
+    }
+}
+
+/// One wrapped line: bytes `start..end` of the text, without its newline.
+@derive(Copy, Eq, Show)
+pub struct Wrap {
+    pub start: u64
+    pub end: u64
+}
+
+/// Break `s` into lines at most `w` wide, at spaces where possible.
+pub fn wrap(s: str, w: f32, advance: |view str| -> f32) -> Vec<Wrap> {
+    let out: Vec<Wrap> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: f32 = 0.0
+    let brk: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '\n' {
+            out.push(Wrap { start, end: at })
+            at += 1
+            start = at
+            brk = at
+            used = 0.0
+            continue
+        }
+        let next = s.next_grapheme(at)
+        used += advance(s[at..next])
+        if used > w && at > start && c != ' ' {
+            let cut = if brk > start { brk } else { at }
+            out.push(Wrap { start, end: cut })
+            start = cut
+            brk = cut
+            at = cut
+            used = 0.0
+            continue
+        }
+        at = next
+        if c == ' ' { brk = next }
+    }
+    out.push(Wrap { start, end: s.len() })
+    out
+}
+
+/// The wrapped line that shows byte `at`.
+pub fn wrap_of(lines: [Wrap], at: u64) -> u64 {
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if at >= lines[i].start { return i }
+    }
+    0
+}
+
+const AREA_PAD_X: f32 = 8.0
+const AREA_PAD_Y: f32 = 6.0
+
+/// The text area itself, `w` points wide and between `min_h` and `max_h` tall, without a frame.
+/// The node that takes focus is `key` in the caller's scope.
+pub fn text_area(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, a: TextArea, id: graft.AreaId, w: f32, min_h: f32, max_h: f32) {
+    let font = graft.theme.ui_font()
+    let line_h = font.line_height
+    let room = std.num.max(w - AREA_PAD_X * 2.0, 20.0)
+    // The caret's input-method text is laid out as if it were already in the text.
+    let shown = if a.composing.is_empty() { a.text.clone() } else { "${a.text[0..a.caret]}${a.composing}${a.text[a.caret..a.text.len()]}" }
+    let caret = a.caret + a.composing.len()
+    let widths: Map<u32, f32> = []
+    for c in shown.chars() {
+        let code: u32 = c
+        if !widths.contains(code) { widths.insert(code, v.measure_text(std.text.from_scalar(code), font)) }
+    }
+    let lines = wrap(shown, room) { s => width_of(s, widths) }
+    let total = lines.len().to_f32() * line_h + AREA_PAD_Y * 2.0
+    let h = std.num.clamp(total, min_h, max_h)
+    let at_line = wrap_of(lines, caret)
+    let caret_top = at_line.to_f32() * line_h
+    // Keep the caret in view without storing a second copy of where it is.
+    let y = clamp_scroll(if a.focused { scroll_to(a.scroll, at_line, line_h, h - AREA_PAD_Y * 2.0) } else { a.scroll }, total, h)
+    let style = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { style, w: pt(w), h: pt(h) }) { mut v =>
+        v.describe(0, if a.text.is_empty() { placeholder } else { a.text })
+        let lo = a.start()
+        let hi = a.end()
+        for i in 0..lines.len() {
+            let l = lines[i]
+            let top = AREA_PAD_Y + i.to_f32() * line_h - y
+            if top + line_h < 0.0 || top > h { continue }
+            if a.focused && lo < hi && a.composing.is_empty() && lo <= l.end && hi > l.start {
+                let x0 = width_of(shown[l.start..std.num.max(lo, l.start)], widths)
+                let x1 = width_of(shown[l.start..std.num.min(hi, l.end)], widths)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: AREA_PAD_X + x0, y: top, w: std.num.max(x1 - x0, 3.0), h: line_h }, fill: t.wash(t.accent, 0.35) })
+            }
+            if l.start < l.end {
+                let _ = v.paint_text(shown[l.start..l.end], ui.PaintText { at: ui.Rect { x: AREA_PAD_X, y: top, w: room + 40.0, h: line_h }, color: t.text, font })
+            }
+        }
+        if a.text.is_empty() && a.composing.is_empty() {
+            let _ = v.paint_text(placeholder, ui.PaintText { at: ui.Rect { x: AREA_PAD_X, y: AREA_PAD_Y, w: room, h: line_h }, color: t.text_muted, font })
+        }
+        if a.focused {
+            let x = AREA_PAD_X + width_of(shown[lines[at_line].start..caret], widths)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: AREA_PAD_Y + caret_top - y + 1.0, w: 1.0, h: line_h - 2.0 }, fill: t.text })
+        }
+        v.spacer("fill", .Fill, .Fill)
+        scroll_thumb(mut v, t, y, total, h)
+    }
+    v.on_input { move e =>
+        let at = std.num.min(hit_text(shown, lines, widths, e.x - AREA_PAD_X, e.y - AREA_PAD_Y + y, line_h), a.text.len())
+        let change: Option<AreaChange> = match e.kind {
+            .Down { button: .Left, clicks } => {
+                if clicks == 2 {
+                    let (s0, s1) = ui.edit_run(a.text, 0, a.text.len(), at)
+                    .Some(.Select { anchor: s0, caret: s1 })
+                } else if clicks > 2 {
+                    let (s0, s1) = line_around(a.text, at)
+                    .Some(.Select { anchor: s0, caret: s1 })
+                } else { .Some(.Press { at, extend: e.mods.shift }) }
+            }
+            .Up { .. } | .Cancel => .Some(.Release)
+            .Move => if a.dragging { .Some(.Place { at, extend: true }) } else { .None }
+            .Focus => .Some(.Focus(true))
+            .Blur => .Some(.Focus(false))
+            .Text { text } => .Some(.Type { text: text.clone(), ns: e.time_ns })
+            .Composing { text, .. } => .Some(.Compose(text.clone()))
+            .Wheel { dy, .. } => {
+                let to = clamp_scroll(y + dy, total, h)
+                if to == y { .None } else { .Some(.Scroll(to)) }
+            }
+            .Key { key, .. } => key_change(key, e.mods, e.time_ns, shown, lines, widths, at_line, caret)
+            _ => .None
+        }
+        match move change {
+            .Some(c) => .Send(.Area { id, change: move c })
+            .None => .Pass
+        }
+    }
+}
+
+fn key_change(key: ui.KeyIn, mods: ui.Mods, ns: u64, s: str, lines: [Wrap], widths: Map<u32, f32>, at_line: u64, caret: u64) -> Option<AreaChange> {
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if key is .Enter { return if plain { .Some(.Type { text: "\n", ns }) } else { .None } }
+    if key is .Space && plain { return .Some(.Type { text: " ", ns }) }
+    if (key is .Up || key is .Down) && !mods.ctrl {
+        if mods.cmd || (key is .Up && at_line == 0) { return .Some(.Place { at: if key is .Up { 0 } else { s.len() }, extend: mods.shift }) }
+        if key is .Down && at_line + 1 >= lines.len() { return .Some(.Place { at: s.len(), extend: mods.shift }) }
+        let to = if key is .Up { at_line - 1 } else { at_line + 1 }
+        let x = width_of(s[lines[at_line].start..caret], widths)
+        return .Some(.Place { at: hit_line(s, lines[to], widths, x), extend: mods.shift })
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => .Some(.Move { unit, right, extend })
+        .Delete { unit, right } => .Some(.Delete { unit, right })
+        .SelectAll => .Some(.SelectAll)
+        .Copy => .Some(.Copy)
+        .Cut => .Some(.Cut)
+        .Paste => .Some(.AskPaste)
+        .Undo => .Some(.Undo)
+        .Redo => .Some(.Redo)
+        .Pass => .None
+    }
+}
+
+fn width_of(s: view str, widths: Map<u32, f32>) -> f32 {
+    let w: f32 = 0.0
+    for c in s.chars() {
+        let code: u32 = c
+        w += widths.lookup(code) ?? 0.0
+    }
+    w
+}
+
+fn hit_line(s: str, l: Wrap, widths: Map<u32, f32>, x: f32) -> u64 {
+    let at = l.start
+    let used: f32 = 0.0
+    while at < l.end {
+        let next = s.next_grapheme(at)
+        let w = width_of(s[at..next], widths)
+        if used + w * 0.5 > x { return at }
+        used += w
+        at = next
+    }
+    // A soft-wrapped line's end is drawn at the start of the next one.
+    if at > l.start && at < s.len() && s.byte(at) != '\n' { s.prev_grapheme(at) } else { at }
+}
+
+fn hit_text(s: str, lines: [Wrap], widths: Map<u32, f32>, x: f32, y: f32, line_h: f32) -> u64 {
+    let row = if y <= 0.0 { 0 } else { std.f32.floor(y / line_h).to_u64() }
+    if row >= lines.len() { return s.len() }
+    hit_line(s, lines[row], widths, x)
+}
+
+/// `text_area` in a field frame.
+pub fn text_area_box(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, a: TextArea, id: graft.AreaId, w: f32, min_h: f32) {
+    text_area_footer(mut v, t, key, placeholder, a, id, w, min_h, 240.0, 0.0) { mut _v => {} }
+}
+
+/// `text_area` in a field frame with a `footer_h`-point row under a hairline (0 for none).
+/// The focus id of the text is `parent.child("$key-frame").child(key)`, as for `input`.
+pub fn text_area_footer(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, placeholder: str, a: TextArea, id: graft.AreaId, w: f32, min_h: f32, max_h: f32, footer_h: f32, footer: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(ui.Style { border: .Some(if a.focused { t.focus } else { frame_style(t).border ?? t.border }), ..frame_style(t) })
+    v.col("$key-frame", ui.Box { style, w: pt(w), h: .Hug }) { mut v =>
+        text_area(mut v, t, key, placeholder, a, id, w, min_h, max_h)
+        if footer_h > 0.0 {
+            h_line(mut v, "rule", t.border_muted)
+            v.row("footer", ui.Box { h: pt(footer_h), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => footer(mut v) }
+        }
+    }
+}

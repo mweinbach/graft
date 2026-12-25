@@ -1,0 +1,273 @@
+/// Makes commits from the chosen files and lines, and undoes, reverts, resets, cherry-picks and tags them.
+namespace graft.git
+
+/// Makes git read paths as exact names. Without it a file named `[id].ts` also matches `i.ts`.
+const LITERAL_PATHS: str = "--literal-pathspecs"
+
+/// Commits (or amends with) exactly the selected files and lines. When it fails, the index is put
+/// back as it was.
+pub fn create_commit(mut g: Session, repo: str, req: CommitRequest) -> UndoCommitInfo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let conflicts = conflicted_files(mut g, repo)?
+    if !conflicts.is_empty() { fail .Conflict { files: conflicts } }
+    if req.summary.trim().is_empty() && !req.co_authors.is_empty() { fail .InvalidInput("commit summary cannot be empty") }
+    let saved = SavedIndex.read(mut g, repo)?
+    commit_selection(mut g, repo, req) catch { e => {
+        saved.restore(mut g, repo)
+        fail e.clone()
+    } }
+    let fields = run_git(mut g, repo, ["log", "-1", "--format=%H%x1f%h%x1f%at"], DEFAULT_TIMEOUT)?.text().trim().split("\u{1f}")
+    if fields.len() != 3 { fail .InvalidInput("missing commit metadata after commit") }
+    UndoCommitInfo {
+        sha: fields[0].clone()
+        short_sha: fields[1].clone()
+        summary: req.summary.trim()
+        body: req.description.trim()
+        co_authors: req.co_authors.clone()
+        timestamp: parse_epoch(fields[2]) ?? { fail .InvalidInput("invalid commit timestamp: ${fields[2]}") }
+    }
+}
+
+fn commit_selection(mut g: Session, repo: str, req: CommitRequest) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let clear: Vec<str> = if has_head(mut g, repo)? { ["reset", "-q", "HEAD"] } else { ["read-tree", "--empty"] }
+    let _ = run_git(mut g, repo, clear, DEFAULT_TIMEOUT)?
+    for file in req.files {
+        match file.selection {
+            .None => {}
+            .All => stage_file(mut g, repo, file)?
+            .Partial(_) => stage_lines(mut g, repo, file)?
+        }
+    }
+    let args: Vec<str> = ["commit"]
+    if req.amend { args.push("--amend") }
+    args.push("-F")
+    args.push("-")
+    let message = commit_message(req.summary, req.description, req.co_authors)
+    run_stdin_or_conflict(mut g, repo, args, .Some(std.bytes.of_str(message)), [])?
+}
+
+/// The index file's bytes, so a failed operation can put them back.
+struct SavedIndex {
+    path: str
+    bytes: Option<Vec<u8>>
+}
+
+fn SavedIndex.read(mut g: Session, repo: str) -> SavedIndex needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let named = run_git(mut g, repo, ["rev-parse", "--git-path", "index"], DEFAULT_TIMEOUT)?
+    let path = std.path.join(repo, git_path(named, repo)?)
+    let bytes: Option<Vec<u8>> = .None
+    try { bytes = .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, path: at } => if kind != .NotFound { fail .Io(io_text(std.sys.IoError { kind, path: at.clone() })) } }
+    SavedIndex { path, bytes }
+}
+
+/// Puts the index back. A failure lands in the command log, since the caller reports the error that
+/// made it necessary.
+fn SavedIndex.restore(saved: SavedIndex, mut g: Session, repo: str) needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        if saved.bytes is .Some(bytes) {
+            std.sys.Fs.write(saved.path, bytes)?
+        } else if std.sys.Fs.exists(saved.path)? {
+            std.sys.Fs.remove(saved.path)?
+        }
+    } catch { e => g.record_external(std.path.file_name(repo) ?? "", "restore git index", 1, 0, "", io_text(e)) }
+}
+
+fn has_head(mut g: Session, repo: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    run_git_allow_fail(mut g, repo, ["rev-parse", "--verify", "HEAD"], DEFAULT_TIMEOUT)?.exit_code == 0
+}
+
+fn stage_file(mut g: Session, repo: str, file: FileChange) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let args: Vec<str> = [LITERAL_PATHS]
+    match file.status {
+        .Deleted => args.append_cloned(["rm", "--cached", "--ignore-unmatch", "--"])
+        .Renamed => {
+            args.append_cloned(["add", "-A", "--"])
+            if file.old_path is .Some(old) { args.push(old.clone()) }
+        }
+        _ => args.append_cloned(["add", "--"])
+    }
+    args.push(file.path.clone())
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+fn stage_lines(mut g: Session, repo: str, file: FileChange) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let moved_from: Option<str> = if file.status == .Renamed || file.status == .Copied { file.old_path.clone() } else { .None }
+    let renamed = file.status == .Renamed
+    // The index has to hold a renamed or copied file before the diff is read, or git takes the new
+    // name for untracked and `git apply --cached` has nothing to patch.
+    if moved_from is .Some(old) { index_moved_file(mut g, repo, old, file.path, renamed)? }
+    // The index was just reset, so a file staged as new is untracked again.
+    let source = if file.status == .New { FileChange { status: .Untracked, ..file.clone() } } else { file.clone() }
+    let diff = read_working_tree_diff(mut g, repo, source, false, 3, true)?
+    let .Some(patch) = build_partial_patch(diff, file.selection, false) else {
+        if moved_from is .Some(old) {
+            if renamed { unstage_path(mut g, repo, old)? }
+            unstage_path(mut g, repo, file.path)?
+        }
+        return
+    }
+    run_stdin_or_conflict(mut g, repo, ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"], .Some(std.bytes.of_str(patch)), [])?
+}
+
+/// Points `path` at the content `old_path` has in HEAD, which is what the partial patch applies to.
+fn index_moved_file(mut g: Session, repo: str, old_path: str, path: str, renamed: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if renamed { let _ = run_git(mut g, repo, [LITERAL_PATHS, "rm", "--cached", "--ignore-unmatch", "--", old_path.clone()], DEFAULT_TIMEOUT)? }
+    let entry = run_git(mut g, repo, [LITERAL_PATHS, "ls-tree", "HEAD", "--", old_path.clone()], DEFAULT_TIMEOUT)?.text().split_whitespace()
+    if entry.len() < 3 {
+        let how = if renamed { "renamed" } else { "copied" }
+        fail .InvalidInput("$how file $path has no $old_path entry in HEAD")
+    }
+    let _ = run_git(mut g, repo, ["update-index", "--add", "--cacheinfo", "${entry[0]},${entry[2]},$path"], DEFAULT_TIMEOUT)?
+}
+
+fn unstage_path(mut g: Session, repo: str, path: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let args: Vec<str> = if has_head(mut g, repo)? { [LITERAL_PATHS, "reset", "-q", "HEAD", "--"] } else { [LITERAL_PATHS, "rm", "--cached", "--ignore-unmatch", "-f", "--"] }
+    args.push(path.clone())
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+/// The full commit message: summary, description, then a `Co-authored-by:` line for each usable
+/// co-author.
+fn commit_message(summary: str, description: str, co_authors: Vec<CoAuthor>) -> str {
+    let message = summary.trim()
+    let body = description.trim()
+    if !body.is_empty() { message.push("\n\n$body") }
+    let gap = "\n\n"
+    for person in co_authors {
+        let name = person.name.trim()
+        let email = person.email.trim()
+        if !fits_trailer(name) || !fits_trailer(email) { continue }
+        message.push("${gap}Co-authored-by: $name <$email>")
+        gap = "\n"
+    }
+    message.push("\n")
+    message
+}
+
+fn fits_trailer(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < ' ' || b == 0x7f || b == '<' || b == '>' { return false }
+    }
+    !text.is_empty()
+}
+
+fn parse_epoch(text: str) -> Option<i64> {
+    .Some(std.num.parse_i64(text.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+/// Takes the last commit off the branch and leaves its changes staged.
+pub fn undo_last_commit(mut g: Session, repo: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let parent = run_git_allow_fail(mut g, repo, ["rev-parse", "--verify", "HEAD~1"], DEFAULT_TIMEOUT)?
+    if parent.exit_code == 0 {
+        let _ = run_git(mut g, repo, ["reset", "--soft", "HEAD~1"], DEFAULT_TIMEOUT)?
+        return
+    }
+    let branch = run_git_allow_fail(mut g, repo, ["symbolic-ref", "-q", "HEAD"], DEFAULT_TIMEOUT)?
+    if branch.exit_code != 0 { fail .InvalidInput("Cannot undo the root commit on a detached HEAD") }
+    let _ = run_git(mut g, repo, ["update-ref", "-d", "HEAD"], DEFAULT_TIMEOUT)?
+}
+
+/// Adds a commit that undoes `sha`; a merge is undone against its first parent.
+pub fn revert_commit(mut g: Session, repo: str, sha: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(sha)?
+    let args: Vec<str> = ["revert", "--no-edit"]
+    if is_merge_commit(mut g, repo, sha)? { args.append_cloned(["-m", "1"]) }
+    args.push(sha.clone())
+    run_or_conflict(mut g, repo, args)?
+}
+
+fn is_merge_commit(mut g: Session, repo: str, sha: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    run_git(mut g, repo, ["rev-list", "--parents", "-n", "1", sha.clone()], DEFAULT_TIMEOUT)?.text().split_whitespace().len() > 2
+}
+
+/// Moves the current branch to `sha`.
+pub fn reset_to_commit(mut g: Session, repo: str, sha: str, mode: ResetMode) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(sha)?
+    let flag = match mode {
+        .Soft => "--soft"
+        .Mixed => "--mixed"
+        .Hard => "--hard"
+    }
+    let _ = run_git(mut g, repo, ["reset", flag, sha.clone()], DEFAULT_TIMEOUT)?
+}
+
+/// Checks out `sha` with no branch.
+pub fn checkout_commit(mut g: Session, repo: str, sha: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(sha)?
+    let _ = run_git(mut g, repo, ["checkout", "--detach", sha.clone()], DEFAULT_TIMEOUT)?
+}
+
+/// Applies `shas`, in any order, onto `target_branch`, oldest first, checking it out if needed.
+pub fn cherry_pick_commits(mut g: Session, repo: str, target_branch: str, shas: Vec<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if shas.is_empty() { fail .InvalidInput("no commits selected to cherry-pick") }
+    validate_ref_name(target_branch)?
+    for sha in shas { validate_ref_name(sha)? }
+    let ordered = sort_oldest_first(mut g, repo, shas)?
+    if current_branch_name(mut g, repo)? != target_branch {
+        let _ = run_git(mut g, repo, ["checkout", target_branch.clone()], DEFAULT_TIMEOUT)?
+    }
+    for sha in ordered {
+        let args: Vec<str> = ["cherry-pick", "--empty=keep"]
+        if is_merge_commit(mut g, repo, sha)? { args.append_cloned(["-m", "1"]) }
+        args.push(sha.clone())
+        run_or_conflict(mut g, repo, args)?
+    }
+}
+
+/// The last `limit` places HEAD has been, newest first.
+pub fn read_reflog(mut g: Session, repo: str, limit: u64) -> Vec<ReflogEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, ["reflog", "-n", "$limit", "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%ct%x1e"], DEFAULT_TIMEOUT)?
+    let entries: Vec<ReflogEntry> = []
+    if output.exit_code != 0 { return entries }
+    for record in output.text().split("\u{1e}") {
+        let fields = record.trim_matches("\r\n").splitn("\u{1f}", 5)
+        if fields.len() < 5 { continue }
+        let subject = fields[3].splitn(": ", 2)
+        entries.push(ReflogEntry {
+            selector: fields[0].clone()
+            sha: fields[1].clone()
+            short_sha: fields[2].clone()
+            action: subject[0].clone()
+            message: if subject.len() > 1 { subject[1].clone() } else { "" }
+            timestamp: parse_epoch(fields[4]) ?? 0
+        })
+    }
+    entries
+}
+
+/// The repository's tags, newest first. Reads nothing from the network, so `is_pushed` stays false.
+pub fn list_tags(mut g: Session, repo: str) -> Vec<TagInfo> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git(mut g, repo, ["tag", "--sort=-creatordate", "--format=%(refname)\t%(objecttype)\t%(objectname)\t%(*objectname)"], DEFAULT_TIMEOUT)?
+    let tags: Vec<TagInfo> = []
+    for line in output.text().lines() {
+        let fields = line.splitn("\t", 4)
+        if fields.len() < 3 || !fields[0].starts_with("refs/tags/") { continue }
+        let is_annotated = fields[1] == "tag"
+        let peeled = is_annotated && fields.len() > 3 && !fields[3].is_empty()
+        tags.push(TagInfo {
+            name: fields[0].strip_prefix("refs/tags/") ?? ""
+            target_sha: if peeled { fields[3].clone() } else { fields[2].clone() }
+            is_annotated
+            is_pushed: false
+        })
+    }
+    tags
+}
+
+/// Tags `target_sha`; a `message` makes the tag annotated.
+pub fn create_tag(mut g: Session, repo: str, name: str, target_sha: str, message: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(name)?
+    validate_ref_name(target_sha)?
+    let args: Vec<str> = ["tag"]
+    if message is .Some(text) { args.append_cloned(["-a", "-m", text.clone()]) }
+    args.push(name.clone())
+    args.push(target_sha.clone())
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+/// Deletes a tag here, and on `origin` too when `delete_remote` is set.
+pub fn delete_tag(mut g: Session, repo: str, name: str, delete_remote: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(name)?
+    let _ = run_git(mut g, repo, ["tag", "-d", name.clone()], DEFAULT_TIMEOUT)?
+    if delete_remote { let _ = run_git(mut g, repo, ["push", "origin", ":refs/tags/$name"], NETWORK_TIMEOUT)? }
+}

@@ -1,0 +1,187 @@
+/// The repository dialogs: their messages, and Create, Add, Remove and Alias. Clone and Publish have their own files.
+namespace graft.dialogs.repo
+
+pub enum Msg {
+    ShowTab(graft.CloneTab)
+    /// A row of the clone list: what to clone and what to call it.
+    PickRepo { url: str, name: str }
+    ScrollRepos(f32)
+    Clone
+    ToggleReadme
+    PickGitignore(u64)
+    PickLicense(u64)
+    Create
+    AddLocal
+    PickAccount(u64)
+    TogglePrivate
+    Publish
+    Remove
+    SaveAlias
+}
+
+/// State only this view uses.
+pub struct Local {
+    pub clone_scroll: f32 = 0.0
+    /// The user's home folder, for paths typed with `~`. Without it they are sent as typed.
+    pub home: str = ""
+}
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    match s.dialog {
+        .CloneRepository { tab, selected_url } => clone_dialog(s, t, mut v, tab, selected_url ?? "")
+        .CreateRepository { init_readme, gitignore_idx, license_idx } => create_dialog(s, t, mut v, init_readme, gitignore_idx, license_idx)
+        .AddLocalRepository => add_dialog(s, t, mut v)
+        .PublishRepository { private, account_idx } => publish_dialog(s, t, mut v, private, account_idx)
+        .ConfirmRemoveRepo { name, .. } => remove_dialog(t, mut v, name)
+        .RepoAlias { repo_id } => alias_dialog(s, t, mut v, repo_id)
+        _ => ()
+    }
+}
+
+/// The text field to focus when `d` opens, if it has one.
+pub fn first_field(d: graft.Dialog) -> Option<ui.Id> {
+    let body = graft.shell.dialog_body_id()
+    match d {
+        .CreateRepository { .. } | .PublishRepository { .. } => .Some(graft.kit.field_at(body.child("name"), "field"))
+        .RepoAlias { .. } => .Some(graft.kit.field_at(body.child("alias"), "field"))
+        .AddLocalRepository => .Some(graft.kit.field_at(body.child("path").child("row"), "path"))
+        .CloneRepository { tab, .. } => .Some(if tab == .Url { graft.kit.field_at(body.child("url"), "field") } else { graft.kit.field_at(body, "filter") })
+        _ => .None
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .ShowTab(tab) => show_clone_tab(mut s, tab)
+        .PickRepo { url, name } => pick_repo(mut s, url, name)
+        .ScrollRepos(y) => s.repo_dialogs_ui.clone_scroll = y
+        .Clone => clone(mut s)
+        .ToggleReadme => if s.dialog is .CreateRepository { init_readme, gitignore_idx, license_idx } { s.dialog = .CreateRepository { init_readme: !init_readme, gitignore_idx, license_idx } }
+        .PickGitignore(i) => if s.dialog is .CreateRepository { init_readme, license_idx, .. } { s.dialog = .CreateRepository { init_readme, gitignore_idx: i, license_idx } }
+        .PickLicense(i) => if s.dialog is .CreateRepository { init_readme, gitignore_idx, .. } { s.dialog = .CreateRepository { init_readme, gitignore_idx, license_idx: i } }
+        .Create => create(mut s)
+        .AddLocal => add_local(mut s)
+        .PickAccount(account_idx) => if s.dialog is .PublishRepository { private, .. } { s.dialog = .PublishRepository { private, account_idx } }
+        .TogglePrivate => if s.dialog is .PublishRepository { private, account_idx } { s.dialog = .PublishRepository { private: !private, account_idx } }
+        .Publish => publish(mut s)
+        .Remove => remove(mut s)
+        .SaveAlias => save_alias(mut s)
+    }
+}
+
+fn can_create(s: graft.AppState) -> bool { valid_repo_name(s.modal_field_1.value.trim()) && !s.modal_field_3.value.trim().is_empty() }
+
+/// The template at `i`, or none for the "None" row at the top.
+fn template(names: Vec<str>, i: u64) -> Option<str> { if i == 0 { .None } else { names.get_cloned(i) } }
+
+fn create(mut s: graft.AppState) {
+    let .CreateRepository { init_readme, gitignore_idx, license_idx } = s.dialog else { return }
+    if !can_create(s) { return }
+    let name = s.modal_field_1.value.trim()
+    let opts = graft.git.InitRepoOptions {
+        path: std.path.join(expand_home(s.repo_dialogs_ui.home, s.modal_field_3.value), name)
+        name: name.clone()
+        description: s.modal_field_2.value.trim()
+        init_readme
+        gitignore_template: template(graft.git.gitignore_templates(), gitignore_idx)
+        license_template: template(graft.git.license_templates(), license_idx)
+        default_branch: s.store.prefs.default_branch_name.clone()
+    }
+    s.send_bg(.InitRepo { opts: move opts })
+    s.dialog = .None
+}
+
+fn create_dialog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, readme: bool, gitignore: u64, license: u64) {
+    let name = s.modal_field_1.value.trim()
+    let enabled = can_create(s)
+    let base = s.store.prefs.clone_base_dir
+    graft.shell.dialog(mut v, t, "Create a new repository", 540.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Create a new repository on your local machine.")
+        graft.kit.form_field(mut v, t, "name", "Name") { mut v => graft.kit.input(mut v, t, "field", "repository-name", s.modal_field_1, .Modal1) }
+        name_problem(mut v, t, name)
+        graft.kit.form_field(mut v, t, "description", "Description") { mut v => graft.kit.input(mut v, t, "field", "Description (optional)", s.modal_field_2, .Modal2) }
+        graft.shell.path_field(mut v, t, "path", "Local path", base, s.modal_field_3, .Modal3, base)
+        graft.kit.checkbox_row(mut v, t, "readme", "Initialize this repository with a README", readme, .RepoDialog(.ToggleReadme))
+        v.row("templates", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            graft.kit.form_field(mut v, t, "gitignore", "Git ignore") { mut v => graft.shell.choice_list(mut v, t, "list", graft.git.gitignore_templates(), gitignore, { i => .RepoDialog(.PickGitignore(i)) }) }
+            graft.kit.form_field(mut v, t, "license", "License") { mut v => graft.shell.choice_list(mut v, t, "list", graft.git.license_templates(), license, { i => .RepoDialog(.PickLicense(i)) }) }
+        }
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "create", "Create Repository", .Primary, enabled, .RepoDialog(.Create))
+    }
+}
+
+fn add_local(mut s: graft.AppState) {
+    if s.modal_field_1.value.trim().is_empty() { return }
+    s.send_bg(.AddLocalRepo { path: expand_home(s.repo_dialogs_ui.home, s.modal_field_1.value) })
+    s.dialog = .None
+}
+
+fn add_dialog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let typed = s.modal_field_1.value.trim()
+    graft.shell.dialog(mut v, t, "Add existing repository", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Add a Git repository from your local file system.")
+        graft.kit.form_field(mut v, t, "path", "Local path") { mut v =>
+            v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                graft.kit.input_with(mut v, t, "path", "/path/to/repository", s.modal_field_1, .Modal1, .Some(.RepoDialog(.AddLocal))) { mut _v => {} }
+                graft.kit.button(mut v, t, "choose", "Choose…", .Secondary, true, .ChooseFolder { field: .Modal1, start: if typed.is_empty() { s.store.prefs.clone_base_dir.clone() } else { typed.clone() } })
+            }
+        }
+        graft.kit.hint(mut v, t, "hint", "Enter the path to a repository that already exists on your machine.")
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "add", "Add Repository", .Primary, !typed.is_empty(), .RepoDialog(.AddLocal))
+    }
+}
+
+fn remove(mut s: graft.AppState) {
+    let .ConfirmRemoveRepo { repo_id, .. } = s.dialog.clone() else { return }
+    s.store.repositories.retain { r => r.id != repo_id }
+    if s.store.selected_repo_id == .Some(repo_id.clone()) {
+        s.store.selected_repo_id = if s.store.repositories.get_view(0) is .Some(r) { .Some(r.id.clone()) } else { .None }
+        s.active_worktree_path = .None
+        s.reset_repo_scoped_state()
+    }
+    s.save_prefs()
+    s.request_refresh()
+    s.dialog = .None
+}
+
+fn remove_dialog(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, name: str) {
+    graft.shell.dialog(mut v, t, "Remove repository", 480.0, { mut v =>
+        v.row("question", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+            let style = graft.kit.fill(mut v, t.danger_bg, graft.theme.RADIUS)
+            v.row("glyph", ui.Box { style, w: graft.kit.pt(32.0), h: graft.kit.pt(32.0), align: .Center, justify: .Center }) { mut v =>
+                graft.kit.icon(mut v, "trash", graft.icons.TRASH, 16.0, t.danger)
+            }
+            graft.shell.subtitle(mut v, t, "Remove the repository $name from Graft?")
+        }
+        graft.kit.hint(mut v, t, "hint", "The repository's files stay on your disk, and you can add it again at any time.")
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "remove", "Remove Repository", .Danger, true, .RepoDialog(.Remove))
+    }
+}
+
+fn save_alias(mut s: graft.AppState) {
+    let .RepoAlias { repo_id } = s.dialog.clone() else { return }
+    let alias = s.modal_field_1.value.trim()
+    for r in mut s.store.repositories {
+        if r.id == repo_id { r.alias = if alias.is_empty() { .None } else { .Some(alias.clone()) } }
+    }
+    s.save_prefs()
+    s.dialog = .None
+}
+
+fn alias_dialog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, repo_id: str) {
+    let current = ""
+    for r in s.store.repositories { if r.id == repo_id { current = r.display_name() } }
+    graft.shell.dialog(mut v, t, "Repository alias", 500.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Change how this repository is named in the repository list.")
+        graft.kit.form_field(mut v, t, "alias", "Alias") { mut v => graft.kit.input_with(mut v, t, "field", current, s.modal_field_1, .Modal1, .Some(.RepoDialog(.SaveAlias))) { mut _v => {} } }
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "save", "Save Alias", .Primary, true, .RepoDialog(.SaveAlias))
+    }
+}

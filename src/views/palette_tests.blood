@@ -1,0 +1,173 @@
+namespace graft.palette
+
+fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+fn demo() -> graft.AppState {
+    let s = graft.AppState {}
+    s.load_demo_fixture(true)
+    s.dialog = .CommandPalette { selected_index: 0 }
+    s
+}
+
+fn titles(found: Vec<Entry>) -> Vec<str> { [e.title.clone() for e in found] }
+
+fn search(mut s: graft.AppState, query: str) -> Vec<str> {
+    s.palette_query.value = query.clone()
+    titles(results(s))
+}
+
+fn selected(s: graft.AppState) -> Option<u64> { if s.dialog is .CommandPalette { selected_index } { .Some(selected_index) } else { .None } }
+
+fn row_id(i: u64) -> ui.Id { ui.key("graft-root").child("palette").child("place").child("card").child("results").child("list").index(i).child("entry") }
+
+test "fuzzy scores follow the matched characters" {
+    assert(fuzzy_score("", "Anything") == .Some(0))
+    assert(fuzzy_score("fetch", "Fetch") == .Some(130))
+    assert(fuzzy_score("pr", "Push Origin") == .Some(32))
+    assert(fuzzy_score("É", "café") == .Some(10))
+    assert(fuzzy_score("hctef", "Fetch") == .None)
+    assert(fuzzy_score("fetchh", "Fetch") == .None)
+}
+
+test "a word start beats the middle of a word" {
+    let start = fuzzy_score("b", "new branch") ?? 0
+    let middle = fuzzy_score("w", "new branch") ?? 0
+    assert(start == 21 && middle == 9)
+}
+
+test "a title match leads one in the subtitle or category" {
+    assert(entry_score("fetch", "Fetch", "x", "y") == .Some(170))
+    assert(entry_score("fetch", "x", "Fetch", "y") == .Some(65))
+    assert(entry_score("fetch", "x", "y", "Fetch") == .Some(43))
+    assert(entry_score("fetch", "x", "y", "z") == .None)
+}
+
+test "no query lists the first entries in their own order" {
+    let s = demo()
+    let found = titles(results(s))
+    assert(found[0..5] == ["Fetch", "Pull", "Pull (Rebase)", "Push", "Commit Changes"])
+    assert(found.len() == MAX_RESULTS && entries(s).len() > MAX_RESULTS)
+}
+
+test "a query ranks commands, branches and pull requests" {
+    let s = demo()
+    assert(search(mut s, "new branch")[0] == "New Branch")
+    assert(search(mut s, "  STASH all ")[0] == "Stash All Changes")
+    assert(search(mut s, "#42")[0].starts_with("#42 "))
+    assert(search(mut s, "stash@{1}")[0] == "stash@{1}")
+    for b in s.branches.clone() { if b.is_head { assert(!search(mut s, b.name).contains(b.name)) } }
+    assert(search(mut s, "zzzzqqq").is_empty())
+}
+
+test "commands that cannot run are left out" {
+    let s = demo()
+    s.progress = .Some(graft.git.GitProgress {})
+    let busy = titles(entries(s))
+    assert(!busy.contains("Fetch") && !busy.contains("Push") && !busy.contains("Stash All Changes"))
+    assert(busy.contains("New Branch"))
+    let empty = titles(entries(graft.AppState {}))
+    assert(empty[0] == "Toggle Unified / Split Diff")
+    assert(!empty.contains("Show Changes") && empty.contains("Clone Repository"))
+}
+
+test "a title and subtitle that do not fit shrink in proportion" {
+    assert(share(100.0, 100.0, 300.0) == (100.0, 100.0))
+    assert(share(100.0, 300.0, 200.0) == (50.0, 150.0))
+    assert(share(100.0, 300.0, -5.0) == (0.0, 0.0))
+}
+
+test "the keyboard moves, filters, chooses and closes" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = demo()
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    w.input_with(mut s, ui.Input.Key { key: .Down }, graft.draw, on)
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    assert(selected(s) == .Some(1))
+    w.input_with(mut s, ui.Input.Focus { id: field_id() }, graft.draw, on)
+    assert(w.focused() == field_id())
+    for _i in 0..2 {
+        w.input_with(mut s, ui.Input.Key { key: .Up }, graft.draw, on)
+        let _ = w.step_with(s, mut sh, text, graft.draw)
+    }
+    assert(selected(s) == .Some(MAX_RESULTS - 1))
+    let last = w.rect_of(row_id(MAX_RESULTS - 1))
+    let list = w.rect_of(ui.key("graft-root").child("palette").child("place").child("card").child("results"))
+    if last is .Some(r) && list is .Some(l) { assert(r.y >= l.y && r.y + r.h <= l.y + l.h) } else { assert(false) }
+
+    w.input_with(mut s, ui.Input.Commit { text: "theme: light" }, graft.draw, on)
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    assert(s.palette_query.value == "theme: light" && selected(s) == .Some(0) && s.palette_ui.scroll == 0.0)
+    w.input_with(mut s, ui.Input.Key { key: .Enter }, graft.draw, on)
+    assert(s.dialog == .None && s.store.prefs.theme == .Light)
+
+    s.dialog = .CommandPalette { selected_index: 0 }
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    w.input_with(mut s, ui.Input.Key { key: .Escape }, graft.draw, on)
+    assert(s.dialog == .None)
+}
+
+test "Return on no results closes the palette" {
+    let s = demo()
+    let cmds: ui.Cmds<graft.Msg> = ui.Cmds.new()
+    s.palette_query.value = "zzzzqqq"
+    update(mut s, .Choose, mut cmds)
+    assert(s.dialog == .None)
+}
+
+test "the mouse scrolls the list and a click runs a row" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = demo()
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    w.input_with(mut s, ui.Input.Wheel { x: 640.0, y: 300.0, dy: 100.0 }, graft.draw, on)
+    assert(s.palette_ui.scroll == 100.0 && selected(s) == .Some(0))
+    w.input_with(mut s, ui.Input.Wheel { x: 640.0, y: 300.0, dy: -500.0 }, graft.draw, on)
+    let _ = w.step_with(s, mut sh, text, graft.draw)
+    let .Some(r) = w.rect_of(row_id(7)) else { assert(false); return }
+    w.input_with(mut s, ui.Input.Down { x: r.x + 80.0, y: r.y + 10.0 }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Up { x: r.x + 80.0, y: r.y + 10.0 }, graft.draw, on)
+    assert(s.dialog is .CreateBranch { .. })
+}
+
+test "a click beside the palette closes it" {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = demo()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+    w.input_with(mut s, ui.Input.Down { x: 640.0, y: 78.0 }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Up { x: 640.0, y: 78.0 }, graft.draw, on)
+    assert(selected(s) == .Some(0))
+    w.input_with(mut s, ui.Input.Down { x: 60.0, y: 700.0 }, graft.draw, on)
+    w.input_with(mut s, ui.Input.Up { x: 60.0, y: 700.0 }, graft.draw, on)
+    assert(s.dialog == .None)
+}
+
+test "choosing a stash opens it in the Changes tab" {
+    let s = demo()
+    s.active_tab = .History
+    let index = s.status.stashes[1].index
+    perform(mut s, .ViewStash(index))
+    assert(s.active_tab == .Changes && s.viewing_stash && s.active_stash_index == 1)
+}
+
+test "hiding whitespace reloads the diff on show" {
+    let s = demo()
+    s.fixture_mode = false
+    s.worker_up = true
+    perform(mut s, .ToggleHideWhitespace)
+    assert(s.store.prefs.hide_whitespace_changes)
+    assert(s.outbox.len() == 1 && s.outbox[0].cmd is .LoadWorkingDiff { .. })
+    s.active_tab = .History
+    perform(mut s, .ToggleHideWhitespace)
+    assert(s.store.prefs.hide_whitespace_history)
+    assert(s.outbox.len() == 2 && s.outbox[1].cmd is .LoadCommitFileDiff { .. })
+}

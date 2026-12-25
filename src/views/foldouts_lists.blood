@@ -1,0 +1,199 @@
+/// What the panels list, in what order, and how tall each row is.
+namespace graft.foldouts
+
+const HEADER_ROW_H: f32 = 26.0
+const ROW_H: f32 = 30.0
+const TALL_ROW_H: f32 = 49.0
+const EMPTY_H: f32 = 72.0
+const LIST_PAD: f32 = 6.0
+const RECENT_BRANCHES: u64 = 5
+
+/// One line of the open panel's list. Items hold their index in the matching `AppState` list.
+@derive(Eq)
+enum Row {
+    Header(str)
+    Empty(str)
+    Repo(u64)
+    Worktree(u64)
+    Branch(u64)
+    Pull(u64)
+}
+
+fn Row.is_item(r: Row) -> bool { !(r is .Header(_) | .Empty(_)) }
+
+fn Row.height(r: Row) -> f32 {
+    match r {
+        .Header(_) => HEADER_ROW_H
+        .Empty(_) => EMPTY_H
+        .Repo(_) | .Branch(_) => ROW_H
+        .Worktree(_) | .Pull(_) => TALL_ROW_H
+    }
+}
+
+fn has(text: str, query: str) -> bool { text.lower().contains(query) }
+
+/// The rows of the open panel after its filter.
+fn rows(s: graft.AppState) -> Vec<Row> {
+    match s.foldout {
+        .None => []
+        .Repositories => repo_rows(s)
+        .Worktrees => worktree_rows(s)
+        .Branches => if s.branch_foldout_tab == .Branches { branch_rows(s) } else { pull_rows(s) }
+    }
+}
+
+/// GitHub.com, then the other hosts by name, then repositories without one.
+fn group_rank(name: str) -> u64 { if name == "GitHub.com" { 0 } else if name == "Other" { 2 } else { 1 } }
+
+fn repo_rows(s: graft.AppState) -> Vec<Row> {
+    let query = s.repo_filter.value.trim().lower()
+    let groups: Vec<str> = []
+    let hits: Vec<u64> = []
+    for i in 0..s.store.repositories.len() {
+        let r = s.store.repositories[i]
+        if !query.is_empty() && !has(r.display_name(), query) && !has(r.path, query) { continue }
+        hits.push(i)
+        let group = r.group_name()
+        if !groups.contains(group) { groups.push(move group) }
+    }
+    if hits.is_empty() { return [.Empty(if query.is_empty() { "No repositories yet" } else { "No matching repositories" })] }
+    groups.sort_by { a, b => if group_rank(a) == group_rank(b) { a.cmp(b) } else { group_rank(a).cmp(group_rank(b)) } }
+    let out: Vec<Row> = []
+    for group in groups {
+        out.push(.Header(group.clone()))
+        for i in hits { if s.store.repositories[i].group_name() == group { out.push(.Repo(i)) } }
+    }
+    out
+}
+
+fn worktree_rows(s: graft.AppState) -> Vec<Row> {
+    let query = s.worktree_filter.value.trim().lower()
+    let out: Vec<Row> = []
+    for i in 0..s.worktrees.len() {
+        let w = s.worktrees[i]
+        let on_branch = w.branch is .Some(b) && has(b, query)
+        if query.is_empty() || has(w.name, query) || has(w.path, query) || on_branch { out.push(.Worktree(i)) }
+    }
+    if out.is_empty() { out.push(.Empty("No matching worktrees")) }
+    out
+}
+
+/// The default branch, the five local ones committed to last, then the rest by name.
+/// A remote branch some local branch tracks is left out.
+fn branch_rows(s: graft.AppState) -> Vec<Row> {
+    let query = s.branch_filter.value.trim().lower()
+    let tracked: Set<str> = []
+    for b in s.branches { if b.kind == .Local && b.upstream is .Some(up) { let _ = tracked.insert(up.clone()) } }
+    let defaults: Vec<u64> = []
+    let recent: Vec<u64> = []
+    let other: Vec<u64> = []
+    for i in 0..s.branches.len() {
+        let b = s.branches[i]
+        if b.kind == .Remote && tracked.contains(b.name) { continue }
+        if !query.is_empty() && !has(b.short_name, query) && !has(b.name, query) { continue }
+        if b.is_default { defaults.push(i) } else if b.kind == .Local { recent.push(i) } else { other.push(i) }
+    }
+    recent.sort_by { a, b => s.branches[b].tip_timestamp.cmp(s.branches[a].tip_timestamp) }
+    for k in RECENT_BRANCHES..recent.len() { other.push(recent[k]) }
+    recent.truncate(RECENT_BRANCHES)
+    other.sort_by { a, b => s.branches[a].name.cmp(s.branches[b].name) }
+    let out: Vec<Row> = []
+    push_group(mut out, "Default Branch", defaults)
+    push_group(mut out, "Recent Branches", recent)
+    push_group(mut out, "Other Branches", other)
+    if out.is_empty() { out.push(.Empty(if query.is_empty() { "No branches" } else { "No matching branches" })) }
+    out
+}
+
+fn push_group(mut out: Vec<Row>, label: str, branches: Vec<u64>) {
+    if branches.is_empty() { return }
+    out.push(.Header(label.clone()))
+    for i in branches { out.push(.Branch(i)) }
+}
+
+fn pull_rows(s: graft.AppState) -> Vec<Row> {
+    let query = s.pr_filter.value.trim().lower()
+    let out: Vec<Row> = []
+    for i in 0..s.pull_requests.len() {
+        let p = s.pull_requests[i]
+        if query.is_empty() || has(p.title, query) || has(p.author_login, query) || has(p.head_ref, query) { out.push(.Pull(i)) }
+    }
+    if out.is_empty() { out.push(.Empty(if query.is_empty() { "No open pull requests" } else { "No matching pull requests" })) }
+    out
+}
+
+fn item_count(list: Vec<Row>) -> u64 { list.count { r => r.is_item() } }
+
+/// The row the keyboard is on: the `selected`th item, or the last one when there are fewer.
+fn selected_row(list: Vec<Row>, selected: u64) -> Option<u64> {
+    let seen: u64 = 0
+    let last: Option<u64> = .None
+    for i in 0..list.len() {
+        if !list[i].is_item() { continue }
+        last = .Some(i)
+        if seen == selected { return last }
+        seen += 1
+    }
+    last
+}
+
+fn top_of(list: Vec<Row>, index: u64) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..index { y += list[i].height() }
+    y
+}
+
+/// The row `y` points down the list.
+fn row_at(list: Vec<Row>, y: f32) -> Option<u64> {
+    let top: f32 = 0.0
+    for i in 0..list.len() {
+        top += list[i].height()
+        if y < top { return .Some(i) }
+    }
+    .None
+}
+
+fn content_h(list: Vec<Row>) -> f32 { top_of(list, list.len()) + (if item_count(list) == 0 { 0.0 } else { LIST_PAD }) }
+
+/// The offset nearest `y` that shows row `index`, with the heading right above it.
+fn reveal(list: Vec<Row>, index: u64, y: f32, height: f32) -> f32 {
+    let bottom = top_of(list, index) + list[index].height()
+    let top = top_of(list, if index > 0 && list[index - 1] is .Header(_) { index - 1 } else { index })
+    let pad = if index + 1 == list.len() { LIST_PAD } else { 0.0 }
+    if top < y { top } else if bottom + pad > y + height { bottom + pad - height } else { y }
+}
+
+/// Whether the branch checked out is the one `p` proposes.
+fn is_current_pr(s: graft.AppState, p: graft.git.PullRequest) -> bool {
+    let .Some(branch) = s.status.current_branch else { return false }
+    if branch == "pr/${p.number}" { return true }
+    if branch != p.head_ref { return false }
+    let .Some(url) = p.head_repo_clone_url else { return true }
+    if !p.head_sha.is_empty() && s.status.head_sha is .Some(sha) && sha == p.head_sha { return true }
+    let .Some(r) = s.selected_repo() else { return false }
+    same_repo(graft.git.parse_github_remote(url), url, r)
+}
+
+fn same(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+fn same_repo(head: graft.git.RepoHost, url: str, r: graft.git.Repository) -> bool {
+    match head {
+        .GitHub { owner, name, enterprise_host } => {
+            if r.host is .GitHub { owner: ro, name: rn, enterprise_host: rh } {
+                return same(owner, ro) && same(name, rn) && enterprise_host.is_some() == rh.is_some() && same(enterprise_host ?? "", rh ?? "")
+            }
+        }
+        .Origin { owner, name, host } => {
+            if r.host is .Origin { owner: ro, name: rn, host: rh } { return same(owner, ro) && same(name, rn) && same(host, rh) }
+        }
+        .Other => ()
+    }
+    r.remote_url is .Some(remote) && same(bare_url(url), bare_url(remote))
+}
+
+fn bare_url(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    let cut = url[0..end].clone()
+    if cut.ends_with(".git") { cut[0..cut.len() - 4].clone() } else { cut }
+}

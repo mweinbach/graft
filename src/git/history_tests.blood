@@ -1,0 +1,176 @@
+namespace graft.git
+
+test "log records give every field of a commit" {
+    let unpushed: Set<str> = Set.new()
+    let _ = unpushed.insert("aaa")
+    let log = std.bytes.of_str("aaa\x1fa\x1fp1 p2\x1fAda\x1fada@x\x1f12\x1fBob\x1fbob@x\x1f34\x1fSubject, one\x1fBody: text\n\nCo-authored-by: Cy <cy@x>\n\x1fHEAD -> main, tag: v1, tag: v1.1, origin/main\x1e\nbbb\x1fb\x1f\x1fN\x1f\x1fsoon\x1f\x1f\x1f\x1f\x1f\x1f\x1e\nccc\x1fc\x1e\n")
+    log.push(0xff)
+    let commits = parse_commits(log, unpushed)
+    assert commits.len() == 2
+    assert commits[0] == Commit {
+        sha: "aaa", short_sha: "a", parent_shas: ["p1", "p2"], summary: "Subject, one", body: "Body: text\n\nCo-authored-by: Cy <cy@x>"
+        author_name: "Ada", author_email: "ada@x", author_timestamp: 12, committer_name: "Bob", committer_email: "bob@x", committer_timestamp: 34
+        co_authors: [CoAuthor { name: "Cy", email: "cy@x" }], tags: ["v1", "v1.1"], refs: ["HEAD -> main", "origin/main"], is_unpushed: true
+    }
+    assert commits[1] == Commit { sha: "bbb", short_sha: "b", author_name: "N" }
+    assert parse_commits([], unpushed).is_empty()
+    assert parse_commits(b"a\x1fa\x1f\x1fJos\xe9\x1f\x1f\x1f\x1f\x1f\x1f\x1f\x1f\x1e", unpushed)[0].author_name == "Jos\u{fffd}"
+}
+
+test "co-authors come from their trailers" {
+    let body = "Fix\n\nCo-authored-by: Ada <1+ada@users.noreply.github.com>\r\n  CO-AUTHORED-BY :  Bo <b> <bo@x.org> \nCo-authored-by: <no@name>\nCo-authored-by: No Email <>\nCo-authored-by: Open <a@b\nReviewed-by: Cy <cy@x>\nCo-authored-by: Dee <dee@users.noreply.github.com>"
+    assert parse_co_authors(body) == [
+        CoAuthor { name: "Ada", email: "1+ada@users.noreply.github.com", username: .Some("ada") }
+        CoAuthor { name: "Bo <b>", email: "bo@x.org" }
+        CoAuthor { name: "Dee", email: "dee@users.noreply.github.com", username: .Some("dee") }
+    ]
+    assert parse_co_authors("").is_empty()
+}
+
+test "the log is read in pages and searched" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("log")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        assert read_commits(mut g, r.path, .None, 0, 10, .None)?.is_empty()
+        assert read_file_history(mut g, r.path, "a.txt", 10)?.is_empty()
+        for name in ["one", "two", "three [x]"] { r.commit("a.txt", "$name\n", "Add $name")? }
+        let all = read_commits(mut g, r.path, .None, 0, 10, .Some("  "))?
+        assert all.len() == 3 && all[0].summary == "Add three [x]" && all[2].parent_shas.is_empty() && !all[0].is_unpushed
+        assert all[0].refs == ["HEAD -> main"] && all[0].parent_shas == [all[1].sha.clone()]
+        let page = read_commits(mut g, r.path, .Some(" main "), 1, 1, .None)?
+        assert page == [all[1].clone()]
+        assert read_commits(mut g, r.path, .None, 0, 10, .Some("add THREE ["))?.len() == 1
+        assert read_commits(mut g, r.path, .None, 0, 10, .Some("author: ${all[0].author_name}"))?.len() == 3
+        assert read_commits(mut g, r.path, .None, 0, 10, .Some("author:nobody"))?.is_empty()
+        assert (try read_commits(mut g, r.path, .Some("--all"), 0, 10, .None)) is .Err(.InvalidInput(_))
+        assert (try read_commits(mut g, r.path, .Some("missing"), 0, 10, .None)) is .Err(.CommandFailed { .. })
+    }
+}
+
+test "a short SHA is only found in the branch searched" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("sha-scope")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("base.txt", "base\n", "base commit")?
+        let _ = r.git(["checkout", "-b", "other"])?
+        r.commit("other.txt", "only on other\n", "other branch commit")?
+        let sha = r.git(["rev-parse", "HEAD"])?
+        let short = r.git(["rev-parse", "--short", "HEAD"])?
+        let _ = r.git(["checkout", "main"])?
+        assert read_commits(mut g, r.path, .None, 0, 10, .Some(short.clone()))?.is_empty()
+        let on_other = read_commits(mut g, r.path, .Some("other"), 0, 10, .Some(short.clone()))?
+        assert on_other.len() == 1 && on_other[0].sha == sha
+        let on_all = read_commits_with_options(mut g, r.path, .None, 0, 10, .Some(short.clone()), true)?
+        assert on_all.len() == 1 && on_all[0].sha == sha
+        let unpushed: Set<str> = Set.new()
+        assert lookup_sha_commit(mut g, r.path, short, .Some("main..other"), unpushed)?.len() == 1
+        assert lookup_sha_commit(mut g, r.path, short, .Some("other..main"), unpushed)?.is_empty()
+        assert lookup_sha_commit(mut g, r.path, "0123456789", .None, unpushed)?.is_empty()
+        assert read_commits_with_options(mut g, r.path, .None, 0, 10, .None, true)?.len() == 2
+    }
+}
+
+test "commits the upstream lacks are marked, and branches are compared" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("compare")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "a\n", "base")?
+        let _ = r.git(["checkout", "-b", "topic", "--track", "main"])?
+        r.commit("b.txt", "b\n", "ahead 1")?
+        r.commit("b.txt", "bb\n", "ahead 2")?
+        let log = read_commits(mut g, r.path, .None, 0, 10, .None)?
+        assert log[0].is_unpushed && log[1].is_unpushed && !log[2].is_unpushed
+        let _ = r.git(["checkout", "main"])?
+        r.commit("c.txt", "c\n", "behind")?
+        let _ = r.git(["checkout", "topic"])?
+        let compare = compare_branch(mut g, r.path, "main", 10)?
+        assert compare.base_branch == "main" && compare.ahead.len() == 2 && compare.ahead[0].summary == "ahead 2"
+        assert compare.behind.len() == 1 && compare.behind[0].summary == "behind"
+        assert compare_branch(mut g, r.path, "main", 1)?.ahead.len() == 1
+        assert (try compare_branch(mut g, r.path, "-x", 10)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a file's history follows it through a rename" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("file-history")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("old.txt", "line 1\nline 2\nline 3\n", "add old")?
+        let _ = r.git(["mv", "old.txt", "new.txt"])?
+        let _ = r.git(["commit", "-m", "rename to new"])?
+        let history = read_file_history(mut g, r.path, "new.txt", 10)?
+        assert history.len() == 2 && history[0].summary == "rename to new" && history[1].summary == "add old"
+        assert read_file_history(mut g, r.path, "new.txt", 1)?.len() == 1
+    }
+}
+
+test "commit details list the changed files with their line counts" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("details")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("keep.txt", "1\n2\n3\n4\n5\n6\n")?
+        r.write("gone.txt", "x\n")?
+        let _ = r.git(["add", "-A"])?
+        r.commit("été z.txt", "é\n", "root")?
+        let _ = r.git(["mv", "keep.txt", "kept.txt"])?
+        let _ = r.git(["rm", "gone.txt"])?
+        r.write("kept.txt", "1\n2\n3\n4\n5\n6\n7\n")?
+        std.sys.Fs.write(r.file("blob.bin"), [0, 1])?
+        let _ = r.git(["add", "-A"])?
+        r.commit("été z.txt", "é\nè\n", "change")?
+        let log = read_commits(mut g, r.path, .None, 0, 10, .None)?
+
+        assert read_commit_details(mut g, r.path, [])? == CommitDetails {}
+        let change = read_commit_details(mut g, r.path, [log[0].clone()])?
+        assert change.commits.len() == 1 && change.total_additions == 2 && change.total_deletions == 1
+        assert change.files == [
+            FileChange { path: "blob.bin", status: .New }
+            FileChange { path: "gone.txt", status: .Deleted, deletions: 1 }
+            FileChange { path: "kept.txt", old_path: .Some("keep.txt"), status: .Renamed, additions: 1 }
+            FileChange { path: "été z.txt", additions: 1 }
+        ]
+        let root = read_commit_details(mut g, r.path, [log[1].clone()])?
+        assert root.files.len() == 3 && root.total_additions == 8 && root.files[0].status == .New
+        let both = read_commit_details(mut g, r.path, log)?
+        assert both.files.len() == 3 && both.total_additions == 9 && both.total_deletions == 0
+
+        let _ = r.git(["checkout", "-b", "side", "HEAD~1"])?
+        r.commit("side.txt", "side\n", "side")?
+        let _ = r.git(["checkout", "main"])?
+        let _ = r.git(["merge", "--no-ff", "-m", "merge", "side"])?
+        let merged = read_commit_details(mut g, r.path, read_commits(mut g, r.path, .None, 0, 1, .None)?)?
+        assert merged.files == [FileChange { path: "side.txt", status: .New, additions: 1 }]
+    }
+}
+
+test "a conflict preview is centred on the marker and stays inside the repository" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("preview")?
+        defer TestRepo.close(move r)
+        for path in ["", "/etc/hosts", "../outside.txt", "a/../../b"] { assert (try read_conflict_preview(r.path, path, 20)) is .Err(.InvalidInput(_)) }
+        let _ = std.sys.run_bytes(std.sys.Command { args: ["-s", "/etc/hosts", r.file("link.txt")], ..std.sys.command("ln") }, 1000)?
+        assert (try read_conflict_preview(r.path, "link.txt", 20)) is .Err(.InvalidInput(_))
+        assert (try read_conflict_preview(r.path, "missing.txt", 20)) is .Err(.Io(_))
+
+        r.write("mid.txt", "1\n2\n3\n4\n<<<<<<< HEAD\r\nours\n=======\ntheirs\n>>>>>>> b\n5\n")?
+        assert read_conflict_preview(r.path, "mid.txt", 4)? == "3\n4\n<<<<<<< HEAD\nours"
+        assert read_conflict_preview(r.path, "mid.txt", 8)? == "1\n2\n3\n4\n<<<<<<< HEAD\nours\n=======\ntheirs"
+        assert read_conflict_preview(r.path, "mid.txt", 100)?.starts_with("1\n2\n")
+        assert read_conflict_preview(r.path, "mid.txt", 0)? == ""
+        r.write("late.txt", "x\ny\nz\n<<<<<<< b\n")?
+        assert read_conflict_preview(r.path, "late.txt", 3)? == "y\nz\n<<<<<<< b"
+        r.write("none.txt", "a\nb\nc\n")?
+        assert read_conflict_preview(r.path, "none.txt", 2)? == "a\nb"
+        std.sys.Fs.write(r.file("data.bin"), ['a', 0])?
+        assert read_conflict_preview(r.path, "data.bin", 9)? == "(binary file)"
+
+        r.write("huge.txt", "<<<<<<< HEAD\nours line\n${std.text.repeat("padding-line-0123456789abcdef-0123456789abcdef-0123456789abcde!\n", 5000)}TAIL\n")?
+        let capped = read_conflict_preview(r.path, "huge.txt", 10000)?
+        assert capped.starts_with("<<<<<<< HEAD\nours line\n") && capped.len() <= 262144 && !capped.contains("TAIL")
+    }
+}

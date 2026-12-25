@@ -1,0 +1,29 @@
+namespace graft.git
+
+fn graph_commit(sha: str, parents: Vec<str>) -> Commit { Commit { sha: sha.clone(), parent_shas: parents.clone() } }
+
+test "a straight line of commits stays in one lane" {
+    let rows = compute_commit_graph([graph_commit("c3", ["c2"]), graph_commit("c2", ["c1"]), graph_commit("c1", [])])
+    assert rows.len() == 3
+    for row in rows { assert row.lane == 0 && row.width_lanes == 1 && !row.is_merge && row.color == 0 }
+    assert rows[0].incoming.is_empty() && rows[0].outgoing == [(0, 0, 0)]
+    assert rows[2].incoming == [(0, 0)] && rows[2].outgoing.is_empty()
+}
+
+test "a merge opens a lane for its second parent and both lanes meet again" {
+    let rows = compute_commit_graph([graph_commit("m", ["p1", "p2"]), graph_commit("p1", ["base"]), graph_commit("p2", ["base"]), graph_commit("base", [])])
+    assert rows.len() == 4
+    assert rows[0].is_merge && rows[0].lane == 0 && rows[0].width_lanes == 2
+    assert rows[0].outgoing == [(0, 0, 0), (0, 1, 1)]
+    assert rows[1].lane == 0 && rows[1].outgoing == [(0, 0, 0), (1, 1, 1)]
+    assert rows[2].lane == 1 && rows[2].outgoing == [(1, 0, 1), (0, 0, 0)]
+    assert rows[3].lane == 0 && rows[3].width_lanes == 1
+}
+
+test "an unrelated branch tip takes the next lane and a freed lane is used again" {
+    let rows = compute_commit_graph([graph_commit("a", ["root"]), graph_commit("b", ["root"]), graph_commit("root", []), graph_commit("lone", [])])
+    assert rows[1].lane == 1 && rows[1].color == 1
+    assert rows[1].outgoing == [(1, 0, 1), (0, 0, 0)]
+    assert rows[2].lane == 0
+    assert rows[3].lane == 0 && rows[3].color == 2 && rows[3].incoming.is_empty()
+}

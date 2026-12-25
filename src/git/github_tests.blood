@@ -1,0 +1,170 @@
+namespace graft.git
+
+const API_HEADERS: Vec<str> = ["Authorization: Bearer ghp_test", "Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"]
+
+fn github_account() -> GitAccount { GitAccount { id: "7", login: "octo", endpoint: "https://api.github.com/", token: "ghp_test" } }
+
+fn github_route(call: str, body: str) -> Route { Route { call: call.clone(), headers: API_HEADERS, body: body.clone() } }
+
+fn api_failure(result: Result<GitAccount, Error>) -> str { if result is .Err(e) { e.message() } else { "it worked" } }
+
+test "a token is exchanged for the account it belongs to" {
+    let full = "{\"id\": 7, \"login\": \"octo\", \"name\": \"Octo Cat\", \"email\": \"octo@example.com\", \"avatar_url\": \"https://a/7\", \"plan\": {\"x\": [1]}}"
+    provide { std.sys.Host, Http.Canned([github_route("GET https://api.github.com/user", full)]) } {
+        let g = Session {}
+        let account = authenticate_token(mut g, "https://api.github.com/", " ghp_test\n", false)?
+        assert account.id == "7" && account.login == "octo" && account.name == "Octo Cat" && account.email == "octo@example.com"
+        assert account.endpoint == "https://api.github.com" && account.token == "ghp_test" && account.avatar_url == .Some("https://a/7")
+        assert !account.is_enterprise && account.forge == .GitHub
+        assert (try authenticate_token(mut g, "https://api.github.com", "  ", false)) is .Err(Error.InvalidInput(_))
+    }
+    let bare = "{\"id\": 7, \"login\": \"octo\", \"name\": null, \"email\": \" \"}"
+    provide { std.sys.Host, Http.Canned([github_route("GET https://ghe.example.com/api/v3/user", bare)]) } {
+        let g = Session {}
+        let account = authenticate_token(mut g, "https://ghe.example.com/api/v3", "ghp_test", true)?
+        assert account.name == "" && account.email == "octo@users.noreply.github.com" && account.is_enterprise
+    }
+}
+
+test "a refused or failed call says why" {
+    let cases: Vec<(Route, str)> = [
+        (Route { call: "GET https://api.github.com/user", status: 401, body: "{\"message\": \"Bad credentials\"}" }, "Bad credentials")
+        (Route { call: "GET https://api.github.com/user", status: 502, body: " <html>oops</html> " }, "<html>oops</html>")
+        (Route { call: "GET https://api.github.com/user", status: 500 }, "GET https://api.github.com/user failed")
+        (Route { call: "GET https://api.github.com/user", status: 0 }, "GET https://api.github.com/user: connection refused")
+    ]
+    for (route, wanted) in cases {
+        provide { std.sys.Host, Http.Canned([route.clone()]) } {
+            let g = Session {}
+            let failure = api_failure(try authenticate_token(mut g, "https://api.github.com", "ghp_test", false))
+            assert failure.contains(wanted) && !failure.contains("ghp_test")
+        }
+    }
+}
+
+test "repositories are read with their missing fields filled in" {
+    let body = "[{\"full_name\": \"octo/app\", \"owner\": {\"login\": \"octo\"}, \"name\": \"app\", \"description\": null, \"clone_url\": \"https://github.com/octo/app.git\", \"ssh_url\": \"git@github.com:octo/app.git\", \"html_url\": \"https://github.com/octo/app\", \"private\": true, \"default_branch\": \"main\", \"updated_at\": \"2026-01-01T00:00:00Z\"}]"
+    let call = "GET https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member"
+    provide { std.sys.Host, Http.Canned([github_route(call, body)]) } {
+        let g = Session {}
+        let repos = list_user_repos(mut g, github_account())?
+        assert repos.len() == 1
+        let repo = repos[0].clone()
+        assert repo.full_name == "octo/app" && repo.owner == "octo" && repo.is_private && !repo.is_fork
+        assert repo.description == .None && repo.default_branch == "main" && repo.account_id == "7" && repo.forge == .GitHub
+    }
+}
+
+const PULLS: str = "[
+    {\"number\": 5, \"title\": \"Five\", \"body\": null, \"user\": {\"login\": \"ann\"}, \"draft\": true, \"html_url\": \"https://github.com/o/r/pull/5\", \"updated_at\": \"2026-01-02T00:00:00Z\",
+     \"head\": {\"ref\": \"feat\", \"sha\": \"aaa\", \"repo\": {\"clone_url\": \"https://github.com/ann/r.git\"}}, \"base\": {\"ref\": \"main\", \"sha\": \"bbb\"}},
+    {\"number\": 4, \"title\": \"Four\", \"user\": null, \"html_url\": \"https://github.com/o/r/pull/4\", \"updated_at\": \"2026-01-01T00:00:00Z\",
+     \"head\": {\"ref\": \"gone\", \"sha\": \"ccc\", \"repo\": null}, \"base\": {\"ref\": \"main\", \"sha\": \"bbb\"}}
+]"
+const CHECKS: str = "{\"total_count\": 3, \"check_runs\": [
+    {\"id\": 1, \"name\": \"build\", \"status\": \"completed\", \"conclusion\": \"success\", \"app\": {\"name\": \"GitHub Actions\"}, \"details_url\": \"https://github.com/o/r/actions/runs/12/job/34\", \"started_at\": \"2026-01-01T00:00:00Z\", \"completed_at\": \"2026-01-01T00:01:30Z\"},
+    {\"id\": 2, \"name\": \"lint\", \"status\": \"completed\", \"conclusion\": \"timed_out\", \"app\": null},
+    {\"id\": 3, \"name\": \"deploy\", \"status\": \"in_progress\", \"conclusion\": null, \"details_url\": \"https://ci.example.com/9\", \"started_at\": \"2026-01-01T00:00:00Z\", \"completed_at\": null}
+]}"
+
+test "pull requests come with their checks, and without them when those can't be read" {
+    provide { std.sys.Host, Http.Canned([
+        github_route("GET https://api.github.com/repos/o/r/pulls?state=open&per_page=50&sort=updated&direction=desc", PULLS)
+        github_route("GET https://api.github.com/repos/o/r/commits/aaa/check-runs?per_page=50", CHECKS)
+        Route { call: "GET https://api.github.com/repos/o/r/commits/ccc/check-runs?per_page=50", status: 500 }
+    ]) } {
+        let g = Session {}
+        let pulls = list_pull_requests(mut g, github_account(), "o", "r")?
+        assert pulls.len() == 2
+        let first = pulls[0].clone()
+        assert first.number == 5 && first.body == "" && first.author_login == "ann" && first.draft
+        assert first.head_ref == "feat" && first.base_ref == "main" && first.head_repo_clone_url == .Some("https://github.com/ann/r.git")
+        assert first.ci_status == .Some(.Failure) && first.checks.len() == 3
+        assert first.checks[0].status == .Success && first.checks[0].app_name == "GitHub Actions"
+        assert first.checks[0].duration_secs == .Some(90) && first.checks[0].workflow_run_id == .Some(12)
+        assert first.checks[1].app_name == "" && first.checks[2].status == .Pending
+        assert first.checks[2].duration_secs == .None && first.checks[2].workflow_run_id == .None
+        assert pulls[1].author_login == "" && pulls[1].head_repo_clone_url == .None && !pulls[1].draft
+        assert pulls[1].ci_status == .None && pulls[1].checks.is_empty()
+    }
+}
+
+test "creating a pull request and rerunning a workflow send what GitHub expects" {
+    let created = "{\"number\": 6, \"title\": \"T\", \"html_url\": \"https://github.com/o/r/pull/6\", \"updated_at\": \"\", \"head\": {\"ref\": \"me:feat\", \"sha\": \"a\"}, \"base\": {\"ref\": \"main\"}}"
+    let sent = "{\"title\":\"T \\\"q\\\"\",\"body\":\"a\\nb\",\"head\":\"me:feat\",\"base\":\"main\",\"draft\":true}"
+    provide { std.sys.Host, Http.Canned([
+        Route { json: sent, ..github_route("POST https://api.github.com/repos/o/r/pulls", created) }
+        Route { json: "{}", ..github_route("POST https://api.github.com/repos/o/r/actions/runs/12/rerun", "") }
+        Route { json: "{}", ..github_route("POST https://api.github.com/repos/o/r/actions/runs/12/rerun-failed-jobs", "") }
+    ]) } {
+        let g = Session {}
+        let opts = CreatePrOptions { title: "T \"q\"", body: "a\nb", head: "me:feat", base: "main", draft: true }
+        assert create_pull_request(mut g, github_account(), "o", "r", opts)?.number == 6
+        rerun_workflow(github_account(), "o", "r", 12, false)?
+        rerun_workflow(github_account(), "o", "r", 12, true)?
+        assert (try rerun_workflow(GitAccount { forge: .Origin, ..github_account() }, "o", "r", 12, true)) is .Err(Error.InvalidInput(_))
+        assert (try list_check_runs(mut g, github_account(), "..", "r", "aaa")) is .Err(Error.InvalidInput(_))
+    }
+}
+
+test "suggestions still list issues when collaborators are off limits" {
+    let issues = "[{\"number\": 3, \"title\": \"Crash\", \"user\": {\"login\": \"ann\"}}, {\"number\": 2, \"title\": \"Typo\", \"user\": null}]"
+    let issues_call = "GET https://api.github.com/repos/o/r/issues?state=open&per_page=40"
+    let people_call = "GET https://api.github.com/repos/o/r/collaborators?per_page=40"
+    provide { std.sys.Host, Http.Canned([github_route(issues_call, issues), github_route(people_call, "[{\"login\": \"bob\"}]")]) } {
+        let g = Session {}
+        let items = fetch_autocomplete_items(mut g, github_account(), "o", "r")?
+        assert items.map({ i => i.label.clone() }) == ["#3 Crash", "#2 Typo", "bob"]
+        assert items[0].insert_text == "#3" && items[0].subtitle == "@ann" && items[0].is_issue && items[1].subtitle == ""
+        assert items[2].insert_text == "@bob" && !items[2].is_issue
+    }
+    provide { std.sys.Host, Http.Canned([github_route(issues_call, issues), Route { call: people_call.clone(), status: 403, body: "{}" }]) } {
+        let g = Session {}
+        assert fetch_autocomplete_items(mut g, github_account(), "o", "r")?.len() == 2
+    }
+    provide { std.sys.Host, Http.Canned([github_route(issues_call, issues), Route { call: people_call, status: 500 }]) } {
+        let g = Session {}
+        assert (try fetch_autocomplete_items(mut g, github_account(), "o", "r")) is .Err(Error.GitHubApi { status: 500, .. })
+    }
+}
+
+test "publishing creates the repository, points origin at it and pushes" {
+    provide { std.sys.Host } {
+        let remote = std.r#test.TempDir.with_prefix("graft-publish-")?
+        defer std.r#test.TempDir.close_quiet(move remote)
+        let r = TestRepo.open("publish")?
+        defer TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        let bare = "${remote.path()}/new.git"
+        let _ = r.git(["init", "--bare", bare.clone()])?
+        let created = "{\"clone_url\": \"$bare\", \"html_url\": \"https://github.com/team/new\"}"
+        let sent = "{\"name\":\"new\",\"description\":\"d\",\"private\":true}"
+        provide { Http.Canned([Route { json: sent, ..github_route("POST https://api.github.com/orgs/team/repos", created) }]) } {
+            let g = Session {}
+            let opts = PublishRepoOptions { name: "new", description: "d", private: true, org: .Some("team") }
+            assert publish_repository(mut g, github_account(), r.path, opts)? == "https://github.com/team/new"
+        }
+        assert r.git(["remote", "get-url", "origin"])? == bare
+        assert r.git(["--git-dir", bare, "rev-parse", "main"])? == r.git(["rev-parse", "HEAD"])?
+    }
+}
+
+test "a check's times, run and conclusion are read" {
+    assert seconds_between(.Some("2026-01-01T00:00:00Z"), .Some("2026-01-01T01:00:00+01:00")) == .Some(0)
+    assert seconds_between(.Some("2026-01-01T00:00:05Z"), .Some("2026-01-01T00:00:00Z")) == .None
+    assert seconds_between(.Some("soon"), .Some("2026-01-01T00:00:00Z")) == .None
+    assert workflow_run_id("https://github.com/o/r/actions/runs/99") == .Some(99)
+    assert workflow_run_id("https://github.com/o/r/actions/runs/x/job/1") == .None
+    let cases: Vec<(str, str, CheckStatus)> = [
+        ("completed", "success", .Success)
+        ("completed", "startup_failure", .Failure)
+        ("completed", "action_required", .Failure)
+        ("completed", "cancelled", .Cancelled)
+        ("completed", "skipped", .Skipped)
+        ("completed", "stale", .Neutral)
+        ("completed", "", .Neutral)
+        ("queued", "", .Pending)
+    ]
+    for (status, conclusion, wanted) in cases { assert check_status(status, conclusion) == wanted }
+    assert rollup_status([]) == .None
+}

@@ -1,0 +1,320 @@
+/// Rewrites local history by rebasing with scripted editors: squash, reorder, reword, drop, fixup.
+namespace graft.git
+
+/// Where a squash or reword keeps its message, inside the git folder, while conflicts are resolved.
+const PENDING_MESSAGE_FILE: str = "graft-pending-msg"
+const MAX_TEMP_ATTEMPTS: u64 = 16
+
+/// Picks the first commit in `involved` and squashes the others into it, in the order given.
+const SQUASH_TODO: str = r#"
+BEGIN {
+    n = split(involved, list, " ");
+    for (i = 1; i <= n; i++) wanted[list[i]] = i;
+}
+{
+    line[NR] = $0;
+    action = $1;
+    sha = $2;
+    if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0) {
+        for (full in wanted) {
+            if (index(sha, full) == 1 || index(full, sha) == 1) {
+                involved_line[wanted[full]] = NR;
+                skip[NR] = 1;
+                break;
+            }
+        }
+    }
+}
+END {
+    for (j = 1; j <= n; j++) if (involved_line[j] == 0) exit 1;
+    for (i = 1; i <= NR; i++) {
+        if (i == involved_line[1]) {
+            picked = line[i];
+            sub(/^[^ \t]+/, "pick", picked);
+            print picked;
+            for (j = 2; j <= n; j++) {
+                squashed = line[involved_line[j]];
+                sub(/^[^ \t]+/, "squash", squashed);
+                print squashed;
+            }
+            continue;
+        }
+        if (skip[i]) continue;
+        print line[i];
+    }
+}
+"#
+
+/// Moves the commits in `moved` in front of `before`, or to the end when it is empty.
+const REORDER_TODO: str = r#"
+BEGIN {
+    n = split(moved, list, " ");
+    for (i = 1; i <= n; i++) wanted[list[i]] = i;
+}
+{
+    line[NR] = $0;
+    action = $1;
+    sha = $2;
+    if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0) {
+        matched = 0;
+        for (full in wanted) {
+            if (index(sha, full) == 1 || index(full, sha) == 1) {
+                moved_line[wanted[full]] = NR;
+                skip[NR] = 1;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched && length(before) > 0 && (index(sha, before) == 1 || index(before, sha) == 1)) {
+            before_line = NR;
+        }
+    }
+}
+END {
+    for (j = 1; j <= n; j++) if (moved_line[j] == 0) exit 1;
+    if (length(before) > 0 && before_line == 0) exit 1;
+    for (i = 1; i <= NR; i++) {
+        if (skip[i]) continue;
+        if (i == before_line) {
+            for (j = 1; j <= n; j++) print line[moved_line[j]];
+        }
+        print line[i];
+    }
+    if (length(before) == 0) {
+        for (j = 1; j <= n; j++) print line[moved_line[j]];
+    }
+}
+"#
+
+/// Gives the commit `target` the todo action `verb`.
+const MARK_TODO: str = r#"
+{
+    line = $0;
+    action = $1;
+    sha = $2;
+    if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0 && (index(sha, target) == 1 || index(target, sha) == 1)) {
+        sub(/^[^ \t]+/, verb, line);
+        found = 1;
+    }
+    print line;
+}
+END {
+    if (!found) exit 1;
+}
+"#
+
+/// Writes the saved message over the one git offers, once, and only for a reword or squash step, so
+/// a pick that conflicted before or after it keeps its own message.
+const MESSAGE_EDITOR: str = r#"
+if [ -f "$msg" ]; then
+	apply=0
+	if [ ! -f "$done_file" ]; then
+		apply=1
+	else
+		last="$(awk 'NF { last = $0 } END { print last }' < "$done_file")"
+		case "$last" in
+			'reword '*|'r '*|'squash '*|'s '*) apply=1 ;;
+		esac
+	fi
+	if [ "$apply" = 1 ]; then
+		cat "$msg" > "$1"
+		rm -f "$msg"
+	fi
+fi
+"#
+
+/// Folds `source_shas` into `target_sha` as one commit with the given message.
+pub fn squash_commits(mut g: Session, repo: str, target_sha: str, source_shas: Vec<str>, summary: str, description: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if source_shas.is_empty() { fail .InvalidInput("no commits selected to squash") }
+    if summary.trim().is_empty() { fail .InvalidInput("commit summary cannot be empty") }
+    let selected: Vec<str> = [target_sha.clone()]
+    for sha in source_shas { selected.push(sha.clone()) }
+    for sha in selected { validate_ref_name(sha)? }
+    // The oldest commit is picked and every later one folds into it.
+    let involved = sort_oldest_first(mut g, repo, selected)?
+    let base = rewrite_base(mut g, repo, involved)?
+    let scripts = EditorScripts.open()?
+    defer EditorScripts.close(move scripts)
+    let sequence = scripts.todo_editor(["involved=${std.text.join(involved, " ")}"], SQUASH_TODO)?
+    rebase_with_message(mut g, repo, base, scripts, sequence, commit_message(summary, description, []))?
+}
+
+/// Moves `moved_shas` to just before `before_sha`, or after every other commit without one.
+pub fn reorder_commits(mut g: Session, repo: str, moved_shas: Vec<str>, before_sha: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if moved_shas.is_empty() { fail .InvalidInput("no commits selected to move") }
+    for sha in moved_shas { validate_ref_name(sha)? }
+    let moved = sort_oldest_first(mut g, repo, moved_shas)?
+    let involved = moved.clone()
+    let before = ""
+    if before_sha is .Some(sha) {
+        validate_ref_name(sha)?
+        before = resolve_commit(mut g, repo, sha)?
+        if moved.contains(before) { fail .InvalidInput("cannot reorder commits relative to a moved commit") }
+        involved.push(before.clone())
+    }
+    let base = rewrite_base(mut g, repo, involved)?
+    let scripts = EditorScripts.open()?
+    defer EditorScripts.close(move scripts)
+    let sequence = scripts.todo_editor(["moved=${std.text.join(moved, " ")}", "before=$before"], REORDER_TODO)?
+    run_stdin_or_conflict(mut g, repo, rebase_args(base), .None, ["GIT_SEQUENCE_EDITOR=$sequence"])?
+}
+
+/// Changes a commit's message: HEAD is amended, an older commit is reached with a rebase.
+pub fn reword_commit(mut g: Session, repo: str, sha: str, summary: str, description: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(sha)?
+    if summary.trim().is_empty() { fail .InvalidInput("commit summary cannot be empty") }
+    let target = resolve_commit(mut g, repo, sha)?
+    let message = commit_message(summary, description, [])
+    if target == resolve_commit(mut g, repo, "HEAD")? {
+        // `--only` leaves anything already staged out of the amended commit.
+        run_stdin_or_conflict(mut g, repo, ["commit", "--amend", "--only", "-F", "-"], .Some(std.bytes.of_str(message)), [])?
+        return
+    }
+    let base = rewrite_base(mut g, repo, [target.clone()])?
+    let scripts = EditorScripts.open()?
+    defer EditorScripts.close(move scripts)
+    let sequence = scripts.todo_editor(["target=$target", "verb=reword"], MARK_TODO)?
+    rebase_with_message(mut g, repo, base, scripts, sequence, message)?
+}
+
+/// Removes a commit from the current branch's history.
+pub fn drop_commit(mut g: Session, repo: str, sha: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(sha)?
+    let target = resolve_commit(mut g, repo, sha)?
+    let base = rewrite_base(mut g, repo, [target.clone()])?
+    if base is .None { fail .InvalidInput("cannot drop the root commit") }
+    let scripts = EditorScripts.open()?
+    defer EditorScripts.close(move scripts)
+    let sequence = scripts.todo_editor(["target=$target", "verb=drop"], MARK_TODO)?
+    run_stdin_or_conflict(mut g, repo, rebase_args(base), .None, ["GIT_SEQUENCE_EDITOR=$sequence"])?
+}
+
+/// Folds `source_sha` into `target_sha`, keeping `target_sha`'s message.
+pub fn fixup_commit(mut g: Session, repo: str, source_sha: str, target_sha: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(source_sha)?
+    validate_ref_name(target_sha)?
+    let output = run_git(mut g, repo, ["show", "-s", "--format=%s%n%x1f%b", target_sha.clone()], DEFAULT_TIMEOUT)?
+    let parts = output.text().splitn("\u{1f}", 2)
+    let body = if parts.len() > 1 { parts[1].trim() } else { "" }
+    squash_commits(mut g, repo, target_sha, [source_sha.clone()], parts[0].trim(), body)?
+}
+
+/// The full SHA of the commit `sha` names.
+fn resolve_commit(mut g: Session, repo: str, sha: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    run_git(mut g, repo, ["rev-parse", "--verify", "$sha^{commit}"], DEFAULT_TIMEOUT)?.text().trim()
+}
+
+/// The full SHAs of `commits` without repeats, oldest first; they need not be reachable from HEAD.
+fn sort_oldest_first(mut g: Session, repo: str, commits: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let selected: Set<str> = Set.new()
+    let args: Vec<str> = ["rev-list", "--topo-order", "--reverse"]
+    for commit in commits {
+        let sha = resolve_commit(mut g, repo, commit)?
+        if selected.insert(sha.clone()) { args.push(sha) }
+    }
+    args.push("--")
+    let output = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+    let ordered: Vec<str> = []
+    for line in output.text().lines() { if selected.remove(line) { ordered.push(line.clone()) } }
+    ordered
+}
+
+/// The commit to rebase onto so that all of `commits` are replayed, or `.None` to replay from the
+/// root. Refuses commits that aren't in HEAD's history and ranges that hold a merge.
+fn rewrite_base(mut g: Session, repo: str, commits: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let history = run_git(mut g, repo, ["rev-list", "--topo-order", "HEAD"], DEFAULT_TIMEOUT)?.text().lines()
+    let oldest: u64 = 0
+    for commit in commits {
+        let .Some(at) = history.find_index({ line => line == commit }) else { fail .InvalidInput("commit $commit is not reachable from HEAD") }
+        oldest = std.num.max(oldest, at)
+    }
+    let parent = run_git_allow_fail(mut g, repo, ["rev-parse", "--verify", "${history[oldest]}^"], DEFAULT_TIMEOUT)?
+    let base: Option<str> = if parent.exit_code == 0 { .Some(parent.text().trim()) } else { .None }
+    let range = if base is .Some(sha) { "$sha..HEAD" } else { "HEAD" }
+    let merges = run_git(mut g, repo, ["rev-list", "--merges", "-n", "1", range, "--"], DEFAULT_TIMEOUT)?
+    if !merges.text().trim().is_empty() { fail .InvalidInput("cannot rewrite history across a merge commit") }
+    base
+}
+
+fn rebase_args(base: Option<str>) -> Vec<str> { ["rebase", "-i", if base is .Some(sha) { sha.clone() } else { "--root" }] }
+
+/// Rebases with `message` as the squashed or reworded commit's message, leaving the message saved
+/// when a conflict pauses the rebase so `continue_operation` can still apply it.
+fn rebase_with_message(mut g: Session, repo: str, base: Option<str>, scripts: EditorScripts, sequence: str, message: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let pending = pending_message_path(mut g, repo)?
+    let editor = scripts.message_editor(pending)?
+    std.sys.write_text(pending, message) catch { e => fail .Io(io_text(e)) }
+    run_stdin_or_conflict(mut g, repo, rebase_args(base), .None, ["GIT_SEQUENCE_EDITOR=$sequence", "GIT_EDITOR=$editor"]) catch { e => {
+        if !(e is .Conflict { .. }) { clear_pending_message(mut g, repo) }
+        fail e.clone()
+    } }
+    clear_pending_message(mut g, repo)
+}
+
+/// The editor that applies the message a paused squash or reword saved, when there is one.
+fn pending_message_editor(mut g: Session, repo: str, scripts: EditorScripts) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = pending_message_path(mut g, repo)?
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) && stat.kind == .File { return .Some(scripts.message_editor(path)?) }
+    .None
+}
+
+/// Forgets the message a paused squash or reword saved.
+fn clear_pending_message(mut g: Session, repo: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Ok(path) = try pending_message_path(mut g, repo) else { return }
+    std.sys.Fs.remove(path) catch {
+        e => if e.kind != .NotFound { g.record_external(std.path.file_name(repo) ?? "", "remove $PENDING_MESSAGE_FILE", 1, 0, "", io_text(e)) }
+    }
+}
+
+fn pending_message_path(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let git_dir = resolve_git_dir(mut g, repo)?
+    let dir = std.sys.Fs.resolve(git_dir) catch { e => fail .Io(io_text(e)) }
+    std.path.join(dir, PENDING_MESSAGE_FILE)
+}
+
+/// A private temporary folder for the scripts git runs as its editors.
+linear struct EditorScripts { dir: str }
+
+fn EditorScripts.open() -> EditorScripts needs { std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let root = std.sys.Fs.resolve(std.sys.temp_dir()) catch { e => fail .Io(io_text(e)) }
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let (pid, nonce) = std.sys.Fs.temp_seed("graft")
+        let dir = std.path.join(root, "graft-$pid-${std.sys.Clock.wall().ns}-$nonce")
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if e.kind == .Exists { continue } else { fail .Io(io_text(e)) } }
+        return EditorScripts { dir }
+    }
+    fail .Io("could not create a temporary folder")
+}
+
+fn EditorScripts.close(move s: EditorScripts) needs { std.sys.Fs } {
+    let EditorScripts { dir } = move s
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+/// The editor command that rewrites a rebase todo list with the awk `program`, given `vars`
+/// (`NAME=VALUE`).
+fn EditorScripts.todo_editor(s: EditorScripts, vars: Vec<str>, program: str) -> str needs { std.sys.Fs } fails { Error } {
+    let flags = ""
+    for v in vars { flags.push(" -v ${sh_quote(v)}") }
+    s.write("sequence-editor.sh", """
+        set -e
+        awk$flags ${sh_quote(program)} "$$1" > "$$1.graft"
+        mv "$$1.graft" "$$1"
+
+        """)?
+}
+
+/// The editor command that replaces a commit message with the one saved at `message_path`.
+fn EditorScripts.message_editor(s: EditorScripts, message_path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let done = std.path.join(std.path.parent(message_path) ?? ".", "rebase-merge/done")
+    s.write("message-editor.sh", "set -e\nmsg=${sh_quote(message_path)}\ndone_file=${sh_quote(done)}\n$MESSAGE_EDITOR")?
+}
+
+/// Writes a script and returns the shell command that runs it.
+fn EditorScripts.write(s: EditorScripts, name: str, text: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(s.dir, name)
+    std.sys.write_text(path, text) catch { e => fail .Io(io_text(e)) }
+    "/bin/sh ${sh_quote(path)}"
+}
+
+fn sh_quote(value: str) -> str { "'${value.replace("'", "'\\''")}'" }

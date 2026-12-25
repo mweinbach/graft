@@ -1,0 +1,85 @@
+/// Puts changes aside for the branch they were made on, and brings them back.
+namespace graft.git
+
+/// Every stash, newest first, without its files; `load_stash_files` reads those when needed.
+pub fn list_stashes(mut g: Session, repo: str) -> Vec<StashEntry> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git(mut g, repo, ["stash", "list", "--format=%gd%x1f%at%x1f%gs"], DEFAULT_TIMEOUT)?
+    let stashes: Vec<StashEntry> = []
+    let lines = output.text().lines()
+    for position in 0..lines.len() {
+        let fields = lines[position].splitn("\u{1f}", 3)
+        if fields.len() < 3 { continue }
+        let timestamp = parse_epoch(fields[1]) ?? { fail .InvalidInput("invalid stash timestamp: ${fields[1]}") }
+        let (branch_name, message) = parse_stash_subject(fields[2])
+        stashes.push(StashEntry { index: stash_index(fields[0]) ?? position, ref_name: fields[0].clone(), branch_name, message, timestamp })
+    }
+    stashes
+}
+
+/// The number in `stash@{N}`.
+fn stash_index(stash_ref: str) -> Option<u64> {
+    let rest = stash_ref.strip_prefix("stash@{") catch { NotFound { .. } => return .None }
+    let digits = rest.strip_suffix("}") catch { NotFound { .. } => return .None }
+    if (digits.is_empty() || (digits.skip_bytes(0) { b => std.text.is_ascii_digit(b) }) < digits.len()) { return .None }
+    .Some(std.num.parse_u64(digits) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}
+
+/// The branch a stash belongs to and its message. Graft names the branch in a marker and gives no
+/// message; git's own wording is `On main: text` or `WIP on main: text`.
+fn parse_stash_subject(text: str) -> (str, str) {
+    let subject = text.trim()
+    let rest = subject.strip_prefix("WIP on ") ?? (subject.strip_prefix("On ") ?? "")
+    if find_at(rest, ": ", 0) is .Some(at) {
+        let message = rest[at + 2..].clone()
+        if marked_branch(message) is .Some(branch) { return (branch.clone(), "") }
+        return (rest[..at].clone(), message)
+    }
+    if marked_branch(subject) is .Some(branch) { return (branch.clone(), "") }
+    ("", subject)
+}
+
+fn marked_branch(message: str) -> Option<str> {
+    let text = message.trim()
+    let marked = text.strip_prefix("!!Graft<") ?? (text.strip_prefix("!!GitRune<") ?? "")
+    let branch = marked.strip_suffix(">") catch { NotFound { .. } => return .None }
+    if branch.is_empty() { .None } else { .Some(branch) }
+}
+
+/// The files changed in the stash `stash@{N}`.
+pub fn load_stash_files(mut g: Session, repo: str, stash_ref: str) -> Vec<FileChange> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    if stash_index(stash_ref) is .None { fail .InvalidInput("invalid stash ref: $stash_ref") }
+    let output = run_git(mut g, repo, ["stash", "show", "--name-status", "-u", "-z", stash_ref.clone()], DEFAULT_TIMEOUT)?
+    let fields = output.text().split("\0")
+    let files: Vec<FileChange> = []
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let code: view str = fields[i]
+        i += 1
+        if code.is_empty() { continue }
+        let old_path: Option<str> = .None
+        if code.starts_with("R") || code.starts_with("C") {
+            old_path = .Some(fields[i].clone())
+            i += 1
+            if i >= fields.len() { break }
+        }
+        files.push(FileChange { path: fields[i].clone(), old_path, status: if code.starts_with("U") { .Conflicted } else { change_kind(code.byte(0)) } })
+        i += 1
+    }
+    files
+}
+
+/// Stashes every change, untracked files included, marked as belonging to `branch_name`.
+pub fn stash_all_changes(mut g: Session, repo: str, branch_name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let status = run_git(mut g, repo, ["status", "--porcelain", "--untracked-files=normal"], DEFAULT_TIMEOUT)?
+    if status.text().trim().is_empty() { return }
+    let _ = run_git(mut g, repo, ["stash", "push", "-u", "-m", "!!Graft<$branch_name>"], DEFAULT_TIMEOUT)?
+}
+
+/// Applies a stash, and drops it afterwards when `drop_after` is set.
+pub fn restore_stash(mut g: Session, repo: str, index: u64, drop_after: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    run_or_conflict(mut g, repo, ["stash", if drop_after { "pop" } else { "apply" }, "stash@{$index}"])?
+}
+
+pub fn drop_stash(mut g: Session, repo: str, index: u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let _ = run_git(mut g, repo, ["stash", "drop", "stash@{$index}"], DEFAULT_TIMEOUT)?
+}

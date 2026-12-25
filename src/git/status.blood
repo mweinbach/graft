@@ -1,0 +1,232 @@
+/// The working tree's status, and whichever merge, rebase or other operation is under way.
+namespace graft.git
+
+/// How much of a conflicted file is scanned for `<<<<<<<` markers.
+const MAX_CONFLICT_SCAN_BYTES: u64 = 2097152
+
+/// Reads the branch, changed files, conflicts, operation state and stashes of `repo`.
+pub fn read_status(mut g: Session, repo: str) -> WorkingTreeStatus needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let output = run_git(mut g, repo, ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], DEFAULT_TIMEOUT)?
+    let status = parse_porcelain_v2_z(output.stdout, repo)
+    let conflicts: Vec<ConflictFile> = []
+    for file in mut status.files {
+        if file.status != .Conflicted { continue }
+        file.conflict_markers = count_conflict_markers(repo, file.path)
+        conflicts.push(ConflictFile {
+            path: file.path.clone()
+            conflict_markers: file.conflict_markers
+            our_status: status_text(file.staged_status)
+            their_status: status_text(file.unstaged_status)
+        })
+    }
+    status.operation = detect_operation_state(mut g, repo, move conflicts)
+    status.stashes = list_stashes(mut g, repo) ?? []
+    if status.current_branch is .Some(branch) {
+        status.has_stash_for_branch = status.stashes.find_index({ stash => stash.branch_name == branch }) is .Some(_)
+    }
+    status
+}
+
+/// Reads the output of `git status --porcelain=v2 -z --branch --untracked-files=all`.
+pub fn parse_porcelain_v2_z(bytes: [u8], repo: str) -> WorkingTreeStatus {
+    let status = WorkingTreeStatus { repo_path: repo.clone() }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), 0)
+        let start = at
+        at = end + 1
+        if end < start + 2 || bytes[start + 1] != ' ' { continue }
+        let from = start + 2
+        match bytes[start] {
+            '#' => status.apply_header(std.text.from_utf8_lossy(bytes[from..end]))
+            '1' => status.add_entry(bytes[from..end], 7, .None, .None)
+            '2' => {
+                // The original path follows as its own record.
+                let old_path: Option<str> = .None
+                if at < bytes.len() {
+                    let old_end = std.bytes.find_byte(bytes, at, bytes.len(), 0)
+                    old_path = .Some(std.text.from_utf8_lossy(bytes[at..old_end]))
+                    at = old_end + 1
+                }
+                status.add_entry(bytes[from..end], 8, move old_path, .None)
+            }
+            'u' => status.add_entry(bytes[from..end], 9, .None, .Some(.Conflicted))
+            '?' => status.files.push(FileChange { path: std.text.from_utf8_lossy(bytes[from..end]), status: .Untracked })
+            _ => {}
+        }
+    }
+    status.files.sort_by { a, b => a.path.cmp(b.path) }
+    status
+}
+
+fn WorkingTreeStatus.apply_header(mut s: WorkingTreeStatus, header: str) {
+    let space = find_at(header, " ", 0) ?? header.len()
+    if space == header.len() { return }
+    let value = header[space + 1..header.len()].clone()
+    match header[0..space] {
+        "branch.oid" => if value == "(initial)" { s.is_unborn = true } else { s.head_sha = .Some(value) }
+        "branch.head" => if value == "(detached)" { s.is_detached = true } else { s.current_branch = .Some(value) }
+        "branch.upstream" => s.upstream = .Some(value)
+        "branch.ab" => {
+            for part in value.split(" ") {
+                if part.starts_with("+") { s.ahead_behind.ahead = parse_u32(part[1..part.len()]) ?? 0 }
+                if part.starts_with("-") { s.ahead_behind.behind = parse_u32(part[1..part.len()]) ?? 0 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds a tracked file's entry, `<XY> <sub> …<path>`, whose path comes after `skip` spaces.
+fn WorkingTreeStatus.add_entry(mut s: WorkingTreeStatus, entry: [u8], skip: u64, move old_path: Option<str>, kind: Option<FileStatusKind>) {
+    let at: u64 = 0
+    let sub: u64 = 0
+    for i in 0..skip {
+        let space = std.bytes.find_byte(entry, at, entry.len(), ' ')
+        if space == entry.len() { return }
+        at = space + 1
+        if i == 0 { sub = at }
+    }
+    let staged = status_byte(entry[0])
+    let unstaged = status_byte(entry[1])
+    s.files.push(FileChange {
+        path: std.text.from_utf8_lossy(entry[at..entry.len()])
+        old_path
+        status: kind ?? change_kind(staged ?? unstaged ?? 'M')
+        staged_status: staged
+        unstaged_status: unstaged
+        is_submodule: entry[sub] == 'S'
+    })
+}
+
+fn status_byte(b: u8) -> Option<u8> { if b == '.' { .None } else { .Some(b) } }
+
+fn status_text(b: Option<u8>) -> str { if b is .Some(c) { std.text.from_utf8_lossy([c]) } else { "" } }
+
+/// The kind of change git's one-letter status stands for.
+fn change_kind(letter: u8) -> FileStatusKind {
+    match letter {
+        'A' => .New
+        'D' => .Deleted
+        'R' => .Renamed
+        'C' => .Copied
+        _ => .Modified
+    }
+}
+
+/// `text` as a whole number, unless it isn't one or is too large.
+fn parse_u32(text: str) -> Option<u32> {
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if value > std.u32.MAX.to_u64() { return .None }
+    .Some(value.to_u32())
+}
+
+/// The merge, rebase, cherry-pick, revert or bisect that `.git` says is under way.
+pub fn detect_operation_state(mut g: Session, repo: str, move conflicts: Vec<ConflictFile>) -> RepoOperationState needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let .Ok(git_dir) = try resolve_git_dir(mut g, repo) else { return .None }
+    for name in ["rebase-merge", "rebase-apply"] {
+        let dir = std.path.join(git_dir, name)
+        if !path_exists(dir) { continue }
+        let onto = read_trimmed(dir, "head-name") ?? read_trimmed(dir, "onto") ?? ""
+        return .Rebasing {
+            onto_branch: if onto.is_empty() { .None } else { .Some(onto.strip_prefix("refs/heads/") ?? onto.clone()) }
+            current_step: read_rebase_step(dir, "msgnum", "next")
+            total_steps: read_rebase_step(dir, "end", "last")
+            conflicts
+        }
+    }
+    if path_exists(std.path.join(git_dir, "MERGE_HEAD")) {
+        return .Merging { source_branch: merge_source_branch(read_trimmed(git_dir, "MERGE_MSG") ?? ""), conflicts }
+    }
+    if path_exists(std.path.join(git_dir, "CHERRY_PICK_HEAD")) {
+        return .CherryPicking { commits_remaining: std.num.max(pending_picks(git_dir), 1), conflicts }
+    }
+    if path_exists(std.path.join(git_dir, "REVERT_HEAD")) { return .Reverting { conflicts } }
+    if path_exists(std.path.join(git_dir, "BISECT_LOG")) { return .Bisecting }
+    .None
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn read_trimmed(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(std.path.join(dir, name))
+    let .Some(text) = text else { return .None }
+    .Some(text.trim())
+}
+
+/// A rebase counter, kept in `name` or in `other` depending on how git is rebasing.
+fn read_rebase_step(dir: str, name: str, other: str) -> u32 needs { std.sys.Fs } {
+    parse_u32(read_trimmed(dir, name) ?? read_trimmed(dir, other) ?? "") ?? 0
+}
+
+/// The name quoted on the first line of a merge message, as in `Merge branch 'feature'`.
+fn merge_source_branch(message: str) -> Option<str> {
+    let line_end = find_at(message, "\n", 0) ?? message.len()
+    let open = find_at(message, "'", 0)?
+    let close = find_at(message, "'", open + 1)?
+    if close > line_end { return .None }
+    .Some(message[open + 1..close].clone())
+}
+
+/// The picks git still has queued, the one in progress included.
+fn pending_picks(git_dir: str) -> u32 needs { std.sys.Fs } {
+    let todo = read_trimmed(git_dir, "sequencer/todo") ?? ""
+    let count: u32 = 0
+    for line in todo.lines() { if line.starts_with("pick ") { count += 1 } }
+    count
+}
+
+/// The number of `<<<<<<<` lines in a conflicted file; 0 when `rel_path` isn't a regular file inside `repo`.
+pub fn count_conflict_markers(repo: str, rel_path: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(path) = try resolve_conflict_file(repo, rel_path) else { return 0 }
+    let .Ok(head) = try read_head(path, MAX_CONFLICT_SCAN_BYTES) else { return 0 }
+    let bytes = head.view_of()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at..bytes.len()].starts_with(b"<<<<<<<") { count += 1 }
+        at = std.bytes.find_byte(bytes, at, bytes.len(), '\n') + 1
+    }
+    count
+}
+
+/// The real path of the regular file `rel_path`, refusing a symlink or anything that leads out of `repo`.
+fn resolve_conflict_file(repo: str, rel_path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let clean = validate_relative_path(rel_path) catch { _ => fail .InvalidInput("invalid conflict file path: $rel_path") }
+    let full = std.path.join(repo, clean)
+    let stat = std.sys.Fs.stat(full) catch { e => fail .Io(io_text(e)) }
+    if stat.kind != .File { fail .InvalidInput("conflict file path must be a regular file: $rel_path") }
+    let root = std.sys.Fs.resolve(repo) catch { e => fail .Io(io_text(e)) }
+    let path = std.sys.Fs.resolve(full) catch { e => fail .Io(io_text(e)) }
+    if !std.path.is_under_in(.Posix, path, root) { fail .InvalidInput("conflict file path escapes repository: $rel_path") }
+    path
+}
+
+/// Up to `limit` bytes from the start of the file at `path`.
+fn read_head(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, limit, mut out)?
+    out
+}
+
+/// `rel_path` without its `.` parts, refusing an absolute path or one with `..`.
+pub fn validate_relative_path(rel_path: str) -> str fails { Error } {
+    if rel_path.is_empty() { fail .InvalidInput("path cannot be empty") }
+    let parts: Vec<str> = []
+    if !rel_path.starts_with("/") {
+        for part in rel_path.split("/") {
+            if part == ".." {
+                parts.clear()
+                break
+            }
+            if !part.is_empty() && part != "." { parts.push(part.clone()) }
+        }
+    }
+    if parts.is_empty() { fail .InvalidInput("invalid repository path: $rel_path") }
+    std.text.join(parts, "/")
+}

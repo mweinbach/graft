@@ -1,0 +1,137 @@
+/// The messages the window sends: the shared ones here, and one nested enum per view module.
+namespace graft
+
+/// Every single-line field, by the `AppState` field it edits.
+@derive(Copy, Eq, Hash, Show)
+pub enum FieldId {
+    CommitSummary
+    CoAuthors
+    ChangesFilter
+    HistoryFilter
+    RepoFilter
+    BranchFilter
+    WorktreeFilter
+    CloneFilter
+    Modal1
+    Modal2
+    Modal3
+    DiffSearch
+    PrFilter
+    MergeFilter
+    PaletteQuery
+    RemoteName
+    RemoteUrl
+    ModelFilter
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AreaId {
+    CommitDescription
+    ModalText
+}
+
+/// Work only the host can do. `update` queues it in `AppState.effects`; the main loop runs it.
+pub enum Effect {
+    Copy(str)
+    /// Ask for the clipboard; its text goes into the area `id`.
+    Paste(AreaId)
+    OpenUrl(str)
+    OpenInEditor { editor: graft.git.ExternalEditor, shell: Option<graft.git.ExternalShell>, target: str }
+    OpenInShell { shell: graft.git.ExternalShell, target: str }
+    /// Show a file in the Finder.
+    Reveal(str)
+    /// Write `AppState.store` to disk.
+    SaveStore
+    /// Pick a folder into a field; the dialog starts at `start`.
+    ChooseFolder { field: FieldId, start: str }
+    /// Put a free name for `path` in the field when a folder already has it.
+    FreeFolder { field: FieldId, path: str }
+}
+
+/// Everything the menu bar, the shortcuts and the command palette can run.
+@derive(Copy, Eq, Show)
+pub enum AppCommand {
+    About
+    Preferences
+    NewRepository
+    AddLocalRepository
+    CloneRepository
+    ShowChanges
+    ShowHistory
+    ShowRepositoryList
+    ShowBranchesList
+    ShowWorktreesList
+    FilterChangedFiles
+    Push
+    Pull
+    Fetch
+    OpenInEditor
+    OpenInTerminal
+    ViewOnGitHub
+    NewWorktree
+    RepositorySettings
+    NewBranch
+    MergeIntoCurrentBranch
+    CreatePullRequest
+    GenerateCommitMessage
+    StashAllChanges
+    DiscardAllChanges
+    CommandPalette
+    ToggleSplitDiff
+    ToggleAllBranches
+    OpenReflog
+    OpenCommandLog
+    RefreshRepository
+    PruneWorktrees
+    KeyboardShortcuts
+}
+
+pub enum Msg {
+    /// The worker, the file watcher or the menu bar has something for the UI.
+    Wake
+    Tick
+    SystemDark(bool)
+    Quit
+    Field { id: FieldId, change: ui.FieldChange }
+    Area { id: AreaId, change: graft.kit.AreaChange }
+    Act(ContextMenuAction)
+    OpenMenu(ContextMenuState)
+    OpenDialog(Dialog)
+    Run(AppCommand)
+    /// Send one worker request without tracking it further.
+    Send(BgCommand)
+    ClearCommandLogs
+    CopyText { text: str, toast: str }
+    OpenUrl(str)
+    ChooseFolder { field: FieldId, start: str }
+    /// Escape: close the topmost menu, dialog or foldout.
+    Close
+    CloseMenu
+    CloseDialog
+    CloseFoldout
+    CloseBanner
+    CloseToast(u64)
+    SetTab(SidebarTab)
+    ToggleFoldout(Foldout)
+    /// Window keys that are not commands.
+    Arrow { down: bool }
+    CommitKey
+    UndoKey
+    FindInDiff
+    JumpHunk { down: bool }
+    ResizeSidebar(f32)
+    ResizeCommitFiles(f32)
+    ResizeDone
+    Shell(graft.shell.Msg)
+    Toolbar(graft.toolbar.Msg)
+    Foldouts(graft.foldouts.Msg)
+    Changes(graft.changes.Msg)
+    History(graft.history.Msg)
+    Diff(graft.diff_view.Msg)
+    Palette(graft.palette.Msg)
+    RepoDialog(graft.dialogs.repo.Msg)
+    Settings(graft.dialogs.settings.Msg)
+    BranchDialog(graft.dialogs.branch.Msg)
+    ExtraDialog(graft.dialogs.extras.Msg)
+    InfoDialog(graft.dialogs.info.Msg)
+}

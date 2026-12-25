@@ -1,0 +1,187 @@
+namespace graft.git
+
+test "a model reference is split at its first slash and last hash" {
+    let fast = ModelRef { provider_id: "opencode", id: "deepseek-v4.1-flash-ultra-fast", variant: .Some("low") }
+    assert parse_model_ref("opencode/deepseek-v4.1-flash-ultra-fast#low") == .Some(fast.clone())
+    assert parse_model_ref(DEFAULT_OPENCODE_MODEL) == .Some(fast)
+    let routed = "accounts/fireworks/routers/deepseek-flash-latest"
+    assert parse_model_ref("console-fireworks-ai/$routed#low") == .Some(ModelRef { provider_id: "console-fireworks-ai", id: routed.clone(), variant: .Some("low") })
+    assert parse_model_ref("console-fireworks-ai/$routed") == .Some(ModelRef { provider_id: "console-fireworks-ai", id: routed })
+    assert parse_model_ref(" opencode / gpt-5 # ") == .Some(ModelRef { provider_id: "opencode", id: "gpt-5" })
+    for bad in ["deepseek-only", "/model-id", "opencode/", "opencode/#low", ""] { assert parse_model_ref(bad) is .None }
+    assert format_model_ref("opencode", "deepseek-v4.1-flash-ultra-fast", .Some("low")) == "opencode/deepseek-v4.1-flash-ultra-fast#low"
+    assert format_model_ref("opencode", "gpt-5", .None) == "opencode/gpt-5"
+    assert AppPrefs {}.opencode_model == DEFAULT_OPENCODE_MODEL
+}
+
+test "a commit message is read out of whatever the model wraps it in" {
+    let cases: Vec<(str, str, str)> = [
+        ("Add model picker in settings.", "Add model picker in settings", "")
+        ("Refine diff truncation\n\n- Cut on UTF-8 char boundaries\n- Omit lockfile contents\n", "Refine diff truncation", "- Cut on UTF-8 char boundaries\n- Omit lockfile contents")
+        ("```\nFix crash on empty diff.\n\nGuard against zero hunks.\n```", "Fix crash on empty diff", "Guard against zero hunks.")
+        ("```text\r\nFix\r\n\r\nWhy\r\n```", "Fix", "Why")
+        ("Summary: \"Handle rename patches.\"\n\nDescription: Pass both old and new paths.", "Handle rename patches", "Pass both old and new paths.")
+        ("`COMMIT MESSAGE: Tidy up...`\n\nBody:only text", "Tidy up", "Body:only text")
+        ("İ: fix bug\n\nBody", "İ: fix bug", "Body")
+        ("ßummary: test", "ßummary: test", "")
+        ("Title\n\nİdescription: body", "Title", "İdescription: body")
+        ("Title\n\n日本語 body", "Title", "日本語 body")
+    ]
+    for (raw, summary, description) in cases { assert parse_commit_message(raw)? == GeneratedCommitMessage { summary: summary.clone(), description: description.clone() } }
+    for empty in ["   \n\n  ", "Summary: \"\"", "```\n```", "..."] { assert (try parse_commit_message(empty)) is .Err(Error.InvalidInput("Generated commit message was empty.")) }
+}
+
+test "the model list keeps enabled chat models once and puts OpenCode's own first" {
+    let models = parse_models_json("{\"location\": {}, \"data\": [
+        {\"id\": \"zeta\", \"providerID\": \"anthropic\", \"type\": \"chat\", \"name\": \"Zeta\", \"enabled\": true},
+        {\"id\": \"deepseek-chat\", \"providerID\": \"anthropic\", \"type\": \"chat\", \"name\": \"DeepSeek Chat\", \"enabled\": true},
+        {\"id\": \"img-1\", \"providerID\": \"opencode\", \"type\": \"image\", \"name\": \"Image Model\", \"enabled\": true},
+        {\"id\": \"off-1\", \"providerID\": \"opencode\", \"type\": \"chat\", \"name\": \"Disabled\", \"enabled\": false},
+        {\"id\": \"alpha\", \"providerID\": \"opencode\", \"type\": \"chat\", \"name\": \"Alpha\", \"enabled\": true},
+        {\"id\": \"deepseek-v4.1-flash-free\", \"providerID\": \"opencode\", \"type\": \"chat\", \"name\": \"DeepSeek V4.1 Flash Free\", \"enabled\": true},
+        {\"id\": \"deepseek-v4.1-flash-ultra-fast\", \"providerID\": \"opencode\", \"type\": \"chat\", \"name\": \"DeepSeek V4.1 Flash Ultra Fast\", \"enabled\": true, \"variants\": [{\"id\": \"low\"}, {\"id\": \"high\"}, {\"id\": \"low\"}]},
+        {\"id\": \"deepseek-v4.1-flash-ultra-fast\", \"providerID\": \"opencode\", \"type\": \"chat\", \"name\": \"Duplicate\", \"enabled\": true},
+        {\"id\": \"go-other\", \"providerID\": \"opencode-go\", \"type\": \"chat\", \"name\": \"Go Other\", \"enabled\": true},
+        {\"id\": \"go-deepseek\", \"providerID\": \"opencode-go\", \"type\": \"chat\", \"name\": \"Go DeepSeek\", \"enabled\": true},
+        {\"id\": \"bare\", \"providerID\": \"Zoo\"}
+    ]}")?
+    assert models.map({ m => m.key() }) == [
+        "opencode/deepseek-v4.1-flash-ultra-fast"
+        "opencode/deepseek-v4.1-flash-free"
+        "opencode/alpha"
+        "opencode-go/go-deepseek"
+        "opencode-go/go-other"
+        "anthropic/deepseek-chat"
+        "anthropic/zeta"
+        "Zoo/bare"
+    ]
+    assert models[0].variants == ["low", "high"] && models[7].name == "bare"
+    assert parse_models_json("{}")?.is_empty()
+    assert (try parse_models_json("[")) is .Err(Error.Json(_))
+}
+
+test "lockfiles are known by name in any folder and letter case" {
+    for path in ["apps/graft/Cargo.lock", "pnpm-lock.yaml", "web/package-lock.json", "go.sum", "CARGO.LOCK", "sub/cargo.lock", "win\\CARGO.LOCK"] { assert is_lockfile(path) }
+    for path in ["src/main.rs", "Cargo.toml", "cargo.lock/x", ""] { assert !is_lockfile(path) }
+}
+
+test "only addresses on this machine are trusted from OpenCode's state file" {
+    for url in ["http://127.0.0.1:4096", "HTTPS://LocalHost/", "http://[::1]:80/x", "http://[::1]", "http://user@localhost:1?q"] { assert is_loopback_http_url(url) }
+    for url in ["", "localhost:4096", "http://example.com", "http://127.0.0.1:", "http://127.0.0.1:x", "http://localhost@evil.example", "http://localhost.evil.example", "http://[::1", "http://[::1]x", "http://127.0.0.1\n", "http://local host", "ftp://localhost"] { assert !is_loopback_http_url(url) }
+}
+
+test "the prompt holds the rules, the branch, recent commits and the diff" {
+    let prompt = commit_prompt(" main ", ["one", "two"], "Files:\n- M a (+1 -0)\n")
+    assert prompt == "Write a git commit message for the changes below. Output ONLY the raw commit message with no markdown fences, no commentary, no \"Summary:\" prefix, and no wrapping quotes.\nRules:\n- Line 1: concise imperative summary, ideally <= 50 characters, max 72 characters, no trailing period.\n- Optional blank line followed by a short body (1-3 concise bullets or sentences explaining why and key changes); omit the body for trivial changes.\n- Match the style of recent commits if consistent (e.g. conventional commits if used).\n- Base the message strictly on the supplied diff; do not mention files not shown.\n\nBranch: main\n\nRecent commits:\n- one\n- two\n\nFiles:\n- M a (+1 -0)\n"
+    assert commit_prompt(" ", [], "x").ends_with("not shown.\n\nx")
+}
+
+fn unstaged(path: str, status: FileStatusKind) -> FileChange { FileChange { path: path.clone(), status, additions: 1 } }
+
+test "only selected files reach the prompt, cut to size on a character" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("prompt")?
+        defer TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        r.write("a.txt", "one\nzwei é\n")?
+        r.write("Cargo.lock", "secret-lock\n")?
+        r.write("skipped.txt", "secret-skipped\n")?
+        r.write("b.txt", "bee\n")?
+        let files: Vec<FileChange> = [
+            unstaged("a.txt", .Modified)
+            unstaged("Cargo.lock", .Untracked)
+            FileChange { selection: .None, ..unstaged("skipped.txt", .Untracked) }
+            unstaged("b.txt", .Untracked)
+        ]
+        let g = Session {}
+        let all = selected_diff(mut g, r.path, files, 24000)
+        assert all.starts_with("Files:\n- M a.txt (+1 -0)\n") && all.contains("Cargo.lock (+1 -0) (lockfile diff omitted)\n")
+        assert all.contains("\nDiff:\n") && all.contains("+zwei é\n") && all.contains("+bee\n")
+        assert !all.contains("secret") && !all.contains("truncated")
+
+        let accent = all.find("é")? - (all.find("\nDiff:\n")? + 7)
+        let cut = selected_diff(mut g, r.path, files, accent + 1)
+        assert cut.ends_with("+zwei \n... (diff truncated; 1 more file(s) omitted)")
+        assert recent_subjects(mut g, r.path) == ["first"]
+    }
+}
+
+test "a commit message is asked of the configured service, and only the call is logged" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("generate")?
+        defer TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        r.write("a.txt", "one\ntwo\n")?
+        let files: Vec<FileChange> = [unstaged("a.txt", .Modified)]
+        let g = Session {}
+        let prompt = commit_prompt("main", ["first"], selected_diff(mut g, r.path, files, MAX_PROMPT_DIFF_BYTES))
+        let sent = std.json.encode(GenerateJson { prompt, model: GenerateModelJson { provider_id: "opencode", id: "gpt-5", variant: .None } })
+        assert sent.ends_with("\"model\":{\"providerID\":\"opencode\",\"id\":\"gpt-5\"}}")
+
+        let login = "Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("opencode:pass"), .Standard)}"
+        let info = Route { call: "GET http://oc.test/api/info", headers: [login.clone()], body: "{}" }
+        let generate = Route { call: "POST http://oc.test/api/experimental/generate/text", headers: [login, "x-opencode-directory: ${r.path}"], json: sent, body: "{\"data\": {\"text\": \"Add two.\\n\\nBecause.\"}}" }
+        let settings = std.sys.EnvPatch.new().set("OPENCODE_SERVER", " http://oc.test/ ")?.set("OPENCODE_SERVER_PASSWORD", "")?.set("OPENCODE_TOKEN", "pass")?
+        provide { std.sys.Env.Overlay(settings.clone()), Http.Canned([info.clone(), generate.clone()]) } {
+            let _ = g.take_logs()
+            assert generate_commit_message(mut g, r.path, files, "main", "opencode/gpt-5")? == GeneratedCommitMessage { summary: "Add two", description: "Because." }
+            let logs = g.take_logs()
+            let call = logs.pop()?
+            assert call.command == "opencode POST /api/experimental/generate/text (opencode/gpt-5)" && call.exit_code == 200
+            assert call.stdout_preview == "" && call.stderr == ""
+            assert (try generate_commit_message(mut g, r.path, [], "main", "opencode/gpt-5")) is .Err(Error.InvalidInput(_))
+        }
+        provide { std.sys.Env.Overlay(settings.clone()), Http.Canned([info.clone(), Route { status: 429, body: "{\"error\": {\"message\": \"Slow down\"}}", ..generate.clone() }]) } {
+            assert (try generate_commit_message(mut g, r.path, files, "main", "opencode/gpt-5")) is .Err(Error.OpenCode("HTTP 429: Slow down"))
+            assert g.logs.pop()?.stderr == "Slow down"
+        }
+        provide { std.sys.Env.Overlay(settings.clone()), Http.Canned([info.clone(), Route { body: "{\"data\": 1}", ..generate }]) } {
+            let .Err(e) = try generate_commit_message(mut g, r.path, files, "main", "opencode/gpt-5") else { fail Error.OpenCode("it worked") }
+            assert e.message().contains("Unexpected OpenCode response format")
+        }
+        provide { std.sys.Env.Overlay(settings), Http.Canned([]) } {
+            assert (try list_models(.None)) is .Err(Error.OpenCode("Could not reach OpenCode service at http://oc.test (from OPENCODE_SERVER). Verify it is running."))
+        }
+    }
+}
+
+test "the running service is found through the state file it wrote" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("graft-opencode-")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.path()
+        let settings = std.sys.EnvPatch.new().unset_all(["OPENCODE_SERVER", "XDG_CONFIG_HOME"]).set("HOME", path)?.set("XDG_STATE_HOME", "$path/state")?
+        for dir in ["state", ".config"] { std.sys.Fs.make_dir_all("$path/$dir/opencode")? }
+        provide { std.sys.Env.Overlay(settings) } {
+            assert discover_opencode().url == OPENCODE_URL && discover_opencode().password is .None
+            std.sys.write_text("$path/.config/opencode/service.json", "{\"password\": \" conf \"}")?
+            std.sys.write_text("$path/state/opencode/service.json", "{\"url\": \"http://127.0.0.1:5000/\", \"pid\": 3}")?
+            assert discover_opencode().url == "http://127.0.0.1:5000" && discover_opencode().password == .Some("conf")
+            std.sys.write_text("$path/state/opencode/service.json", "{\"url\": \"http://localhost:5000\", \"password\": \"own\"}")?
+            assert discover_opencode().password == .Some("own")
+            std.sys.write_text("$path/state/opencode/service.json", "{\"url\": \"http://evil.example\", \"password\": \"own\"}")?
+            assert discover_opencode().url == OPENCODE_URL && discover_opencode().password == .Some("conf")
+
+            let models = "{\"data\": [{\"id\": \"m\", \"providerID\": \"opencode\"}]}"
+            provide { Http.Canned([Route { call: "GET $OPENCODE_URL/api/info" }, Route { call: "GET $OPENCODE_URL/api/model", headers: ["x-opencode-directory: /r"], body: models }]) } {
+                assert list_models(.Some("/r"))?.map({ m => m.key() }) == ["opencode/m"]
+            }
+        }
+    }
+}
+
+test "the command line tool is started when nothing answers" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("graft-opencode-")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let path = home.path()
+        std.sys.write_text("$path/opencode", "#!/bin/sh\necho \"$$*\" > \"$${0%/*}/calls\"\nexit 3\n")?
+        let _ = run_tool(std.sys.Command { args: ["+x", "$path/opencode"], timeout_ns: 10 * SECOND_NS, ..std.sys.command("/bin/chmod") }, .None)?
+        let settings = std.sys.EnvPatch.new().unset_all(["OPENCODE_SERVER", "XDG_CONFIG_HOME", "XDG_STATE_HOME"]).set("HOME", path)?.set("PATH", "$path:/usr/bin:/bin")?
+        provide { std.sys.Env.Overlay(settings), Http.Canned([]) } {
+            let .Err(e) = try list_models(.None) else { fail Error.OpenCode("it worked") }
+            assert e.message().contains("Could not reach or auto-start the local OpenCode service (tried $path/opencode).")
+        }
+        assert std.sys.Fs.read_text("$path/calls")? == "api get /api/info\n"
+    }
+}

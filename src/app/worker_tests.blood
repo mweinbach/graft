@@ -1,0 +1,86 @@
+namespace graft
+
+/// Run every local request `s` has queued, and those the replies ask for, as the worker threads would.
+fn work_through(mut s: AppState, mut g: graft.git.Session) needs { graft.git.Forge } {
+    while !s.outbox.is_empty() {
+        let queued = std.mem.replace(mut s.outbox, [])
+        for req in move queued {
+            if lane_for(req.cmd) == .Net { continue }
+            let events: Vec<BgEvent> = []
+            answer(mut g, req.cmd) { move event => events.push(move event) }
+            for event in move events { s.apply_reply(BgReply { generation: req.generation, seq: req.seq, event: move event }) }
+        }
+    }
+}
+
+/// This process's environment with `home` as the home folder, so nothing touches the user's own settings.
+fn at_home(home: str) -> std.sys.EnvPatch fails { std.Malformed } { std.sys.EnvPatch.new().set("HOME", home)?.set("XDG_CONFIG_HOME", std.path.join(home, ".config"))? }
+
+test "a repository is opened, changed, committed and undone" {
+    provide { std.sys.Host, graft.git.Http.Live } {
+        let r = graft.git.TestRepo.open("worker")?
+        defer graft.git.TestRepo.close(move r)
+        let home = std.r#test.TempDir.with_prefix("graft-home-")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        r.commit("a.txt", "one\n", "first")?
+        r.write("a.txt", "two\n")?
+        r.write("b.txt", "new\n")?
+        provide { std.sys.Env.Overlay(at_home(home.path())?) } {
+            let g = graft.git.Session {}
+            let s = AppState { worker_up: true }
+            s.send_bg(.BootstrapApp { initial_path: .Some(r.path.clone()), explicit: true })
+            work_through(mut s, mut g)
+            assert s.has_present_repo() && s.current_branch_name() == "main"
+            assert s.commits.len() == 1 && s.commits[0].summary == "first"
+            assert s.status.files.len() == 2 && s.selected_file_count() == 2
+            assert s.active_diff is .Some(shown) && shown.path == "a.txt"
+
+            s.commit_summary.set("second")
+            s.trigger_commit()
+            assert s.commit_in_flight
+            work_through(mut s, mut g)
+            assert !s.commit_in_flight && s.status.files.is_empty()
+            assert s.commits.len() == 2 && s.commits[0].summary == "second"
+            assert r.git(["show", "--name-only", "--format=", "HEAD"])? == "a.txt\nb.txt"
+
+            s.undo_key()
+            work_through(mut s, mut g)
+            assert s.commits.len() == 1 && s.status.files.len() == 2
+            assert s.commit_summary.value == "second"
+        }
+    }
+}
+
+test "a failure reaches the user in the words of its command" {
+    provide { std.sys.Host, graft.git.Http.Live } {
+        let r = graft.git.TestRepo.open("worker-fail")?
+        defer graft.git.TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        let g = graft.git.Session {}
+        let events: Vec<BgEvent> = []
+        answer(mut g, .CreateCommit { repo_path: r.path.clone(), req: graft.git.CommitRequest { summary: "nothing", description: "", co_authors: [], amend: false, files: [] } }) { move e => events.push(move e) }
+        assert events.len() == 1
+        assert events[0] is .ActionFailed { message, push_rejected } && message.starts_with("Commit failed: ") && !push_rejected
+        events.clear()
+        answer(mut g, .SwitchBranch { repo_path: r.path.clone(), name: "no-such-branch", is_remote: false, stash_first: false }) { move e => events.push(move e) }
+        assert events.len() == 1 && events[0] is .ActionFailed { .. }
+    }
+}
+
+test "a linked worktree is watched along with its shared git folder" {
+    provide { std.sys.Host, graft.git.Http.Live } {
+        let r = graft.git.TestRepo.open("worker-watch")?
+        defer graft.git.TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        let g = graft.git.Session {}
+        assert watch_roots(mut g, r.path).git_dirs.is_empty()
+        let side = std.r#test.TempDir.with_prefix("graft-side-")?
+        defer std.r#test.TempDir.close_quiet(move side)
+        let linked = std.path.join(side.path(), "linked")
+        let _ = r.git(["worktree", "add", "-b", "side", linked.clone()])?
+        let w = watch_roots(mut g, linked)
+        assert w.git_dirs.len() == 1 && w.git_dirs[0].real == std.sys.Fs.resolve(r.file(".git"))?
+        assert !w.ignores(r.file(".git/worktrees/linked/HEAD")) && w.ignores(r.file(".git/worktrees/linked/index"))
+        assert !w.ignores(r.file(".git/refs/heads/side")) && w.ignores(r.file(".git/objects/ab"))
+    }
+}

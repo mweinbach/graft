@@ -1,0 +1,534 @@
+/// The diff pane: which diff is shown, its header, and what its controls do.
+namespace graft.diff_view
+
+pub enum Msg {
+    Scroll { x: f32, y: f32 }
+    SetMode(graft.git.DiffLayoutMode)
+    CopyPath
+    OpenInEditor
+    ToggleFind(ui.Id)
+    CloseFind
+    /// Go to the next or previous match.
+    StepMatch { down: bool }
+    ToggleOptions
+    ToggleWhitespace
+    ToggleCheckMarks
+    ExpandFile
+    ResetContext
+    ShowLarge
+    FileHistory
+    Resolve(graft.git.ConflictResolution)
+    ExpandHunks
+    CopyHunk(u64)
+    DiscardHunk(u64)
+    ToggleHunk(u64)
+    /// A press on a changed line's gutter flips it; dragging gives every line passed the same state.
+    GutterDown(u64)
+    GutterTo { from: u64, to: u64, side: Side }
+    GutterUp
+    GutterCancel
+    PickFrom { at: Caret, side: Side, clicks: u32 }
+    PickTo(Caret)
+    PickDone
+    CopyPicked
+    ShowStash(u64)
+    ShowStashFile(str)
+    DiscardStash
+    RestoreStash { drop_after: bool }
+    ScrollStashes(f32)
+    ScrollStashFiles(f32)
+    ImageMode(graft.git.ImageDiffMode)
+    ImageSwipe(f32)
+    ImageOnion(f32)
+}
+
+/// State only this view uses.
+pub struct Local {
+    layout: Layout = Layout {}
+    found: Found = Found {}
+    /// The diff `x` and `y` scroll; any other diff is at its top left.
+    place: str = ""
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The hunk last jumped to.
+    jumped: Option<u64> = .None
+    before_drag: Option<BeforeDrag> = .None
+    /// The last row a gutter drag reached.
+    drag_row: Option<u64> = .None
+    picked: Option<Picked> = .None
+    picking: bool = false
+    stashes_x: f32 = 0.0
+    stash_files_y: f32 = 0.0
+    images: Images = Images {}
+}
+
+const HEADER_H: f32 = 32.0
+const EXPAND_LINES: u32 = 20
+const WHOLE_FILE: u32 = 100_000
+const MAX_CONTEXT_ENTRIES: u64 = 128
+
+/// Draws the right side of the Changes tab: the viewed stash, a note about several files, or one file's diff.
+pub fn changes_pane(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    if s.viewing_stash {
+        stash_pane(s, t, mut v, w, h)
+    } else if s.selected_change_paths.len() > 1 {
+        several_files(s, t, mut v, h)
+    } else {
+        file_pane(s, t, mut v, .Changes, w, h)
+    }
+}
+
+/// Draws the diff of the file selected in the commit shown by the History tab.
+pub fn commit_pane(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    file_pane(s, t, mut v, .History, w, h)
+}
+
+fn source_of(s: graft.AppState) -> Source {
+    if s.active_tab == .History { .History } else if s.viewing_stash { .Stash } else { .Changes }
+}
+
+/// The file whose diff `source` shows.
+fn shown_file(s: graft.AppState, source: Source) -> Option<view graft.git.FileChange> {
+    match source {
+        .Changes => {
+            let .Some(path) = s.active_change_path else { return .None }
+            let .Some(i) = s.change_index(path) else { return .None }
+            s.status.files.get_view(i)
+        }
+        .Stash => stash_file(s)
+        .History => {
+            let .Some(path) = s.active_commit_file else { return .None }
+            let .Some(details) = s.commit_details else { return .None }
+            for i in 0..details.files.len() {
+                if details.files[i].path == path { return details.files.get_view(i) }
+            }
+            .None
+        }
+    }
+}
+
+/// The loaded diff `source` shows; none while the one for the selected file is still on its way.
+fn shown_diff(s: graft.AppState, source: Source) -> Option<view graft.git.FileDiffData> {
+    match source {
+        .Changes => {
+            if s.active_diff is .Some(d) && s.active_change_path is .Some(path) && d.path == path { .Some(d) } else { .None }
+        }
+        .Stash => {
+            if s.active_diff is .Some(d) && stash_file(s) is .Some(f) && d.path == f.path { .Some(d) } else { .None }
+        }
+        .History => {
+            if s.commit_file_diff is .Some(d) { .Some(d) } else { .None }
+        }
+    }
+}
+
+fn shown_path(s: graft.AppState) -> Option<str> {
+    let source = source_of(s)
+    if shown_diff(s, source) is .Some(d) { return .Some(d.path.clone()) }
+    if shown_file(s, source) is .Some(f) { return .Some(f.path.clone()) }
+    .None
+}
+
+fn hides_whitespace(s: graft.AppState, source: Source) -> bool {
+    if source == .History { s.store.prefs.hide_whitespace_history } else { s.store.prefs.hide_whitespace_changes }
+}
+
+/// Whether lines can be picked for the commit. Hiding whitespace turns that off, as in GitHub Desktop.
+fn selectable(s: graft.AppState, source: Source) -> bool { source == .Changes && !hides_whitespace(s, source) }
+
+fn is_text(d: graft.git.FileDiffData) -> bool { hunk_count(d) > 0 }
+
+fn file_pane(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, source: Source, w: f32, h: f32) {
+    let style = graft.kit.fill(mut v, t.diff_bg)
+    v.stack("file-diff", ui.Box { style, h: graft.kit.pt(h) }) { mut v =>
+        let file = shown_file(s, source)
+        let diff = shown_diff(s, source)
+        if file.is_none() && diff.is_none() { return }
+        v.col("parts", ui.Box { h: .Fill }) { mut v =>
+            header(s, t, mut v, file, diff, w)
+            let left = h - HEADER_H
+            if source == .Changes && file is .Some(f) && f.status == .Conflicted { left -= conflict_banner(s, t, mut v, f, w) }
+            let .Some(d) = diff else { return }
+            if !is_text(d) {
+                other_body(s, t, mut v, d, source, w, std.num.max(left, 0.0))
+                return
+            }
+            with_layout(s, mut v, d, source) { mut v, l, found, active =>
+                if s.diff_search_open { search_bar(s, t, mut v, found.rows.len(), active) }
+                let room = if s.diff_search_open { left - SEARCH_H } else { left }
+                text_body(s, t, mut v, d, l, found, active, source, w, std.num.max(room, 0.0))
+            }
+        }
+        if s.diff_options_open { options(s, t, mut v, source) }
+    }
+}
+
+fn status_badge(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, status: graft.git.FileStatusKind) {
+    let ink = t.status_color(status)
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.wash(ink, 0.14)), border_w: 1.0, border: .Some(t.wash(ink, 0.28)) })
+    v.row("status", ui.Box { style, w: graft.kit.pt(16.0), h: graft.kit.pt(16.0), align: .Center, justify: .Center }) { mut v =>
+        let st = graft.kit.ink(mut v, graft.theme.xs(), ink)
+        v.text("letter", status.short_label(), st)
+    }
+}
+
+/// `path` at most `w` points wide, cut from the front, with its file name in `name_font`.
+fn path_label(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, path: str, w: f32, name_font: ui.Font) {
+    let font = graft.theme.ui_font()
+    let name = graft.git.base_name(path)
+    let extra = v.measure_text(name, name_font) - v.measure_text(name, font)
+    let shown = graft.kit.fit_path(mut v, path, std.num.max(w - extra, 0.0), font)
+    let cut = shown.len() - graft.git.base_name(shown).len()
+    v.row(key, ui.Box { w: .Hug, h: graft.kit.pt(font.line_height) }) { mut v =>
+        if cut > 0 { graft.kit.line_w(mut v, "dir", shown[0..cut], .Hug, font, t.text_secondary) }
+        graft.kit.line_w(mut v, "name", shown[cut..shown.len()], .Hug, name_font, t.text)
+    }
+}
+
+/// The width `path_label` gives a path that fits.
+fn path_w(mut v: ui.View<graft.Msg>, path: str, name_font: ui.Font) -> f32 {
+    let name = graft.git.base_name(path)
+    v.measure_text(path[0..path.len() - name.len()], graft.theme.ui_font()) + v.measure_text(name, name_font) + 1.0
+}
+
+fn count_label(mut v: ui.View<graft.Msg>, key: str, label: str, ink: ui.Color) {
+    graft.kit.line_w(mut v, key, label, .Hug, graft.theme.sm_medium(), ink)
+}
+
+fn header(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, file: Option<view graft.git.FileChange>, diff: Option<view graft.git.FileDiffData>, w: f32) {
+    let path = ""
+    let old_path: Option<str> = .None
+    let status: graft.git.FileStatusKind = .Modified
+    let additions: u32 = 0
+    let deletions: u32 = 0
+    if file is .Some(f) {
+        path = f.path.clone()
+        old_path = f.old_path.clone()
+        status = f.status
+        additions = f.additions
+        deletions = f.deletions
+    }
+    if diff is .Some(d) {
+        path = d.path.clone()
+        if d.old_path is .Some(old) { old_path = .Some(old.clone()) }
+        status = d.status
+        additions = d.additions
+        deletions = d.deletions
+    }
+    let has_text = diff is .Some(d) && is_text(d)
+    let counts = additions > 0 || deletions > 0 || (diff is .Some(d) && (d.kind is .Text { .. } || d.kind is .LargeText { .. }))
+    let plus = "+$additions"
+    let minus = "-$deletions"
+    let small = graft.theme.sm_medium()
+    let counts_w = if counts { v.measure_text(plus, small) + v.measure_text(minus, small) + 14.0 } else { 0.0 }
+    // Edges, badge, layout switch, four 24-point buttons and the gaps between them.
+    let field = search_id(v.scope_id())
+    let room = std.num.max(w - 16.0 - 22.0 - (108.0 + 8.0) - 4.0 * 32.0 - counts_w, 0.0)
+    v.row("header", ui.Box { h: graft.kit.pt(HEADER_H - 1.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
+        v.row("title", ui.Box { h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            status_badge(mut v, t, status)
+            let name_font = graft.theme.ui_semibold()
+            if old_path is .Some(old) {
+                let medium = graft.theme.ui_medium()
+                let arrow_w = v.measure_text("→", graft.theme.ui_font()) + 12.0
+                let both = std.num.max(room - arrow_w, 0.0)
+                let old_w = path_w(mut v, old, medium)
+                let new_w = path_w(mut v, path, name_font)
+                // Both shrink in step when they do not fit.
+                let scale = std.num.min(both / (old_w + new_w), 1.0)
+                path_label(mut v, t, "old", old, old_w * scale, medium)
+                graft.kit.text(mut v, "arrow", "→", graft.theme.ui_font(), t.text_muted)
+                path_label(mut v, t, "path", path, new_w * scale, name_font)
+            } else {
+                path_label(mut v, t, "path", path, room, name_font)
+            }
+        }
+        if counts {
+            v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+                count_label(mut v, "added", plus, t.diff_add_text)
+                count_label(mut v, "removed", minus, t.diff_del_text)
+            }
+        }
+        mode_switch(s, t, mut v)
+        graft.kit.icon_button(mut v, t, "copy", graft.icons.COPY, "Copy file path", 24.0, false, .Diff(.CopyPath))
+        if has_text {
+            graft.kit.icon_button(mut v, t, "find", graft.icons.SEARCH, "Find in diff", 24.0, s.diff_search_open, .Diff(.ToggleFind(field)))
+        } else {
+            dead_icon(mut v, t, "find", graft.icons.SEARCH, "Find in diff")
+        }
+        if s.has_present_repo() && status != .Deleted {
+            graft.kit.icon_button(mut v, t, "editor", graft.icons.CODE, "Open file in editor", 24.0, false, .Diff(.OpenInEditor))
+        } else {
+            dead_icon(mut v, t, "editor", graft.icons.CODE, "Open file in editor")
+        }
+        graft.kit.icon_button(mut v, t, "options", graft.icons.GEAR, "Diff display options", 24.0, s.diff_options_open, .Diff(.ToggleOptions))
+    }
+    graft.kit.h_line(mut v, "header-line", t.border)
+}
+
+/// An icon button that does nothing now.
+fn dead_icon(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, glyph: str, label: str) {
+    let style = v.style(ui.Style { opacity: 0.5 })
+    v.row(key, ui.Box { style, w: graft.kit.pt(24.0), h: graft.kit.pt(24.0), align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", glyph, 16.0, t.text_muted)
+    }
+    v.describe(ui.DISABLED, label)
+}
+
+fn mode_switch(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let mode = s.store.prefs.diff_mode
+    graft.kit.segmented(mut v, t, "mode", .Hug) { mut v =>
+        graft.kit.segment(mut v, t, "unified", "Unified", .Hug, mode == .Unified, .Diff(.SetMode(.Unified)))
+        graft.kit.segment(mut v, t, "split", "Split", .Hug, mode == .Split, .Diff(.SetMode(.Split)))
+    }
+}
+
+/// A small button of the merge conflict banner.
+fn banner_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, hover: ui.Color, enabled: bool, move msg: Msg) {
+    let look = ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.raised_bg), border_w: 1.0, border: .Some(t.warning_border), pad: ui.Insets.xy(8.0, 0.0), opacity: if enabled { 1.0 } else { 0.5 } }
+    if enabled { look.hover_bg = .Some(hover) }
+    let style = v.style(look)
+    v.row(key, ui.Box { style, w: .Hug, h: graft.kit.pt(22.0), align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if enabled { v.on_click(.Diff(move msg)) }
+        v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+        let st = graft.kit.ink(mut v, graft.theme.sm_medium(), t.text)
+        v.text("label", label, st)
+    }
+}
+
+/// Draws the choices for a file with merge conflicts and returns the height it took.
+fn conflict_banner(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, f: graft.git.FileChange, w: f32) -> f32 {
+    let present = s.has_present_repo()
+    let can = present && s.progress.is_none()
+    let labels = ["Use Ours", "Use Theirs", "Use Both", "Mark Resolved", "Open in Editor"]
+    let buttons_w: f32 = 0.0
+    for label in labels { buttons_w += v.measure_text(label, graft.theme.sm_medium()) + 22.0 }
+    let title = "This file has merge conflicts"
+    let one_line = 24.0 + 20.0 + v.measure_text(title, graft.theme.sm_semibold()) + buttons_w <= w
+    let h: f32 = if one_line { 34.0 } else { 58.0 }
+    let resolve = t.wash(t.warning, if t.dark { 0.16 } else { 0.12 })
+    let style = graft.kit.fill(mut v, t.warning_bg)
+    v.stack("conflict", ui.Box { style, h: graft.kit.pt(h - 1.0) }) { mut v =>
+        v.row("notice", ui.Box { h: graft.kit.pt(if one_line { h - 1.0 } else { 30.0 }), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            graft.kit.icon(mut v, "alert", graft.icons.ALERT, 14.0, t.warning)
+            graft.kit.line(mut v, "title", title, graft.theme.sm_semibold(), t.text)
+        }
+        v.row("choices", ui.Box { h: .Fill, gap: 6.0, align: if one_line { .Center } else { .End }, justify: if one_line { .End } else { .Start }, pad: ui.Insets { left: 12.0, right: 12.0, bottom: if one_line { 0.0 } else { 4.0 } } }) { mut v =>
+            banner_button(mut v, t, "ours", labels[0], resolve, can, .Resolve(.Ours))
+            banner_button(mut v, t, "theirs", labels[1], resolve, can, .Resolve(.Theirs))
+            banner_button(mut v, t, "both", labels[2], resolve, can && f.conflict_markers > 0, .Resolve(.Both))
+            banner_button(mut v, t, "resolved", labels[3], resolve, can, .Resolve(.MarkResolved))
+            banner_button(mut v, t, "open", labels[4], t.hover_overlay, present, .OpenInEditor)
+        }
+    }
+    graft.kit.h_line(mut v, "conflict-line", t.warning_border)
+    h
+}
+
+/// Brings the cached rows and search matches up to date with the shown diff and the options.
+/// Cheap when nothing changed. Drawing works without it, but then redoes that work every frame.
+pub fn prepare(mut s: graft.AppState) {
+    let source = source_of(s)
+    let split = s.store.prefs.diff_mode == .Split
+    let layout: Option<Layout> = .None
+    let found: Option<Found> = .None
+    if shown_diff(s, source) is .Some(d) && is_text(d) {
+        let stamp = stamp_of(s, d, source)
+        let query = search_query(s)
+        let same_rows = s.diff_ui.layout.shows(stamp, split)
+        if !same_rows { layout = .Some(Layout.of(d, stamp.clone(), split)) }
+        if !s.diff_ui.found.answers(stamp, split, query) {
+            found = .Some(if layout is .Some(l) { Found.of(d, l, query) } else { Found.of(d, s.diff_ui.layout, query) })
+        }
+    }
+    if move layout is .Some(l) {
+        if l.stamp != s.diff_ui.layout.stamp { s.diff_ui.jumped = .None }
+        s.diff_ui.picked = .None
+        s.diff_ui.picking = false
+        s.diff_ui.layout = move l
+    }
+    if move found is .Some(f) {
+        if f.stamp != s.diff_ui.found.stamp || f.query != s.diff_ui.found.query { s.diff_search_match_index = 0 }
+        s.diff_ui.found = move f
+    }
+}
+
+/// Calls `body` with the rows of `d`, its search matches and which match is the current one.
+fn with_layout(s: graft.AppState, mut v: ui.View<graft.Msg>, d: graft.git.FileDiffData, source: Source, body: |mut ui.View<graft.Msg>, Layout, Found, u64| -> ()) {
+    let split = s.store.prefs.diff_mode == .Split
+    let stamp = stamp_of(s, d, source)
+    let query = search_query(s)
+    let known = s.diff_ui.found
+    let raw: u64 = if known.stamp == stamp && known.query == query { s.diff_search_match_index } else { 0 }
+    if s.diff_ui.layout.shows(stamp, split) {
+        if known.answers(stamp, split, query) {
+            body(mut v, s.diff_ui.layout, known, known.wrap(raw))
+        } else {
+            let found = Found.of(d, s.diff_ui.layout, query)
+            body(mut v, s.diff_ui.layout, found, found.wrap(raw))
+        }
+    } else {
+        let l = Layout.of(d, move stamp, split)
+        let found = Found.of(d, l, query)
+        body(mut v, l, found, found.wrap(raw))
+    }
+}
+
+fn place_of(source: Source, path: str) -> str {
+    let kind = match source { .Changes => "changes", .Stash => "stash", .History => "history" }
+    "$kind:$path"
+}
+
+/// How far the diff of `path` is scrolled.
+fn scroll_of(s: graft.AppState, source: Source, path: str) -> (f32, f32) {
+    if s.diff_ui.place == place_of(source, path) { (s.diff_ui.x, s.diff_ui.y) } else { (0.0, 0.0) }
+}
+
+fn scroll_to(mut s: graft.AppState, x: Option<f32>, y: f32) {
+    let source = source_of(s)
+    let .Some(path) = shown_path(s) else { return }
+    let (old_x, _) = scroll_of(s, source, path)
+    s.diff_ui.x = x ?? old_x
+    s.diff_ui.y = y
+    s.diff_ui.place = place_of(source, path)
+}
+
+/// Scrolls to the next or previous hunk of the shown diff, wrapping round.
+pub fn jump_hunk(mut s: graft.AppState, down: bool) {
+    prepare(mut s)
+    let source = source_of(s)
+    if !(shown_diff(s, source) is .Some(d) && is_text(d)) { return }
+    let n = s.diff_ui.layout.hunks.len()
+    let to = match s.diff_ui.jumped {
+        .None => if down { 0 } else { n - 1 }
+        .Some(at) => if down { (at + 1) % n } else { (at + n - 1) % n }
+    }
+    s.diff_ui.jumped = .Some(to)
+    let y = s.diff_ui.layout.hunks[to].row.to_f32() * graft.theme.DIFF_LINE_H
+    scroll_to(mut s, .None, y)
+}
+
+/// Loads the shown diff again with the current options.
+fn reload(mut s: graft.AppState, force_large: bool) {
+    if s.fixture_mode { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let source = source_of(s)
+    let .Some(shown) = shown_file(s, source) else { return }
+    let file = shown.to_owned()
+    let context_lines = s.context_lines_for(file.path)
+    let force = force_large || s.force_large_paths.contains(file.path)
+    let hide_whitespace = hides_whitespace(s, source)
+    match source {
+        .Changes => s.send_bg(.LoadWorkingDiff { repo_path: move repo_path, file: move file, hide_whitespace, context_lines, force_large: force })
+        .Stash => {
+            let .Some(stash) = viewed_stash(s) else { return }
+            let stash_ref = stash.ref_name.clone()
+            s.send_bg(.LoadStashFileDiff { repo_path: move repo_path, stash_ref: move stash_ref, file: move file, hide_whitespace })
+        }
+        .History => {
+            if s.selected_commit_shas.is_empty() { return }
+            s.send_bg(.LoadCommitFileDiff { repo_path: move repo_path, commit_shas: s.selected_commit_shas.clone(), file: move file, hide_whitespace, context_lines, force_large: force })
+        }
+    }
+}
+
+fn set_context(mut s: graft.AppState, path: str, lines: u32) {
+    if !s.diff_context_by_file.contains(path) && s.diff_context_by_file.len() >= MAX_CONTEXT_ENTRIES { s.diff_context_by_file.clear() }
+    s.diff_context_by_file.insert(path.clone(), lines)
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut cmds: ui.Cmds<graft.Msg>) {
+    prepare(mut s)
+    match move m {
+        .Scroll { x, y } => scroll_to(mut s, .Some(x), y)
+        .SetMode(mode) => {
+            if s.store.prefs.diff_mode != mode {
+                s.store.prefs.diff_mode = mode
+                s.save_prefs()
+            }
+        }
+        .ToggleFind(field) => {
+            s.diff_search_open = !s.diff_search_open
+            s.diff_search_match_index = 0
+            if s.diff_search_open { cmds.focus(field) }
+        }
+        .CloseFind => {
+            s.diff_search_open = false
+            s.diff_search_match_index = 0
+        }
+        .StepMatch { down } => step_match(mut s, down)
+        .ToggleOptions => s.diff_options_open = !s.diff_options_open
+        .ToggleWhitespace => {
+            if source_of(s) == .History {
+                s.store.prefs.hide_whitespace_history = !s.store.prefs.hide_whitespace_history
+            } else {
+                s.store.prefs.hide_whitespace_changes = !s.store.prefs.hide_whitespace_changes
+            }
+            s.save_prefs()
+            reload(mut s, false)
+        }
+        .ToggleCheckMarks => {
+            s.store.prefs.show_diff_checkmarks = !s.store.prefs.show_diff_checkmarks
+            s.save_prefs()
+        }
+        .ShowStash(i) => show_stash(mut s, i)
+        .ShowStashFile(path) => show_stash_file(mut s, path)
+        .DiscardStash => discard_stash(mut s)
+        .RestoreStash { drop_after } => restore_stash(mut s, drop_after)
+        .ScrollStashes(x) => s.diff_ui.stashes_x = x
+        .ScrollStashFiles(y) => s.diff_ui.stash_files_y = y
+        .ImageMode(mode) => s.image_diff_mode = mode
+        .ImageSwipe(at) => s.image_swipe_fraction = at
+        .ImageOnion(opacity) => s.image_onion_opacity = opacity
+        .GutterDown(flat) => gutter_down(mut s, flat)
+        .GutterTo { from, to, side } => gutter_to(mut s, from, to, side)
+        .GutterUp => gutter_done(mut s, false)
+        .GutterCancel => gutter_done(mut s, true)
+        .PickFrom { at, side, clicks } => pick_from(mut s, at, side, clicks)
+        .PickTo(at) => if s.diff_ui.picking && s.diff_ui.picked is .Some(p) { s.diff_ui.picked = .Some(Picked { side: p.side, from: p.from, to: at }) }
+        .PickDone => s.diff_ui.picking = false
+        .CopyPicked => copy_picked(mut s)
+        .CopyHunk(hunk) => copy_hunk(mut s, hunk)
+        .DiscardHunk(hunk) => discard_hunk(mut s, hunk)
+        .ToggleHunk(hunk) => toggle_hunk(mut s, hunk)
+        other => if shown_path(s) is .Some(path) { file_action(mut s, path, move other) }
+    }
+    prepare(mut s)
+}
+
+/// The messages about the shown file as a whole.
+fn file_action(mut s: graft.AppState, path: str, move m: Msg) {
+    match move m {
+        .CopyPath => s.copy_text(path, "Copied file path")
+        .OpenInEditor => if s.present_repo_path() is .Some(repo) { s.open_path_in_editor(std.path.join(repo, path)) }
+        .ExpandFile => {
+            set_context(mut s, path, WHOLE_FILE)
+            let _ = s.force_large_paths.insert(path.clone())
+            s.diff_options_open = false
+            reload(mut s, true)
+        }
+        .ResetContext => {
+            let _ = s.diff_context_by_file.remove(path)
+            s.diff_options_open = false
+            reload(mut s, false)
+        }
+        .ShowLarge => {
+            let _ = s.force_large_paths.insert(path.clone())
+            reload(mut s, true)
+        }
+        .ExpandHunks => {
+            set_context(mut s, path, std.num.min(s.context_lines_for(path), WHOLE_FILE) + EXPAND_LINES)
+            reload(mut s, false)
+        }
+        .FileHistory => {
+            s.diff_options_open = false
+            s.execute_context_action(.ViewFileHistory(path.clone()))
+        }
+        .Resolve(mode) => {
+            if !s.has_present_repo() || s.progress.is_some() { return }
+            if mode == .Both && !(shown_file(s, .Changes) is .Some(f) && f.conflict_markers > 0) { return }
+            s.execute_context_action(.ResolveConflictWith { path: path.clone(), mode })
+        }
+        _ => ()
+    }
+}

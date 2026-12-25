@@ -1,0 +1,196 @@
+/// Choosing lines: for the commit in the gutter, and for the clipboard in the code.
+namespace graft.diff_view
+
+/// The commit selection from before a gutter drag, which only counts for the diff it started on.
+pub struct BeforeDrag {
+    stamp: Stamp
+    selection: graft.git.LineSelection
+}
+
+@derive(Copy, Eq)
+pub struct Caret {
+    row: u64
+    byte: u64
+}
+
+/// Selected code, which may run backwards from `from` to `to`.
+@derive(Copy)
+pub struct Picked {
+    side: Side
+    from: Caret
+    to: Caret
+}
+
+fn Picked.ends(p: Picked) -> (Caret, Caret) {
+    let ahead = p.from.row < p.to.row || (p.from.row == p.to.row && p.from.byte <= p.to.byte)
+    if ahead { (p.from, p.to) } else { (p.to, p.from) }
+}
+
+/// The selected bytes of `text`, the line on row `row`.
+fn Picked.in_line(p: Picked, row: u64, text: str) -> graft.git.Span {
+    let (a, b) = p.ends()
+    if row < a.row || row > b.row { return graft.git.Span { start: 0, end: 0 } }
+    graft.git.Span { start: if row == a.row { std.num.min(a.byte, text.len()) } else { 0 }, end: if row == b.row { std.num.min(b.byte, text.len()) } else { text.len() } }
+}
+
+fn is_word(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80 }
+
+/// Starts selecting code: from the place pressed, or the word or line there on a double or triple click.
+fn pick_from(mut s: graft.AppState, at: Caret, side: Side, clicks: u32) {
+    let start = at.byte
+    let end = at.byte
+    if clicks > 1 && shown_diff(s, source_of(s)) is .Some(d) && at.row < s.diff_ui.layout.rows.len() && line_at(d, s.diff_ui.layout.rows[at.row], side) is .Some(line) {
+        if clicks > 2 {
+            start = 0
+            end = line.text.len()
+        } else {
+            while start > 0 && is_word(line.text.byte(start - 1)) { start -= 1 }
+            while end < line.text.len() && is_word(line.text.byte(end)) { end += 1 }
+        }
+    }
+    s.diff_ui.picked = .Some(Picked { side, from: Caret { row: at.row, byte: start }, to: Caret { row: at.row, byte: end } })
+    s.diff_ui.picking = clicks < 2
+}
+
+fn picked_text(s: graft.AppState) -> str {
+    let out: Vec<str> = []
+    if s.diff_ui.picked is .Some(p) && shown_diff(s, source_of(s)) is .Some(d) {
+        let (a, b) = p.ends()
+        for row in a.row..std.num.min(b.row + 1, s.diff_ui.layout.rows.len()) {
+            if line_at(d, s.diff_ui.layout.rows[row], p.side) is .Some(line) {
+                let r = p.in_line(row, line.text)
+                out.push(line.text[r.start..r.end].clone())
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn copy_picked(mut s: graft.AppState) {
+    let text = picked_text(s)
+    if !text.is_empty() { s.copy_text(text, "") }
+}
+
+/// The flat indices of a hunk's changed lines.
+fn hunk_lines(d: graft.git.FileDiffData, h: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if hunk_at(d, h) is .Some(hunk) {
+        for line in hunk.lines { if is_change(line.kind) { out.push(line.flat_index) } }
+    }
+    out
+}
+
+/// Puts `lines` of the shown working tree diff into the commit, or takes them out.
+fn include_lines(mut s: graft.AppState, lines: Vec<u64>, on: bool) {
+    let .Some(i) = shown_index(s) else { return }
+    let .Some(d) = s.active_diff else { return }
+    let all = d.diffable_lines()
+    s.status.files[i].selection.set_range(lines, on, all)
+    s.status_revision += 1
+}
+
+/// Which changed file the shown working tree diff belongs to.
+fn shown_index(s: graft.AppState) -> Option<u64> {
+    if source_of(s) != .Changes { return .None }
+    let .Some(d) = shown_diff(s, .Changes) else { return .None }
+    s.change_index(d.path)
+}
+
+fn toggle_hunk(mut s: graft.AppState, h: u64) {
+    let .Some(i) = shown_index(s) else { return }
+    let .Some(d) = s.active_diff else { return }
+    let lines = hunk_lines(d, h)
+    if lines.is_empty() { return }
+    let on = false
+    for flat in lines { if !s.status.files[i].selection.is_line_selected(flat) { on = true } }
+    include_lines(mut s, lines, on)
+}
+
+fn gutter_down(mut s: graft.AppState, flat: u64) {
+    let .Some(i) = shown_index(s) else { return }
+    let selection = s.status.files[i].selection.clone()
+    let on = !selection.is_line_selected(flat)
+    s.diff_ui.before_drag = .Some(BeforeDrag { stamp: s.diff_ui.layout.stamp.clone(), selection: move selection })
+    s.diff_ui.drag_row = .None
+    s.drag = .DiffGutterSelect { anchor_flat: flat, select_value: on }
+    include_lines(mut s, [flat], on)
+}
+
+/// The line on row `to`, or on the nearest row towards `from` that has one on `side`.
+fn line_towards(d: graft.git.FileDiffData, l: Layout, from: u64, to: u64, side: Side) -> Option<u64> {
+    if l.rows.is_empty() { return .None }
+    let row = std.num.min(to, l.rows.len() - 1)
+    loop {
+        if line_at(d, l.rows[row], side) is .Some(line) { return .Some(line.flat_index) }
+        if row == from { return .None }
+        if row > from { row -= 1 } else { row += 1 }
+    }
+}
+
+fn gutter_to(mut s: graft.AppState, from: u64, to: u64, side: Side) {
+    let .DiffGutterSelect { anchor_flat, select_value } = s.drag else { return }
+    let .Some(before) = s.diff_ui.before_drag else { return }
+    let .Some(i) = shown_index(s) else { return }
+    let .Some(d) = s.active_diff else { return }
+    if before.stamp != s.diff_ui.layout.stamp {
+        s.drag = .None
+        s.diff_ui.before_drag = .None
+        return
+    }
+    if s.diff_ui.drag_row is .Some(row) && row == to { return }
+    let .Some(target) = line_towards(d, s.diff_ui.layout, from, to, side) else { return }
+    let low = std.num.min(anchor_flat, target)
+    let high = std.num.max(anchor_flat, target)
+    let lines = d.diffable_lines()
+    lines.retain { flat => flat >= low && flat <= high }
+    s.status.files[i].selection = before.selection.clone()
+    s.diff_ui.drag_row = .Some(to)
+    include_lines(mut s, lines, select_value)
+}
+
+/// Ends a gutter drag; a cancelled one puts the old selection back.
+fn gutter_done(mut s: graft.AppState, cancelled: bool) {
+    let before = std.mem.replace(mut s.diff_ui.before_drag, .None)
+    if !(s.drag is .DiffGutterSelect { .. }) { return }
+    s.drag = .None
+    if !cancelled { return }
+    if move before is .Some(b) && shown_index(s) is .Some(i) && b.stamp == s.diff_ui.layout.stamp {
+        s.status.files[i].selection = move b.selection
+        s.status_revision += 1
+    }
+}
+
+fn copy_hunk(mut s: graft.AppState, h: u64) {
+    let .Some(d) = shown_diff(s, source_of(s)) else { return }
+    let .Some(hunk) = hunk_at(d, h) else { return }
+    let out: Vec<str> = []
+    if !hunk.header.is_empty() { out.push(hunk.header.clone()) }
+    for line in hunk.lines {
+        match line.kind {
+            .Added => out.push("+${line.text}")
+            .Removed => out.push("-${line.text}")
+            .Context => out.push(" ${line.text}")
+            .HunkHeader => ()
+        }
+    }
+    s.copy_text(std.text.join(out, "\n"), "Copied hunk")
+}
+
+fn can_discard(s: graft.AppState) -> bool { !s.viewing_stash && s.progress.is_none() && s.has_present_repo() }
+
+fn discard_hunk(mut s: graft.AppState, h: u64) {
+    if !can_discard(s) { return }
+    let .Some(i) = shown_index(s) else { return }
+    let .Some(d) = s.active_diff else { return }
+    let lines = hunk_lines(d, h)
+    if lines.is_empty() { return }
+    let line_count = lines.len()
+    let selection = graft.git.LineSelection.normalize(move lines, d.diffable_lines())
+    let file = s.status.files[i].clone()
+    if s.store.prefs.confirm_discard_changes {
+        s.dialog = .DiscardSelectedLines { path: file.path.clone(), line_count }
+        s.pending_discard_selection = .Some((move file, move selection))
+    } else if s.active_repo_path() is .Some(repo_path) {
+        s.send_bg(.DiscardSelectedLines { repo_path: move repo_path, file: move file, selection: move selection })
+    }
+}

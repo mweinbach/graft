@@ -1,0 +1,244 @@
+namespace graft.git
+
+fn find_branch(branches: Vec<Branch>, name: str) -> Option<Branch> {
+    for branch in branches { if branch.name == name { return .Some(branch.clone()) } }
+    .None
+}
+
+/// Whether `result` was refused with a message holding `text`.
+fn is_refused(result: Result<(), Error>, text: str) -> bool { result is .Err(.InvalidInput(message)) && message.contains(text) }
+
+/// Whether the branch `name` exists.
+fn has_branch(r: TestRepo, name: str) -> bool needs { std.sys.Env, std.sys.Process, std.sys.Clock } { (try r.git(["rev-parse", "--verify", "refs/heads/$name"])).is_ok() }
+
+/// Gives `r` a first commit on `main`, pushed to `remote` as `origin`.
+fn push_main(r: TestRepo, remote: TestRepo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let _ = remote.git(["checkout", "-b", "parked"])?
+    r.commit("a.txt", "1\n", "one")?
+    let _ = r.git(["remote", "add", "origin", remote.path.clone()])?
+    let _ = r.git(["push", "-u", "origin", "main"])?
+}
+
+test "branches are listed without the remote's default pointer" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("branches")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("init.txt", "init\n")?
+        let _ = r.git(["add", "init.txt"])?
+        let _ = run_git_stdin(mut g, r.path, ["commit", "-m", "initial"], .None, ["GIT_AUTHOR_NAME=Jane\tDoe"], DEFAULT_TIMEOUT)?
+        let _ = r.git(["branch", "foo/HEAD"])?
+        let _ = r.git(["update-ref", "refs/remotes/origin/main", "HEAD"])?
+        let _ = r.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"])?
+        let branches = list_branches(mut g, r.path, "main")?
+        assert branches.len() == 3
+        let .Some(main) = find_branch(branches, "main") else { assert false; return }
+        assert main.is_head && main.is_default && main.tip_author == "Jane\tDoe" && main.tip_timestamp > 1700000000 && main.upstream is .None
+        let .Some(foo) = find_branch(branches, "foo/HEAD") else { assert false; return }
+        assert !foo.is_head && !foo.is_default && foo.short_name == "foo/HEAD"
+        let .Some(remote) = find_branch(branches, "origin/main") else { assert false; return }
+        assert remote.kind == .Remote && remote.short_name == "main" && !remote.is_default
+    }
+}
+
+test "upstream counts are read" {
+    assert parse_upstream_track("[ahead 2, behind 1]") == .Some(AheadBehind { ahead: 2, behind: 1 })
+    assert parse_upstream_track("[behind 4]") == .Some(AheadBehind { behind: 4 })
+    for none in ["", "[gone]", "[ahead x]"] { assert parse_upstream_track(none) is .None }
+}
+
+test "typed names become branch names" {
+    assert sanitize_branch_name("  my new branch ") == "my-new-branch"
+    assert sanitize_branch_name("/fix~^:?*[\\it/") == "fixit"
+    assert sanitize_branch_name("a..b...c.") == "a.b.c"
+    assert sanitize_branch_name("-.é/ü.-") == "é/ü"
+    assert sanitize_branch_name(" ?*") == ""
+}
+
+test "branches are created and renamed" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("create")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        r.commit("a.txt", "2\n", "two")?
+        create_branch(mut g, r.path, "from here", .Some(r.git(["rev-parse", "HEAD~1"])?))?
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "from-here" && r.read("a.txt")? == "1\n"
+        assert (try create_branch(mut g, r.path, "??", .None)) is .Err(.InvalidInput(_))
+        assert (try create_branch(mut g, r.path, "x", .Some("--detach"))) is .Err(.InvalidInput(_))
+        rename_branch(mut g, r.path, "from-here", "renamed")?
+        assert has_branch(r, "renamed") && !has_branch(r, "from-here")
+        assert (try rename_branch(mut g, r.path, "renamed", "main")) is .Err(.CommandFailed { .. })
+        assert (try rename_branch(mut g, r.path, "renamed", "-f")) is .Err(.InvalidInput(_))
+    }
+}
+
+test "switching can stash first, and brings the changes back when it fails" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("switch")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        let _ = r.git(["branch", "other"])?
+        r.write("a.txt", "older work\n")?
+        stash_all_changes(mut g, r.path, "main")?
+        r.write("a.txt", "work\n")?
+        assert (try switch_branch(mut g, r.path, "missing", false, true)).is_err()
+        assert r.read("a.txt")? == "work\n" && list_stashes(mut g, r.path)?.len() == 1
+        switch_branch(mut g, r.path, "other", false, true)?
+        assert r.read("a.txt")? == "1\n" && list_stashes(mut g, r.path)?.len() == 2
+        // With nothing to stash, a failed switch must leave the older stashes alone.
+        assert (try switch_branch(mut g, r.path, "missing", false, true)).is_err()
+        assert r.read("a.txt")? == "1\n" && list_stashes(mut g, r.path)?.len() == 2
+        assert (try switch_branch(mut g, r.path, "-", false, true)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "switching to a remote branch tracks it, unless its name is taken by another remote's" {
+    provide { std.sys.Host } {
+        let remote = TestRepo.open("switch-remote")?
+        defer TestRepo.close(move remote)
+        let r = TestRepo.open("switch-tracking")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        remote.commit("a.txt", "1\n", "one")?
+        let _ = remote.git(["branch", "feat/x"])?
+        for name in ["origin", "team/fork"] { let _ = r.git(["remote", "add", name.clone(), remote.path.clone()])? }
+        let _ = r.git(["fetch", "--all"])?
+        switch_branch(mut g, r.path, "team/fork/feat/x", true, false)?
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "feat/x"
+        assert r.git(["config", "branch.feat/x.remote"])? == "team/fork"
+        switch_branch(mut g, r.path, "origin/main", true, false)?
+        switch_branch(mut g, r.path, "team/fork/feat/x", true, false)?
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "feat/x"
+        assert is_refused(try switch_branch(mut g, r.path, "origin/feat/x", true, false), "tracks remote 'team/fork'")
+    }
+}
+
+test "a branch that tracks nothing, or is checked out, isn't deleted from the remote" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("delete-refused")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("file.txt", "init\n", "init")?
+        let _ = r.git(["branch", "topic"])?
+        let settings: Vec<Vec<str>> = [
+            ["branch.topic.remote", "."]
+            ["branch.topic.merge", "refs/heads/main"]
+            ["branch.main.remote", "origin"]
+            ["branch.main.merge", "refs/heads/main"]
+        ]
+        for setting in settings { let _ = r.git(["config", setting[0].clone(), setting[1].clone()])? }
+        assert is_refused(try delete_branch(mut g, r.path, "topic", false, true), "does not track a remote branch")
+        assert has_branch(r, "topic")
+        assert is_refused(try delete_branch(mut g, r.path, "main", false, true), "currently checked-out branch")
+    }
+}
+
+test "deleting a branch here and on the remote checks everything first" {
+    provide { std.sys.Host } {
+        let remote = TestRepo.open("delete-remote")?
+        defer TestRepo.close(move remote)
+        let r = TestRepo.open("delete")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        push_main(r, remote)?
+        for name in ["merged", "pushed", "ahead", "in-tree"] {
+            let _ = r.git(["checkout", "-b", name.clone(), "main"])?
+            if name != "merged" { r.commit("$name.txt", "x\n", name)? }
+            let _ = r.git(["push", "-u", "origin", name.clone()])?
+        }
+        let _ = r.git(["checkout", "ahead"])?
+        r.commit("ahead.txt", "more\n", "unpushed")?
+        let _ = r.git(["checkout", "main"])?
+        let tree = r.file(".git/tree")
+        let _ = r.git(["worktree", "add", tree, "in-tree"])?
+
+        delete_branch(mut g, r.path, "merged", false, true)?
+        assert !has_branch(r, "merged") && !has_branch(remote, "merged")
+        assert is_refused(try delete_branch(mut g, r.path, "in-tree", true, true), "checked out in worktree")
+        assert is_refused(try delete_branch(mut g, r.path, "ahead", false, true), "not fully merged")
+        for name in ["in-tree", "ahead"] { assert has_branch(r, name) && has_branch(remote, name) }
+        assert (try delete_branch(mut g, r.path, "ahead", false, false)) is .Err(.CommandFailed { .. })
+        delete_branch(mut g, r.path, "ahead", true, true)?
+        assert !has_branch(r, "ahead") && !has_branch(remote, "ahead")
+
+        // When the remote refuses, the local branch stays.
+        let _ = remote.git(["config", "receive.denyDeletes", "true"])?
+        assert (try delete_branch(mut g, r.path, "pushed", true, true)).is_err()
+        assert has_branch(r, "pushed") && has_branch(remote, "pushed")
+        assert (try delete_branch(mut g, r.path, "-D", true, false)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "previews count commits and name conflicts without touching anything" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("preview")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        let _ = r.git(["branch", "level"])?
+        let _ = r.git(["checkout", "-b", "clean"])?
+        r.commit("own file.txt", "x\n", "own")?
+        let _ = r.git(["checkout", "main"])?
+        let before = r.git(["rev-parse", "HEAD"])?
+        assert preview_merge(mut g, r.path, "side")? == MergeTreePreview { target_branch: "main", source_branch: "side", commits_to_merge: 1, conflicting_files: ["shared.txt"], is_already_up_to_date: false }
+        assert preview_merge(mut g, r.path, "level")?.is_already_up_to_date
+        let clean = preview_merge(mut g, r.path, "clean")?
+        assert clean.commits_to_merge == 1 && clean.conflicting_files.is_empty()
+        let rebase = preview_rebase(mut g, r.path, "side")?
+        assert rebase.source_branch == "side" && rebase.commits_to_merge == 1 && rebase.conflicting_files == ["shared.txt"]
+        assert (try preview_merge(mut g, r.path, "missing")) is .Err(.CommandFailed { .. })
+        assert (try preview_merge(mut g, r.path, "--all")) is .Err(.InvalidInput(_))
+        assert r.git(["rev-parse", "HEAD"])? == before && r.git(["status", "--porcelain"])? == ""
+    }
+}
+
+test "merging, squashing and rebasing" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("merge")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("base.txt", "0\n", "base")?
+        let _ = r.git(["checkout", "-b", "topic"])?
+        r.commit("t1.txt", "1\n", "t1")?
+        r.commit("t2.txt", "2\n", "t2")?
+        let _ = r.git(["checkout", "main"])?
+        r.commit("main.txt", "m\n", "main work")?
+        let _ = r.git(["branch", "squashed"])?
+        let _ = r.git(["branch", "rebased", "topic"])?
+
+        switch_branch(mut g, r.path, "squashed", false, false)?
+        merge_branch(mut g, r.path, "topic", true)?
+        assert subjects(r)? == ["Squashed commit of the following:", "main work", "base"]
+        merge_branch(mut g, r.path, "main", true)?
+        assert subjects(r)?.len() == 3 && r.git(["status", "--porcelain"])? == ""
+
+        switch_branch(mut g, r.path, "rebased", false, false)?
+        rebase_branch(mut g, r.path, "main")?
+        assert subjects(r)? == ["t2", "t1", "main work", "base"]
+
+        switch_branch(mut g, r.path, "main", false, false)?
+        merge_branch(mut g, r.path, "topic", false)?
+        assert r.git(["rev-list", "--parents", "-n1", "HEAD"])?.split(" ").len() == 3
+        assert (try merge_branch(mut g, r.path, "missing", false)) is .Err(.CommandFailed { .. })
+        assert (try rebase_branch(mut g, r.path, "--root")) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a rebase that conflicts can be continued or aborted" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("rebase")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        let head = r.git(["rev-parse", "HEAD"])?
+        assert (try rebase_branch(mut g, r.path, "side")) is .Err(.Conflict { .. })
+        abort_operation(mut g, r.path, read_status(mut g, r.path)?.operation)?
+        assert r.git(["rev-parse", "HEAD"])? == head
+        assert (try rebase_branch(mut g, r.path, "side")) is .Err(.Conflict { .. })
+        resolve_conflict_with(mut g, r.path, "shared.txt", .Both)?
+        continue_operation(mut g, r.path, read_status(mut g, r.path)?.operation)?
+        assert subjects(r)? == ["main change", "side change", "base"] && r.git(["symbolic-ref", "--short", "HEAD"])? == "main"
+    }
+}

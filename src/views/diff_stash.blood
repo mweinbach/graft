@@ -1,0 +1,184 @@
+/// The stash screen: its header, the strip of stashes, its files and the diff of one of them.
+namespace graft.diff_view
+
+const STASH_HEADER_H: f32 = 50.0
+const STASH_STRIP_H: f32 = 32.0
+
+/// The stash being looked at.
+pub fn viewed_stash(s: graft.AppState) -> Option<view graft.git.StashEntry> {
+    let n = s.status.stashes.len()
+    if n == 0 { return .None }
+    s.status.stashes.get_view(std.num.min(s.active_stash_index, n - 1))
+}
+
+/// The file selected in the viewed stash, by default its first.
+fn stash_file(s: graft.AppState) -> Option<view graft.git.FileChange> {
+    let .Some(stash) = viewed_stash(s) else { return .None }
+    if s.active_stash_file is .Some(path) {
+        for i in 0..stash.files.len() { if stash.files[i].path == path { return stash.files.get_view(i) } }
+    }
+    stash.files.get_view(0)
+}
+
+fn stash_enabled(s: graft.AppState) -> bool { !s.stash_in_flight && s.progress.is_none() && s.has_present_repo() }
+
+fn stash_pane(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, h: f32) {
+    let style = graft.kit.fill(mut v, t.diff_bg)
+    v.col("stash", ui.Box { style, h: graft.kit.pt(h) }) { mut v =>
+        let .Some(stash) = viewed_stash(s) else { return }
+        stash_header(s, t, mut v, stash)
+        let left = h - STASH_HEADER_H
+        if s.status.stashes.len() > 1 {
+            stash_strip(s, t, mut v, w)
+            left -= STASH_STRIP_H
+        }
+        left = std.num.max(left, 0.0)
+        v.row("split", ui.Box { h: graft.kit.pt(left) }) { mut v =>
+            let files_w = std.num.min(s.commit_files_width, w)
+            stash_files(s, t, mut v, stash, files_w - 1.0, left)
+            graft.kit.v_line(mut v, "files-line", t.border)
+            v.col("right", ui.Box { h: .Fill }) { mut v =>
+                if stash.files_loaded {
+                    file_pane(s, t, mut v, .Stash, w - files_w, left)
+                } else {
+                    notice(t, mut v, graft.icons.ARCHIVE, "Loading stash files…", "", left) { mut _v => {} }
+                }
+            }
+        }
+    }
+}
+
+fn stash_header(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, stash: graft.git.StashEntry) {
+    let enabled = stash_enabled(s)
+    let style = graft.kit.fill(mut v, t.box_alt_bg)
+    v.row("stash-header", ui.Box { style, h: graft.kit.pt(STASH_HEADER_H - 1.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        graft.kit.icon(mut v, "glyph", graft.icons.ARCHIVE, 16.0, t.text_secondary)
+        v.col("titles", ui.Box { h: .Hug }) { mut v =>
+            graft.kit.line(mut v, "title", "Stashed changes on ${stash.branch_name}", graft.theme.ui_semibold(), t.text)
+            graft.kit.line(mut v, "message", stash.message, graft.theme.sm(), t.text_secondary)
+        }
+        graft.kit.button(mut v, t, "discard", "Discard", .Danger, enabled, .Diff(.DiscardStash))
+        graft.kit.button(mut v, t, "apply", "Apply", .Secondary, enabled, .Diff(.RestoreStash { drop_after: false }))
+        graft.kit.button(mut v, t, "restore", "Restore", .Primary, enabled, .Diff(.RestoreStash { drop_after: true }))
+    }
+    graft.kit.h_line(mut v, "stash-header-line", t.border)
+}
+
+fn stash_name(e: graft.git.StashEntry) -> str { "stash@{${e.index}}: ${e.branch_name}" }
+
+/// One pill per stash, scrolling sideways when they do not fit.
+fn stash_strip(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let n = s.status.stashes.len()
+    let active = std.num.min(s.active_stash_index, n - 1)
+    let lefts: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..n {
+        lefts.push(total)
+        total += v.measure_text(stash_name(s.status.stashes[i]), if i == active { graft.theme.sm_semibold() } else { graft.theme.sm() }) + 23.0
+    }
+    let max_x = std.num.max(total + 18.0 - w, 0.0)
+    let x = std.num.clamp(s.diff_ui.stashes_x, 0.0, max_x)
+    let first: u64 = 0
+    while first + 1 < n && lefts[first] < x { first += 1 }
+    let style = v.style(ui.Style { bg: .Some(t.box_alt_bg), clip_children: true })
+    v.stack("strip", ui.Box { style, h: graft.kit.pt(STASH_STRIP_H - 1.0) }) { mut v =>
+        v.row("pills", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            for i in first..n { stash_pill(mut v, t, i, stash_name(s.status.stashes[i]), i == active) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => {
+                let to = std.num.clamp(x + (if dx == 0.0 { dy } else { dx }), 0.0, max_x)
+                if to == x { .Pass } else { .Send(.Diff(.ScrollStashes(to))) }
+            }
+            _ => .Pass
+        }
+    }
+    graft.kit.h_line(mut v, "strip-line", t.border)
+}
+
+fn stash_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, i: u64, name: str, on: bool) {
+    let rest = if on { t.box_selected_bg } else { t.raised_bg }
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(rest), hover_bg: .Some(if on { rest } else { t.box_hover_bg }), border_w: 1.0, border: .Some(if on { t.accent } else { t.border }) })
+    v.row_ix(i, ui.Box { style, w: .Hug, h: graft.kit.pt(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Diff(.ShowStash(i)))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), name)
+        graft.kit.line_w(mut v, "label", name, .Hug, if on { graft.theme.sm_semibold() } else { graft.theme.sm() }, if on { t.text } else { t.text_secondary })
+    }
+}
+
+fn stash_files(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, stash: graft.git.StashEntry, w: f32, h: f32) {
+    let shown = if stash_file(s) is .Some(f) { f.path.clone() } else { "" }
+    let style = graft.kit.fill(mut v, t.bg)
+    v.col("stash-files", ui.Box { style, w: graft.kit.pt(w), h: .Fill }) { mut v =>
+        graft.kit.rows(mut v, t, "files", stash.files.len(), graft.theme.FILE_ROW_H, h, s.diff_ui.stash_files_y, { y => .Diff(.ScrollStashFiles(y)) }) { mut v, i =>
+            stash_file_row(mut v, t, stash.files[i], stash.files[i].path == shown, w)
+        }
+    }
+}
+
+fn stash_file_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, f: graft.git.FileChange, on: bool, w: f32) {
+    let style = v.style(ui.Style { bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() }), hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg }) })
+    let plus = if f.additions > 0 { "+${f.additions}" } else { "" }
+    let minus = if f.deletions > 0 { "-${f.deletions}" } else { "" }
+    let room = w - 20.0 - 14.0 - 6.0
+    if !plus.is_empty() { room -= v.measure_text(plus, graft.theme.sm_medium()) + 7.0 }
+    if !minus.is_empty() { room -= v.measure_text(minus, graft.theme.sm_medium()) + 7.0 }
+    v.row("file", ui.Box { style, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Diff(.ShowStashFile(f.path.clone())))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), f.path)
+        path_label(mut v, t, "path", f.path, std.num.max(room, 0.0), graft.theme.ui_medium())
+        graft.kit.grow(mut v, "space")
+        if !plus.is_empty() { count_label(mut v, "added", plus, t.diff_add_text) }
+        if !minus.is_empty() { count_label(mut v, "removed", minus, t.diff_del_text) }
+        graft.kit.icon(mut v, "status", graft.theme.status_icon(f.status), 14.0, t.status_color(f.status))
+    }
+}
+
+fn show_stash(mut s: graft.AppState, i: u64) {
+    s.active_stash_index = i
+    s.active_stash_file = .None
+    s.active_diff = .None
+    s.diff_revision += 1
+    s.diff_search_match_index = 0
+    let .Some(stash) = viewed_stash(s) else { return }
+    let loaded = stash.files_loaded
+    let stash_ref = stash.ref_name.clone()
+    let first: Option<str> = if stash.files.get_view(0) is .Some(f) { .Some(f.path.clone()) } else { .None }
+    if loaded || s.fixture_mode { s.active_stash_file = move first }
+    if s.fixture_mode { return }
+    if loaded {
+        reload(mut s, false)
+    } else if s.active_repo_path() is .Some(repo_path) {
+        s.send_bg(.LoadStashFiles { repo_path: move repo_path, stash_ref: move stash_ref })
+    }
+}
+
+fn show_stash_file(mut s: graft.AppState, path: str) {
+    s.active_stash_file = .Some(path.clone())
+    if !s.fixture_mode { s.active_diff = .None }
+    s.diff_revision += 1
+    s.diff_search_match_index = 0
+    reload(mut s, false)
+}
+
+fn discard_stash(mut s: graft.AppState) {
+    if !stash_enabled(s) { return }
+    let .Some(stash) = viewed_stash(s) else { return }
+    let index = stash.index
+    let branch = stash.branch_name.clone()
+    if s.store.prefs.confirm_stash_overwrite {
+        s.dialog = .ConfirmDiscardStash { index, branch: move branch }
+    } else if s.active_repo_path() is .Some(repo_path) && s.try_send_bg(.DropStash { repo_path: move repo_path, index }).is_some() {
+        s.stash_in_flight = true
+    }
+}
+
+fn restore_stash(mut s: graft.AppState, drop_after: bool) {
+    if !stash_enabled(s) { return }
+    let .Some(stash) = viewed_stash(s) else { return }
+    let index = stash.index
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    if s.try_send_bg(.RestoreStash { repo_path: move repo_path, index, drop_after }).is_some() { s.stash_in_flight = true }
+}

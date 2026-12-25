@@ -1,0 +1,36 @@
+/// Times as people read them.
+namespace graft.git
+
+const MINUTE: i64 = 60
+const HOUR: i64 = 3600
+const DAY: i64 = 86400
+const WEEK: i64 = 604800
+
+/// The first and last seconds of the years -9999 to 9999, leaving a day for the time zone.
+const MIN_TIMESTAMP: i64 = -377705023201
+const MAX_TIMESTAMP: i64 = 253402207200
+
+/// `epoch_secs` as "Dec 1, 2026 14:30" when `absolute`, else as "2 hours ago" before `now_secs`; times
+/// over four weeks old read "Dec 1, 2026". A time no calendar holds, from a corrupt commit, is empty.
+///
+/// `zone_offset_secs` is how far east of UTC the reader's clock was at `epoch_secs`, from `std.sys.Clock.zone_offset`.
+pub fn format_timestamp(epoch_secs: i64, absolute: bool, now_secs: i64, zone_offset_secs: i64 = 0) -> str {
+    if epoch_secs < MIN_TIMESTAMP || epoch_secs > MAX_TIMESTAMP { return "" }
+    let local = epoch_secs + zone_offset_secs
+    let second = (local % DAY + DAY) % DAY
+    let date = std.time.civil_from_days((local - second) / DAY)
+    let time = std.time.at_offset(std.time.Timestamp { ns: second * 1000000000 }, 0).time
+    let day = "${std.time.month_short(date.month)} ${date.day.to_u64()}, ${std.time.format_civil(std.time.DateTime { date, time }, "%Y")}"
+    if absolute { return "$day ${std.time.format_civil(std.time.DateTime { date, time }, "%H:%M")}" }
+
+    let age = now_secs - epoch_secs
+    if age < MINUTE { return "just now" }
+    if age < HOUR { return ago(age / MINUTE, "minute") }
+    if age < DAY { return ago(age / HOUR, "hour") }
+    if age < 2 * DAY { return "yesterday" }
+    if age < WEEK { return ago(age / DAY, "day") }
+    if age < 4 * WEEK { return ago(age / WEEK, "week") }
+    day
+}
+
+fn ago(count: i64, unit: str) -> str { if count == 1 { "1 $unit ago" } else { "$count ${unit}s ago" } }

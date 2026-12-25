@@ -1,0 +1,175 @@
+namespace graft.git
+
+fn sha_of(r: TestRepo, name: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } { r.git(["rev-parse", name.clone()])? }
+
+/// Commits `a.txt`, `b.txt`, `c.txt` and `d.txt`, one commit each, named after the letter.
+fn commit_letters(r: TestRepo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    for letter in ["a", "b", "c", "d"] { r.commit("$letter.txt", "$letter\n", letter)? }
+}
+
+/// Whether a squash or reword message is still saved.
+fn has_pending(r: TestRepo) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.exists(r.file(".git/graft-pending-msg"))? }
+
+test "squashing folds scattered commits into the oldest under one message" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("it's a squash")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        commit_letters(r)?
+        squash_commits(mut g, r.path, sha_of(r, "HEAD")?, [sha_of(r, "HEAD~2")?], "both", "details\n\nmore")?
+        assert subjects(r)? == ["c", "both", "a"]
+        assert r.git(["log", "-1", "--format=%b", "HEAD~1"])? == "details\n\nmore"
+        assert r.git(["show", "--name-only", "--format=", "HEAD~1"])?.lines() == ["b.txt", "d.txt"]
+        squash_commits(mut g, r.path, sha_of(r, "HEAD~2")?, [sha_of(r, "HEAD~1")?, sha_of(r, "HEAD")?], "all", "")?
+        assert subjects(r)? == ["all"]
+        assert r.git(["ls-files"])?.lines().len() == 4 && r.git(["status", "--porcelain"])? == ""
+        assert !has_pending(r)?
+    }
+}
+
+test "commits are moved before another or to the end" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("reorder")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        commit_letters(r)?
+        reorder_commits(mut g, r.path, [sha_of(r, "HEAD")?, sha_of(r, "HEAD~1")?], .Some(sha_of(r, "HEAD~2")?))?
+        assert subjects(r)? == ["b", "d", "c", "a"]
+        reorder_commits(mut g, r.path, [sha_of(r, "HEAD~3")?], .None)?
+        assert subjects(r)? == ["a", "b", "d", "c"]
+        let head = sha_of(r, "HEAD")?
+        assert (try reorder_commits(mut g, r.path, [], .None)) is .Err(.InvalidInput(_))
+        assert (try reorder_commits(mut g, r.path, ["HEAD"], .Some("HEAD"))) is .Err(.InvalidInput(_))
+        assert sha_of(r, "HEAD")? == head
+    }
+}
+
+test "an older commit is reworded, dropped, or fixed up, and the rest stay" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("reword")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        commit_letters(r)?
+        reword_commit(mut g, r.path, sha_of(r, "HEAD~3")?, "first $$HOME `x`", "why")?
+        assert subjects(r)? == ["d", "c", "b", "first $$HOME `x`"]
+        fixup_commit(mut g, r.path, sha_of(r, "HEAD~1")?, sha_of(r, "HEAD~3")?)?
+        assert subjects(r)? == ["d", "b", "first $$HOME `x`"]
+        assert r.git(["log", "-1", "--format=%b", "HEAD~2"])? == "why"
+        assert r.git(["show", "--name-only", "--format=", "HEAD~2"])?.lines() == ["a.txt", "c.txt"]
+        drop_commit(mut g, r.path, sha_of(r, "HEAD~1")?)?
+        assert subjects(r)? == ["d", "first $$HOME `x`"]
+        assert !std.sys.Fs.exists(r.file("b.txt"))?
+        assert (try drop_commit(mut g, r.path, sha_of(r, "HEAD~1")?)) is .Err(.InvalidInput(_))
+        assert !has_pending(r)?
+    }
+}
+
+test "rewording HEAD leaves staged changes out of it" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("reword-head")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        commit_letters(r)?
+        r.write("a.txt", "staged\n")?
+        let _ = r.git(["add", "a.txt"])?
+        reword_commit(mut g, r.path, "HEAD", "renamed", "")?
+        assert subjects(r)? == ["renamed", "c", "b", "a"]
+        assert r.git(["show", "HEAD:a.txt"])? == "a" && r.git(["diff", "--cached", "--name-only"])? == "a.txt"
+    }
+}
+
+test "history is not rewritten across a merge, off HEAD, over changes, or without a summary" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("rewrite-refused")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("base.txt", "base\n", "base")?
+        create_branch(mut g, r.path, "side", .None)?
+        r.commit("side.txt", "side\n", "side")?
+        let _ = r.git(["checkout", "main"])?
+        r.commit("main.txt", "main\n", "main")?
+        let main = sha_of(r, "HEAD")?
+        let _ = r.git(["merge", "--no-ff", "side", "-m", "merge side"])?
+        r.commit("after.txt", "after\n", "after")?
+        r.commit("last.txt", "last\n", "last")?
+        let head = sha_of(r, "HEAD")?
+        assert (try squash_commits(mut g, r.path, main, [head.clone()], "   ", "")) is .Err(.InvalidInput(_))
+        assert (try squash_commits(mut g, r.path, main, [], "x", "")) is .Err(.InvalidInput(_))
+        assert (try squash_commits(mut g, r.path, main, [head.clone()], "combined", "")) is .Err(.InvalidInput(_))
+        assert (try reword_commit(mut g, r.path, main, "reworded", "")) is .Err(.InvalidInput(_))
+        assert (try reword_commit(mut g, r.path, main, " ", "")) is .Err(.InvalidInput(_))
+        assert (try drop_commit(mut g, r.path, main)) is .Err(.InvalidInput(_))
+        assert (try reorder_commits(mut g, r.path, [main], .None)) is .Err(.InvalidInput(_))
+        let _ = r.git(["checkout", "-b", "other", "side"])?
+        r.commit("other.txt", "other\n", "other")?
+        let _ = r.git(["checkout", "main"])?
+        assert (try reword_commit(mut g, r.path, "other", "x", "")) is .Err(.InvalidInput(_))
+
+        r.write("last.txt", "edited\n")?
+        assert (try reword_commit(mut g, r.path, sha_of(r, "HEAD~1")?, "x", "")) is .Err(.CommandFailed { .. })
+        assert sha_of(r, "HEAD")? == head && r.read("last.txt")? == "edited\n"
+        assert !has_pending(r)?
+        assert read_status(mut g, r.path)?.operation is .None
+    }
+}
+
+/// Starts a squash whose second and third steps both conflict.
+fn start_conflicting_squash(mut g: Session, r: TestRepo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    r.commit("f.txt", "0\n", "base")?
+    r.commit("f.txt", "1\n", "one")?
+    r.commit("f.txt", "2\n", "two")?
+    r.commit("f.txt", "3\n", "three")?
+    let squash = try squash_commits(mut g, r.path, sha_of(r, "HEAD~2")?, [sha_of(r, "HEAD")?], "combined", "text")
+    assert squash is .Err(.Conflict { .. })
+}
+
+test "a squash paused by a conflict applies its message to the right commit when continued" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("squash's pause")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        start_conflicting_squash(mut g, r)?
+        assert has_pending(r)?
+        let op = read_status(mut g, r.path)?.operation
+        assert op is .Rebasing { .. }
+        resolve_conflict_side(mut g, r.path, "f.txt", true)?
+        assert (try continue_operation(mut g, r.path, op)) is .Err(.Conflict { .. })
+        assert !has_pending(r)?
+        resolve_conflict_side(mut g, r.path, "f.txt", true)?
+        continue_operation(mut g, r.path, op)?
+        assert subjects(r)? == ["two", "combined", "base"]
+        assert r.git(["log", "-1", "--format=%b", "HEAD~1"])? == "text"
+        assert read_status(mut g, r.path)?.operation is .None
+    }
+}
+
+test "aborting a paused squash restores the branch and forgets the message" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("squash-abort")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        start_conflicting_squash(mut g, r)?
+        abort_operation(mut g, r.path, read_status(mut g, r.path)?.operation)?
+        assert subjects(r)? == ["three", "two", "one", "base"]
+        assert r.read("f.txt")? == "3\n" && !has_pending(r)?
+    }
+}
+
+test "the editor scripts are gone after a rewrite, whether it worked, paused or failed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("graft-scripts-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "TMPDIR", temp.path())?) } {
+            let r = TestRepo.open("repo")?
+            defer TestRepo.close(move r)
+            let g = Session {}
+            commit_letters(r)?
+            r.write("d.txt", "unsaved\n")?
+            assert (try reword_commit(mut g, r.path, sha_of(r, "HEAD~1")?, "x", "")) is .Err(.CommandFailed { .. })
+            let _ = r.git(["checkout", "--", "d.txt"])?
+            reword_commit(mut g, r.path, sha_of(r, "HEAD~1")?, "x", "")?
+            start_conflicting_squash(mut g, r)?
+            assert std.sys.Fs.list(temp.path())?.len() == 1
+        }
+    }
+}

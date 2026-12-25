@@ -1,0 +1,221 @@
+namespace graft.git
+
+/// Stands in for the `origin` tool: notes each call and the account settings it got, then answers from
+/// the script's own folder.
+const FAKE_ORIGIN: str = "#!/bin/sh
+here=\"$${0%/*}\"
+echo \"$$*|$$CURSOR_API_KEY|$$CURSOR_AUTH_TOKEN|$$CURSOR_ORIGIN_ENDPOINT|$$NO_COLOR\" >> \"$$here/calls\"
+case \"$$*\" in
+  'auth status'*) cat \"$$here/status\" ;;
+  'auth login'*) ;;
+  'api /namespaces') echo '{\"namespaces\": [{\"namespace\": {\"slug\": \"read-only\"}}, {\"namespace\": {\"slug\": \"acme\"}, \"viewerCanCreateRepositories\": true}]}' ;;
+  'api -X POST'*) cat > \"$$here/stdin\"; cat \"$$here/posted\" ;;
+  'repo list'*) echo '[{\"org\": \"acme\", \"name\": \"app\", \"visibility\": \"private\", \"mirrorStatus\": \"inbound\", \"unknown\": 1}]' ;;
+  'repo doctor') echo ' '; echo ' all good ' >&2 ;;
+  'pr reviewer'*) echo '[{\"kind\": \"user\", \"name\": \"Ann\", \"handle\": \"ann\"}, {\"kind\": \"team\", \"name\": \"Core\"}, {\"handle\": \" \"}]' ;;
+  'api /repos/acme/app') echo '{\"mirror\": {\"status\": \"outbound\"}}' ;;
+  *) echo out; echo 'no such command' >&2; exit 4 ;;
+esac
+"
+const SIGNED_IN: str = "{\"authenticated\": true, \"tokenValid\": true, \"endpoint\": \"https://origin.cursor.com/\", \"authMethod\": \"x\", \"account\": {\"email\": \"ann@example.com\", \"userId\": 42, \"name\": \"Ann\", \"displayName\": null}}"
+
+linear struct FakeOrigin {
+    dir: std.r#test.TempDir
+    path: str
+}
+
+fn FakeOrigin.open() -> FakeOrigin needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("graft-origin-")?
+    errdefer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.path()
+    std.sys.write_text("$path/origin", FAKE_ORIGIN)?
+    let _ = run_tool(std.sys.Command { args: ["+x", "$path/origin"], timeout_ns: 10 * SECOND_NS, ..std.sys.command("/bin/chmod") }, .None)?
+    std.sys.write_text("$path/status", SIGNED_IN)?
+    FakeOrigin { dir: move dir, path }
+}
+
+fn FakeOrigin.close(move f: FakeOrigin) needs { std.sys.Fs } {
+    let FakeOrigin { dir, .. } = move f
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+/// The settings that make this `origin` the one found, with a login of the user's own in the way.
+fn FakeOrigin.env(f: FakeOrigin) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("PATH", "${f.path}:/usr/bin:/bin")?.set("HOME", f.path)?.set("CURSOR_API_KEY", "users-own")?.set("CURSOR_ORIGIN_ENDPOINT", "https://elsewhere")?
+}
+
+fn FakeOrigin.calls(f: FakeOrigin) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("${f.path}/calls")?.lines() }
+
+fn origin_test_account(token: str) -> GitAccount { GitAccount { id: "origin:42", login: "acme", endpoint: DEFAULT_ORIGIN_ENDPOINT, token: token.clone(), forge: .Origin } }
+
+test "Origin's endpoints are told from other hosts" {
+    for endpoint in ["https://origin.cursor.com", "ORIGIN-STAGING.cursor.com/", "https://us.origin.cursor.com:443/x", "https://api2.cursor.sh", "https://api.cursor.com/v1/origin", "https://user@origin.cursor.com"] { assert is_origin_endpoint(endpoint) }
+    for endpoint in ["", "https://api.github.com", "https://api.cursor.com", "https://origin.cursor.com.evil.example", "https://origin.cursor.com@evil.example", "https://evil.example/origin.cursor.com"] { assert !is_origin_endpoint(endpoint) }
+    assert origin_host_from_endpoint("https://api.cursor.com/v1/origin") == "origin.cursor.com"
+    assert origin_host_from_endpoint("https://ORIGIN-STAGING.cursor.com/api") == "origin-staging.cursor.com"
+    assert origin_host_from_endpoint("") == "origin.cursor.com"
+    assert normalize_origin_endpoint(" HTTPS://origin.cursor.com// ") == "https://origin.cursor.com"
+    assert normalize_origin_endpoint("origin.cursor.com") == "https://origin.cursor.com"
+    assert normalize_origin_endpoint(" ") == DEFAULT_ORIGIN_ENDPOINT
+}
+
+test "pull requests are read whoever wrote them and however they are numbered" {
+    let pulls = parse_origin_pulls("acme", "widget", "{\"pullRequests\": [
+        {\"id\": \"pr_17\", \"number\": \"17\", \"state\": \"open\", \"draft\": true, \"title\": \"Stacked PR\", \"body\": \"Body text\",
+         \"head\": {\"ref\": \"feat/part-2\", \"sha\": \"aaa111\"}, \"base\": {\"ref\": \"feat/part-1\", \"sha\": \"bbb222\"},
+         \"author\": {\"user\": {\"handle\": \"alice\", \"displayName\": \"Alice\", \"email\": \"alice@example.com\"}},
+         \"updatedAt\": \"2026-12-01T12:00:00Z\", \"webUrl\": \"https://cursor.com/codebase/acme/widget/pull/17\",
+         \"stack\": {\"id\": \"stk_1\", \"parentPullRequest\": {\"id\": \"pr_16\", \"number\": \"16\"}}},
+        {\"id\": \"pr_18\", \"number\": 18, \"title\": \"Bot PR\", \"head\": {\"ref\": \"bot/bump\", \"sha\": \"ccc333\"}, \"base\": {\"ref\": \"main\", \"sha\": \"ddd444\"},
+         \"author\": {\"app\": {\"displayName\": \"Cursor Bot\"}}, \"updatedAt\": \"2026-12-02T12:00:00Z\"},
+        {\"id\": \"pr_19\", \"number\": \"19\", \"title\": \"Service account PR\", \"head\": {\"ref\": \"ci/fix\", \"sha\": \"eee555\"}, \"base\": {\"ref\": \"main\", \"sha\": \"fff666\"},
+         \"author\": {\"serviceAccount\": {\"displayName\": \"CI Service\"}}, \"updatedAt\": \"2026-12-03T12:00:00Z\"}
+    ]}")?
+    assert pulls.map({ p => p.number }) == [17, 18, 19]
+    assert pulls.map({ p => p.author_login.clone() }) == ["alice", "Cursor Bot", "CI Service"]
+    assert pulls[0].draft && pulls[0].stack_parent_number == .Some(16) && pulls[1].stack_parent_number == .None
+    assert pulls[0].html_url == "https://cursor.com/codebase/acme/widget/pull/17"
+    assert pulls[1].html_url == "https://cursor.com/codebase/acme/widget/pull/18"
+    assert (try parse_origin_pulls("a", "b", "{\"pullRequests\": [{\"number\": \"x\", \"head\": {}, \"base\": {}}]}")) is .Err(Error.Json(_))
+}
+
+test "a check counts as finished only once Origin says it completed" {
+    let checks = parse_origin_check_runs("{\"checkRuns\": [
+        {\"id\": \"cr_rerequested\", \"name\": \"build\", \"status\": \"rerequested\", \"conclusion\": \"failure\", \"isRerequestable\": true, \"actor\": {\"app\": {\"displayName\": \"Origin Actions\"}}},
+        {\"id\": \"cr_failing\", \"name\": \"lint\", \"status\": \"failing\", \"conclusion\": \"success\", \"isRerequestable\": false},
+        {\"id\": \"cr_timeout\", \"name\": \"e2e\", \"status\": \"completed\", \"conclusion\": \"timed_out\", \"startedAt\": \"2026-12-01T12:00:00Z\", \"completedAt\": \"2026-12-01T12:02:30Z\", \"isRerequestable\": true, \"actor\": {\"user\": {\"displayName\": \"Alice\"}}}
+    ]}")?
+    assert checks.map({ c => c.status }) == [CheckStatus.Pending, .Pending, .Failure]
+    assert checks.map({ c => c.conclusion.clone() }) == [Option.None, .None, .Some("timed_out")]
+    assert checks.map({ c => c.app_name.clone() }) == ["Origin Actions", "Origin CI", "Alice"]
+    assert checks.map({ c => c.is_rerequestable }) == [true, false, true]
+    assert checks[0].external_id == .Some("cr_rerequested") && checks[0].id != checks[1].id
+    assert checks[2].duration_secs == .Some(150) && checks[2].workflow_run_id == .None
+}
+
+test "signing in with a token hands it to the tool by kind and never the user's own" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        provide { std.sys.Env.Overlay(f.env()?) } {
+            let g = Session {}
+            let account = authenticate_origin_token(mut g, "origin-staging.cursor.com", " key_1 ")?
+            assert account.id == "origin:42" && account.login == "read-only" && account.name == "Ann" && account.email == "ann@example.com"
+            assert account.endpoint == "https://origin-staging.cursor.com" && account.token == "key_1" && account.is_origin()
+            let _ = authenticate_origin_token(mut g, "", "oit_2")?
+            let .Some(own) = discover_origin_cli_account(mut g) else { fail Error.Origin("no account") }
+            assert own.endpoint == DEFAULT_ORIGIN_ENDPOINT && own.token == ""
+            assert g.logs.is_empty()
+        }
+        let status = "auth status --json authenticated,authMethod,endpoint,tokenValid,account,team,organization"
+        assert f.calls()? == [
+            "$status|key_1||https://origin-staging.cursor.com|1"
+            "api /namespaces|key_1||https://origin-staging.cursor.com|1"
+            "$status||oit_2||1"
+            "api /namespaces||oit_2||1"
+            "$status||||1"
+            "api /namespaces||||1"
+        ]
+    }
+}
+
+test "a login the tool reports as invalid is refused" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        std.sys.write_text("${f.path}/status", "{\"authenticated\": true, \"tokenValid\": false}")?
+        provide { std.sys.Env.Overlay(f.env()?) } {
+            let g = Session {}
+            assert (try authenticate_origin_token(mut g, "", "x")) is .Err(Error.Origin("HTTP 401: Origin authentication failed or token is invalid"))
+            assert discover_origin_cli_account(mut g) is .None
+            assert (try login_browser(mut g, .Some("evil.example"))) is .Err(Error.InvalidInput("invalid Origin hostname: evil.example"))
+            assert (try login_browser(mut g, .None)) is .Err(Error.Origin(_))
+        }
+    }
+}
+
+test "repositories, reviewers and mirror state are read from the tool" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        provide { std.sys.Env.Overlay(f.env()?), Http.Canned([]) } {
+            let g = Session {}
+            let account = origin_test_account("")
+            let repos = list_user_repos(mut g, account)?
+            assert repos.len() == 1 && repos[0].full_name == "acme/app" && repos[0].clone_url == "https://origin.cursor.com/acme/app.git"
+            assert repos[0].is_private && repos[0].mirror_status == .Some("inbound") && repos[0].forge == .Origin
+            assert get_repo_mirror_status(mut g, account, "acme", "app")? == .Some("outbound")
+            let people = fetch_autocomplete_items(mut g, account, "acme", "app")?
+            assert people.map({ p => "${p.key} ${p.label} ${p.subtitle}" }) == ["@ann Ann @ann", "@Core Core team"]
+            assert (try rerun_workflow(account, "acme", "app", 1, false)).is_err()
+        }
+    }
+}
+
+test "commands run in the repository are logged, and a failure says what the tool said" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        provide { std.sys.Env.Overlay(f.env()?) } {
+            let g = Session {}
+            assert run_repo_doctor(mut g, .None, f.path)? == "all good"
+            assert (try sync_mirror(mut g, .None, f.path)) is .Err(Error.Origin("origin repo mirror sync failed (exit 4): no such command"))
+            assert (try stack_action(mut g, .None, f.path, "delete")) is .Err(Error.InvalidInput("unsupported origin stack subcommand: delete"))
+            assert g.logs.map({ entry => "${entry.command} ${entry.exit_code}" }) == ["origin repo doctor 0", "origin repo mirror sync 4"]
+        }
+    }
+}
+
+test "a new pull request is sent on the tool's input" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        std.sys.write_text("${f.path}/posted", "{\"number\": \"8\", \"title\": \"T\", \"head\": {\"ref\": \"feat\"}, \"base\": {\"ref\": \"main\"}, \"author\": null}")?
+        provide { std.sys.Env.Overlay(f.env()?), Http.Canned([]) } {
+            let g = Session {}
+            let opts = CreatePrOptions { title: "T", body: "B", head: "feat", base: "main", stack_on: .Some(7) }
+            let pull = create_pull_request(mut g, origin_test_account("oit_9"), "acme", "app", opts)?
+            assert pull.number == 8 && pull.author_login == "unknown" && pull.html_url == "https://cursor.com/codebase/acme/app/pull/8"
+            assert std.sys.Fs.read_text("${f.path}/stdin")? == "{\"title\":\"T\",\"body\":\"B\",\"head\":\"feat\",\"base\":\"main\",\"draft\":false,\"parentPullRequest\":{\"number\":\"7\"}}"
+            rerequest_check_run(mut g, origin_test_account("oit_9"), "acme", "app", "cr/1")?
+        }
+        assert f.calls()? == ["api -X POST /repos/acme/app/pulls --input -||oit_9||1", "api -X POST /repos/acme/app/check-runs/cr%2F1/rerequest||oit_9||1"]
+    }
+}
+
+test "publishing on Origin picks a namespace the account may write to and pushes" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        let r = TestRepo.open("origin-publish")?
+        defer TestRepo.close(move r)
+        r.commit("a.txt", "one\n", "first")?
+        let bare = "${f.path}/new.git"
+        let _ = r.git(["init", "--bare", bare.clone()])?
+        std.sys.write_text("${f.path}/posted", "{\"cloneUrl\": \"$bare\"}")?
+        provide { std.sys.Env.Overlay(f.env()?), Http.Canned([]) } {
+            let g = Session {}
+            assert publish_repository(mut g, origin_test_account(""), r.path, PublishRepoOptions { name: "new" })? == "https://cursor.com/codebase/acme/new"
+        }
+        assert std.sys.Fs.read_text("${f.path}/stdin")? == "{\"name\":\"new\",\"defaultBranch\":\"main\",\"visibility\":\"internal\"}"
+        assert r.git(["remote", "get-url", "origin"])? == bare
+        assert r.git(["--git-dir", bare, "rev-parse", "main"])? == r.git(["rev-parse", "HEAD"])?
+    }
+}
+
+test "without the tool there is a hint how to get it" {
+    provide { std.sys.Host } {
+        let f = FakeOrigin.open()?
+        defer FakeOrigin.close(move f)
+        // A file that isn't executable doesn't count.
+        let env = f.env()?.set("PATH", "${f.path}/bin:/usr/bin:/bin")?
+        std.sys.Fs.make_dir_all("${f.path}/bin")?
+        std.sys.write_text("${f.path}/bin/origin", FAKE_ORIGIN)?
+        provide { std.sys.Env.Overlay(env) } {
+            if find_origin_binary() is .None {
+                let g = Session {}
+                assert (try run_repo_doctor(mut g, .None, f.path)) is .Err(Error.InvalidInput("Origin CLI not found. Install it from https://downloads.cursor.com/origin/install.sh and run `origin auth login`."))
+            }
+        }
+    }
+}

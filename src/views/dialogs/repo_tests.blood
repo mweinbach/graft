@@ -1,0 +1,144 @@
+namespace graft.dialogs.repo
+
+fn demo(dialog: graft.Dialog) -> graft.AppState {
+    let s = graft.AppState { worker_up: true }
+    s.load_demo_fixture(true)
+    s.store.prefs.clone_base_dir = "~/code"
+    s.repo_dialogs_ui.home = "/Users/sam"
+    s.dialog = dialog.clone()
+    s
+}
+
+fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds = ui.Cmds.new<graft.Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+test "repository names that would break a path are refused" {
+    for good in ["graft", "my.repo", "COM10", "console", "naïve"] { assert(valid_repo_name(good)) }
+    for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "end.", "end ", "a\tb", "con", "NUL.txt", "lpt1"] { assert(!valid_repo_name(bad)) }
+    assert(valid_owner("") && valid_owner("acme"))
+    for bad in ["a/b", "a b", "..", "a?b", "a#b"] { assert(!valid_owner(bad)) }
+}
+
+test "folder names come from the last part of a URL" {
+    assert(repo_name_from_url("https://github.com/org/repo.git") == "repo")
+    assert(repo_name_from_url("git@github.com:org/repo.git/") == "repo")
+    assert(repo_name_from_url("https://host/org/repo?x=1#y") == "repo")
+    assert(repo_name_from_url("host:repo") == "repo")
+    assert(repo_name_from_url("https://host/..") == "repository")
+    assert(folder_name("my repo:one") == "my-repo-one")
+}
+
+test "a leading tilde is the home folder" {
+    assert(expand_home("/Users/sam", " ~/code ") == "/Users/sam/code")
+    assert(expand_home("/Users/sam", "~") == "/Users/sam")
+    assert(expand_home("/Users/sam", "~other/x") == "~other/x")
+    assert(expand_home("", "~/code") == "~/code")
+}
+
+test "only cursor.com's own codebase links count as Origin" {
+    assert(is_cursor_codebase("https://cursor.com/codebase/acme/web"))
+    for other in ["http://cursor.com/codebase/a/b", "https://cursor.com/docs", "https://cursor.com.evil.test/codebase/a", "https://evil.test?x=cursor.com/codebase/a"] { assert(!is_cursor_codebase(other)) }
+}
+
+test "a clone gets the token of its own host, and Origin API keys stay out of Git" {
+    let s = demo(.CloneRepository { tab: .Url, selected_url: .None })
+    s.store.accounts[0].token = "gh-token"
+    s.store.accounts[1].token = "key_abc"
+    assert(clone_token(s, .Url, "https://github.com/org/repo.git") == .Some("gh-token"))
+    assert(clone_token(s, .Url, "https://evil.test/org/repo.git") is .None)
+    assert(clone_token(s, .Url, "https://origin.cursor.com/org/repo.git") is .None)
+    s.store.accounts[1].token = "oit_abc"
+    assert(clone_token(s, .Url, "https://origin.cursor.com/org/repo.git") == .Some("oit_abc"))
+    assert(clone_token(s, .Url, "https://cursor.com/codebase/org/repo") == .Some("oit_abc"))
+}
+
+test "cloning into the base folder makes a folder of its own" {
+    let s = demo(.CloneRepository { tab: .GitHubCom, selected_url: .None })
+    send(mut s, .Clone)
+    assert(s.outbox.is_empty())
+    send(mut s, .ShowTab(.Url))
+    assert(s.modal_field_2.value == "~/code")
+    s.modal_field_1.set("https://example.com/org/tool.git")
+    s.store.repositories[0].path = "/Users/sam/code/tool"
+    send(mut s, .Clone)
+    assert(s.outbox[0].cmd is .CloneRepo { url, destination, number_folder, token } && number_folder && url == "https://example.com/org/tool.git" && destination == "/Users/sam/code/tool-2" && token is .None)
+    assert(s.dialog is .None)
+}
+
+test "picking a listed repository fills in where it goes" {
+    let s = demo(.CloneRepository { tab: .Origin, selected_url: .None })
+    assert(listed_repos(s, .Origin).len() == 2)
+    s.clone_filter.set("MIRROR")
+    assert(listed_repos(s, .Origin).len() == 1)
+    send(mut s, .PickRepo { url: "https://origin.cursor.com/acme/web", name: "web" })
+    assert(s.dialog is .CloneRepository { selected_url, .. } && selected_url == .Some("https://origin.cursor.com/acme/web"))
+    assert(s.modal_field_2.value == "~/code/web")
+}
+
+test "creating sends the chosen templates, and nothing for a bad name" {
+    let s = demo(.CreateRepository { init_readme: true, gitignore_idx: 0, license_idx: 0 })
+    s.modal_field_3.set("~/code")
+    s.modal_field_1.set("a/b")
+    send(mut s, .Create)
+    assert(s.outbox.is_empty())
+    s.modal_field_1.set("tool")
+    send(mut s, .ToggleReadme)
+    send(mut s, .PickLicense(1))
+    send(mut s, .Create)
+    let .InitRepo { opts } = s.outbox[0].cmd.clone() else { assert(false); return }
+    assert(opts.path == "/Users/sam/code/tool" && !opts.init_readme && opts.gitignore_template is .None && opts.license_template == .Some("MIT License"))
+}
+
+test "publishing uses the repository's name until one is typed" {
+    let s = demo(.PublishRepository { private: true, account_idx: 0 })
+    send(mut s, .PickAccount(1))
+    s.modal_field_3.set("a/b")
+    send(mut s, .Publish)
+    assert(s.outbox.is_empty())
+    s.modal_field_3.set("acme")
+    send(mut s, .TogglePrivate)
+    send(mut s, .Publish)
+    let .PublishRepo { account, opts, .. } = s.outbox[0].cmd.clone() else { assert(false); return }
+    assert(account.id == "origin:user_demo" && opts.name == "graft" && !opts.private && opts.org == .Some("acme"))
+}
+
+test "removing the selected repository selects another" {
+    let s = demo(.None)
+    let id = s.store.selected_repo_id.clone() ?? ""
+    s.dialog = .ConfirmRemoveRepo { repo_id: id.clone(), name: "graft" }
+    send(mut s, .Remove)
+    assert(s.store.repositories.find_index { r => r.id == id } is .None)
+    assert(s.has_repo() && s.store.selected_repo_id != .Some(id) && s.dialog is .None)
+}
+
+test "an empty alias removes the alias" {
+    let s = demo(.None)
+    let id = s.store.repositories[0].id.clone()
+    s.dialog = .RepoAlias { repo_id: id.clone() }
+    s.modal_field_1.set(" Work ")
+    send(mut s, .SaveAlias)
+    assert(s.store.repositories[0].display_name() == "Work")
+    s.dialog = .RepoAlias { repo_id: move id }
+    s.modal_field_1.set(" ")
+    send(mut s, .SaveAlias)
+    assert(s.store.repositories[0].alias is .None)
+}
+
+test "typing a path and pressing Enter adds the repository" {
+    let s = demo(.AddLocalRepository)
+    let scene = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}) { a, mut v => graft.draw(a, mut v) }
+    let field = graft.kit.field_at(graft.shell.dialog_body_id().child("path").child("row"), "path")
+    for ev in [ui.Input.Focus { id: field }, ui.Input.Commit { text: "/tmp/tool" }, ui.Input.Key { key: .Enter }] {
+        scene.input_with(mut s, ev, { a, mut v => graft.draw(a, mut v) }) { mut a, move m, move cmds =>
+            graft.update(mut a, move m, mut cmds)
+            cmds
+        }
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}) { a, mut v => graft.draw(a, mut v) }
+    }
+    assert(s.outbox.len() == 1 && s.outbox[0].cmd is .AddLocalRepo { path } && path == "/tmp/tool")
+    assert(s.dialog is .None)
+}

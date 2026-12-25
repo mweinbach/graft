@@ -1,0 +1,109 @@
+/// Decides which changed files are worth a refresh, and when a burst of changes is over.
+namespace graft
+
+/// Quiet time after the last change before a refresh, and the longest a busy folder can put it off.
+const FS_QUIET_NS: u64 = 400000000
+const FS_LONGEST_NS: u64 = 2000000000
+
+/// A folder as the user named it and as the file system names it.
+pub struct WatchRoot {
+    pub raw: str
+    pub real: str
+}
+
+/// The watched repository, and its git folders when they lie outside it (linked worktrees).
+pub struct WatchRoots {
+    pub repo: WatchRoot
+    pub git_dirs: Vec<WatchRoot> = []
+}
+
+/// The folders to hand to the system watcher, each ended by a NUL.
+pub fn WatchRoots.spec(w: WatchRoots) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(w.repo.raw)
+    out.push_byte(0)
+    for d in w.git_dirs {
+        out.push_str(d.raw)
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The parts of `path` under `root`; none when it lies elsewhere.
+fn WatchRoot.under(root: WatchRoot, path: str) -> Option<Vec<str>> {
+    let parts = parts_below(root.real, path)
+    if parts is .Some(_) { parts } else { parts_below(root.raw, path) }
+}
+
+fn parts_below(base: str, path: str) -> Option<Vec<str>> {
+    if path == base { return .Some([]) }
+    if !path.starts_with(base) || path.byte(base.len()) != '/' { return .None }
+    let rest: str = path[base.len() + 1..].clone()
+    .Some(rest.split("/").filter { p => !p.is_empty() })
+}
+
+pub fn WatchRoot.contains(root: WatchRoot, path: str) -> bool { root.under(path) is .Some(_) }
+
+fn is_git_noise(name: str) -> bool {
+    match name {
+        "objects" | "index" | "index.lock" | "FETCH_HEAD" | "logs" | "COMMIT_EDITMSG" | "ORIG_HEAD" => true
+        _ => false
+    }
+}
+
+fn is_build_dir(name: str) -> bool {
+    match name {
+        "target" | "node_modules" | "dist" | ".next" | ".turbo" | "build" | "__pycache__" | ".venv" => true
+        _ => false
+    }
+}
+
+/// Whether a change to `path` cannot alter what the window shows: build output, dependencies, loose
+/// objects, and the index git rewrites on every status, which would otherwise refresh in a loop.
+pub fn WatchRoots.ignores(w: WatchRoots, path: str) -> bool {
+    if w.repo.under(path) is .Some(parts) {
+        let in_git = false
+        for p in parts {
+            if p == ".git" {
+                in_git = true
+            } else if (in_git && is_git_noise(p)) || (!in_git && is_build_dir(p)) {
+                return true
+            }
+        }
+        return false
+    }
+    for d in w.git_dirs {
+        if d.under(path) is .Some(parts) {
+            if parts.is_empty() { return false }
+            if parts[parts.len() - 1].ends_with(".lock") || is_outer_noise(parts[0]) { return true }
+            return parts[0] == "worktrees" && parts.len() > 2 && is_outer_noise(parts[2])
+        }
+    }
+    false
+}
+
+/// Noise in a git folder outside the repository, where a rebase or merge shows up in other files too.
+fn is_outer_noise(name: str) -> bool { is_git_noise(name) || name == "MERGE_MSG" || name == "rebase-merge" || name == "rebase-apply" }
+
+/// A burst of file changes, from its first to its latest.
+@derive(Copy, Eq, Show)
+pub struct Burst {
+    first_ns: u64 = 0
+    last_ns: u64 = 0
+    open: bool = false
+}
+
+pub fn Burst.note(mut b: Burst, now_ns: u64) {
+    if !b.open { b.first_ns = now_ns }
+    b.open = true
+    b.last_ns = now_ns
+}
+
+pub fn Burst.is_open(b: Burst) -> bool { b.open }
+
+/// True once when the burst has settled or has gone on for too long; the burst is then over.
+pub fn Burst.settle(mut b: Burst, now_ns: u64) -> bool {
+    if !b.open || now_ns < b.last_ns || (now_ns - b.last_ns < FS_QUIET_NS && now_ns - b.first_ns < FS_LONGEST_NS) { return false }
+    b.open = false
+    true
+}

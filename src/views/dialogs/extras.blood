@@ -1,0 +1,141 @@
+/// Pull request, reword, reflog, file history and command log dialogs.
+namespace graft.dialogs.extras
+
+pub enum Msg {
+    /// Do what the open dialog asks about.
+    Submit
+    PushNow
+    /// Check out a reflog entry's commit.
+    Checkout(str)
+    /// Show a commit of the file history in the History tab.
+    OpenCommit(str)
+    Scroll(f32)
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    /// Offset of the dialog's long list.
+    pub scroll: f32 = 0.0
+}
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    match s.dialog {
+        .DiscardSelectedLines { path, line_count } => discard_selected_lines(s, t, mut v, path, line_count)
+        .CreatePullRequest { draft, base_branch, account_idx, stack_on } => create_pull_request(s, t, mut v, PrChoice { draft, base: base_branch.clone(), account_idx, stack_on })
+        .RewordCommit { short_sha, .. } => reword_commit(s, t, mut v, short_sha)
+        .DropCommitConfirm { short_sha, summary, .. } => drop_commit(s, t, mut v, short_sha, summary)
+        .Reflog => reflog(s, t, mut v)
+        .FileHistory { path } => file_history(s, t, mut v, path)
+        .CommandLog => command_log(s, t, mut v)
+        _ => ()
+    }
+}
+
+/// The text field to focus when `d` opens, if it has one.
+pub fn first_field(d: graft.Dialog) -> Option<ui.Id> {
+    match d {
+        .CreatePullRequest { .. } => .Some(graft.dialogs.branch.form_field_id("title"))
+        .RewordCommit { .. } => .Some(graft.dialogs.branch.form_field_id("summary"))
+        _ => .None
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .Submit => {
+            let .Some(cmd) = command(s) else { return }
+            if s.try_send_bg(move cmd) is .Some(_) { close(mut s) }
+        }
+        .PushNow => {
+            if can_push(s) && head_branch(s) is .Some(head) { s.push_branch(head, s.status.upstream is .None, false) }
+        }
+        .Checkout(sha) => {
+            if !graft.dialogs.branch.can_mutate(s) { return }
+            close(mut s)
+            s.execute_context_action(.CheckoutCommit(move sha))
+        }
+        .OpenCommit(sha) => open_commit(mut s, sha)
+        .Scroll(y) => s.extra_dialogs_ui.scroll = y
+    }
+}
+
+fn close(mut s: graft.AppState) {
+    s.dismiss_dialog()
+    s.extra_dialogs_ui = Local {}
+}
+
+/// What confirming the open dialog would send, or `.None` while its fields don't allow it.
+fn command(s: graft.AppState) -> Option<graft.BgCommand> {
+    if s.dialog is .CreatePullRequest { draft, base_branch, account_idx, stack_on } {
+        return pull_request(s, PrChoice { draft, base: base_branch.trim().clone(), account_idx, stack_on })
+    }
+    if !graft.dialogs.branch.can_mutate(s) { return .None }
+    let .Some(repo_path) = s.active_repo_path() else { return .None }
+    match s.dialog {
+        .DiscardSelectedLines { .. } => {
+            if s.viewing_stash { return .None }
+            let .Some(pending) = s.pending_discard_selection else { return .None }
+            .Some(.DiscardSelectedLines { repo_path: move repo_path, file: pending.0.clone(), selection: pending.1.clone() })
+        }
+        .RewordCommit { sha, .. } => {
+            let summary = s.modal_field_1.value.trim().clone()
+            if summary.is_empty() { return .None }
+            .Some(.RewordCommit { repo_path: move repo_path, sha: sha.clone(), summary: move summary, description: s.modal_textarea.text.trim().clone() })
+        }
+        .DropCommitConfirm { sha, .. } => .Some(.DropCommit { repo_path: move repo_path, sha: sha.clone() })
+        _ => .None
+    }
+}
+
+fn open_commit(mut s: graft.AppState, sha: str) {
+    let dialog = s.dialog.clone()
+    let .FileHistory { path } = dialog else { return }
+    let .Some(i) = s.file_history_commits.find_index { c => c.sha == sha } else { return }
+    let commit = s.file_history_commits[i].clone()
+    close(mut s)
+    if !s.fixture_mode && !s.has_present_repo() { return }
+    s.set_tab(.History)
+    let before = s.selected_commit_shas.clone()
+    s.select_commit(sha, false, false)
+    s.active_commit_file = .Some(path.clone())
+    if s.fixture_mode { return }
+    // `select_commit` loads the details only of a listed commit that wasn't selected yet.
+    let listed = s.commit_index(sha) is .Some(_)
+    let unchanged = s.selected_commit_shas == before
+    if listed || unchanged { s.commit_file_diff = .None }
+    if listed && !unchanged { return }
+    if s.active_repo_path() is .Some(repo_path) { s.send_bg(.LoadCommitDetails { repo_path: repo_path.clone(), commits: [move commit] }) }
+}
+
+fn confirm(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str, kind: graft.kit.ButtonKind, enabled: bool) {
+    graft.shell.cancel(mut v, t)
+    graft.kit.button(mut v, t, "confirm", label, kind, enabled, .ExtraDialog(.Submit))
+}
+
+fn discard_selected_lines(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, path: str, line_count: u64) {
+    graft.shell.dialog(mut v, t, "Discard Selected Lines", 440.0, { mut v =>
+        graft.dialogs.branch.danger_lead(mut v, t, "Discard $line_count selected ${if line_count == 1 { "line" } else { "lines" }} in $path? This cannot be undone.")
+    }, { mut v =>
+        confirm(mut v, t, "Discard Lines", .Danger, command(s) is .Some(_))
+    })
+}
+
+fn reword_commit(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, short_sha: str) {
+    graft.shell.dialog(mut v, t, "Reword Commit $short_sha", 520.0, { mut v =>
+        graft.shell.subtitle(mut v, t, "Update the commit message. Rewording rewrites history from this commit forward.")
+        graft.dialogs.branch.named_field(mut v, t, "summary", "Summary", "Commit summary", s.modal_field_1, .Modal1)
+        graft.dialogs.branch.area_field(mut v, t, "Description", "Optional extended description…", s.modal_textarea, 520.0, 110.0)
+    }, { mut v =>
+        confirm(mut v, t, "Update Message", .Primary, command(s) is .Some(_))
+    })
+}
+
+fn drop_commit(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, short_sha: str, summary: str) {
+    graft.shell.dialog(mut v, t, "Drop Commit", 460.0, { mut v =>
+        graft.dialogs.branch.danger_lead(mut v, t, "Drop commit $short_sha (\"$summary\")? This rewrites branch history and may require a force push if already pushed.")
+        graft.kit.hint(mut v, t, "note", "You can recover dropped commits from Reflog & Recovery if needed.")
+    }, { mut v =>
+        confirm(mut v, t, "Drop Commit", .Danger, command(s) is .Some(_))
+    })
+}

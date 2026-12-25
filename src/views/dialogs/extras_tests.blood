@@ -1,0 +1,213 @@
+namespace graft.dialogs.extras
+
+fn live_scene(name: str) -> graft.AppState { graft.dialogs.branch.live_scene(name) }
+
+fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds: ui.Cmds<graft.Msg> = ui.Cmds.new()
+    update(mut s, move m, mut cmds)
+}
+
+fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, id: ui.Id) { graft.dialogs.branch.click(mut w, mut s, id) }
+
+fn body_part(key: str) -> ui.Id { graft.shell.dialog_body_id().child(key) }
+
+test "chips wrap when a line is full" {
+    assert(flow_lines([40.0, 40.0, 40.0], 5.0, 85.0) == [0, 2])
+    assert(flow_lines([500.0, 10.0], 5.0, 85.0) == [0, 1])
+    assert(flow_lines([], 5.0, 85.0).is_empty())
+}
+
+test "accounts must be on the repository's host" {
+    let github = graft.git.GitAccount { endpoint: "https://api.github.com" }
+    let work = graft.git.GitAccount { endpoint: "https://git.corp.dev/api/v3", is_enterprise: true }
+    let origin = graft.git.GitAccount { endpoint: "https://origin.cursor.com", forge: .Origin }
+    let host: graft.git.RepoHost = .GitHub { owner: "o", name: "n", enterprise_host: .None }
+    assert(account_fits(github, host) && !account_fits(work, host) && !account_fits(origin, host))
+    let host: graft.git.RepoHost = .GitHub { owner: "o", name: "n", enterprise_host: .Some("GIT.corp.dev") }
+    assert(!account_fits(github, host) && account_fits(work, host))
+    let host: graft.git.RepoHost = .Origin { owner: "o", name: "n", host: "origin.cursor.com" }
+    assert(!account_fits(github, host) && account_fits(origin, host))
+    assert(!account_fits(github, .Other))
+}
+
+test "bases are other local branches, the default first" {
+    let s = live_scene("create-pr")
+    assert(base_branches(s) == ["main", "fix/windows-crlf"])
+    s.branches = [graft.git.Branch { name: "origin/dev", kind: .Remote }, graft.git.Branch { name: "origin/HEAD", kind: .Remote }, graft.git.Branch { name: "origin/a/b", kind: .Remote }]
+    assert(base_branches(s) == ["a/b", "dev"])
+}
+
+test "a pull request is created from the dialog" {
+    let s = live_scene("create-pr")
+    let w = graft.dialogs.branch.open_window(s)
+    click(mut w, mut s, body_part("base").child("chips").index(0).child("chip-1"))
+    click(mut w, mut s, body_part("draft"))
+    assert(s.dialog is .CreatePullRequest { draft: true, base_branch, .. } && base_branch == "fix/windows-crlf")
+    click(mut w, mut s, graft.dialogs.branch.footer_button("confirm"))
+    let .Some(last) = s.outbox.get_view(s.outbox.len() - 1) else { assert(false); return }
+    assert(last.cmd is .CreatePullRequest { opts, .. } && opts.draft && opts.base == "fix/windows-crlf" && opts.head == "feat/virtual-diff-gutter" && opts.stack_on is .None)
+    assert(s.dialog == .None)
+}
+
+test "a pull request needs a title, a branch and another base" {
+    let s = live_scene("create-pr")
+    assert(command(s) is .Some(_))
+    let title = s.modal_field_1.value.clone()
+    s.modal_field_1.set("  ")
+    assert(command(s) is .None)
+    s.modal_field_1.set(title)
+    s.dialog = .CreatePullRequest { draft: false, base_branch: "feat/virtual-diff-gutter", account_idx: 0, stack_on: .None }
+    assert(command(s) is .None)
+    s.dialog = .CreatePullRequest { draft: false, base_branch: "main", account_idx: 99, stack_on: .Some(42) }
+    // Stacking is an Origin feature, and an account that doesn't fit falls back to one that does.
+    assert(command(s) is .Some(.CreatePullRequest { opts, .. }) && opts.stack_on is .None)
+    s.status.is_detached = true
+    assert(command(s) is .None)
+    let w = graft.dialogs.branch.open_window(s)
+    assert(w.rect_of(body_part("no-head")) is .Some(_) && w.rect_of(body_part("push")) is .None)
+}
+
+test "signing in is asked for without a matching account" {
+    let s = live_scene("create-pr")
+    s.store.accounts = []
+    let w = graft.dialogs.branch.open_window(s)
+    assert(w.rect_of(body_part("sign-in")) is .Some(_) && command(s) is .None)
+}
+
+test "an Origin pull request can be stacked" {
+    let s = live_scene("origin-pr")
+    let w = graft.dialogs.branch.open_window(s)
+    click(mut w, mut s, body_part("stack").child("chips").index(0).child("chip-1"))
+    assert(command(s) is .Some(.CreatePullRequest { opts, .. }) && opts.stack_on == .Some(42))
+}
+
+test "pushing from the pull request dialog keeps it open" {
+    let s = live_scene("create-pr")
+    let before = s.outbox.len()
+    let w = graft.dialogs.branch.open_window(s)
+    click(mut w, mut s, body_part("push").child("push-now"))
+    assert(s.outbox.len() == before + 1 && s.outbox[before].cmd is .Push { force_with_lease: false, .. })
+    assert(s.progress is .Some(_) && s.dialog is .CreatePullRequest { .. } && command(s) is .None)
+}
+
+test "rewording and dropping commits" {
+    let s = live_scene("reword")
+    assert(command(s) is .None)
+    s.modal_field_1.set(" New summary ")
+    s.modal_textarea.set("Body\n")
+    let w = graft.dialogs.branch.open_window(s)
+    assert(first_field(s.dialog) is .Some(id) && w.rect_of(id) is .Some(_))
+    click(mut w, mut s, graft.dialogs.branch.footer_button("confirm"))
+    assert(s.outbox[0].cmd is .RewordCommit { summary, description, .. } && summary == "New summary" && description == "Body")
+    let s = live_scene("drop-commit")
+    s.worker_up = false
+    send(mut s, .Submit)
+    assert(s.dialog is .DropCommitConfirm { .. })
+    s.worker_up = true
+    send(mut s, .Submit)
+    assert(s.outbox[0].cmd is .DropCommit { .. } && s.dialog == .None)
+}
+
+test "selected lines are discarded once" {
+    let s = live_scene("discard-lines")
+    assert(command(s) is .None)
+    s.pending_discard_selection = .Some((s.status.files[0].clone(), .All))
+    s.viewing_stash = true
+    assert(command(s) is .None)
+    s.viewing_stash = false
+    send(mut s, .Submit)
+    assert(s.outbox[0].cmd is .DiscardSelectedLines { .. })
+    assert(s.pending_discard_selection is .None && s.dialog == .None)
+}
+
+fn reflog_part(i: u64) -> ui.Id { body_part("entries").child("rows").child("list").index(i).child("row").child("entry") }
+
+test "the reflog copies, branches and resets" {
+    let s = live_scene("reflog")
+    let w = graft.dialogs.branch.open_window(s)
+    click(mut w, mut s, reflog_part(1).child("sha"))
+    assert(s.effects.len() == 1 && s.effects[0] is .Copy(sha) && sha == s.reflog_entries[1].sha)
+    click(mut w, mut s, reflog_part(1).child("actions").child("reset"))
+    assert(s.dialog is .ResetConfirm { short_sha, mode: .Mixed, .. } && short_sha == s.reflog_entries[1].short_sha)
+    s.dialog = .Reflog
+    graft.dialogs.branch.redraw(mut w, s)
+    click(mut w, mut s, reflog_part(2).child("actions").child("branch"))
+    assert(s.dialog is .CreateBranch { from_commit: .Some(sha), .. } && sha == s.reflog_entries[2].sha)
+}
+
+test "checking out a reflog entry closes the dialog" {
+    let s = live_scene("reflog")
+    s.progress = .Some(graft.git.GitProgress {})
+    send(mut s, .Checkout("abc"))
+    assert(s.dialog == .Reflog)
+    s.progress = .None
+    s.status.files = []
+    send(mut s, .Checkout("abc"))
+    assert(s.dialog == .None && s.outbox[0].cmd is .CheckoutCommit { .. })
+}
+
+test "a commit of the file history opens in the History tab" {
+    let s = live_scene("file-history")
+    let w = graft.dialogs.branch.open_window(s)
+    click(mut w, mut s, body_part("commits").child("rows").child("list").index(2).child("row").child("commit"))
+    assert(s.dialog == .None && s.active_tab == .History)
+    assert(s.selected_commit_shas == [s.commits[2].sha.clone()] && s.active_commit_file == .Some("apps/desktop/src/diff_view.rs"))
+    let details: u64 = 0
+    for r in s.outbox { if r.cmd is .LoadCommitDetails { .. } { details += 1 } }
+    assert(details == 1)
+}
+
+test "an unlisted commit of the file history is loaded too" {
+    let s = live_scene("file-history")
+    s.commits = []
+    let sha = s.file_history_commits[1].sha.clone()
+    send(mut s, .OpenCommit(sha.clone()))
+    let found = false
+    for r in s.outbox { if r.cmd is .LoadCommitDetails { commits, .. } && commits[0].sha == sha { found = true } }
+    assert(found)
+}
+
+test "copying a command includes what it printed" {
+    let e = graft.git.GitCommandLog { command: "git x", stdout_preview: " out\n", stderr: "err" }
+    assert(log_text(e) == "git x\nout\nerr")
+}
+
+test "a long command log draws only the lines in view" {
+    let s = live_scene("command-log")
+    let noise = std.text.join(["line $i" for i in 0..1500], "\n")
+    s.command_logs = [graft.git.GitCommandLog { id: i, command: "git run", exit_code: if i == 1 { 1 } else { 0 }, stderr: if i == 1 { noise.clone() } else { "" } } for i in 0..200]
+    let w = graft.dialogs.branch.open_window(s)
+    let list = body_part("commands").child("list")
+    let err = list.index(1).child("card").child("err").child("text")
+    assert(w.rect_of(err.child("line-3")) is .Some(_) && w.rect_of(err.child("line-900")) is .None)
+    send(mut s, .Scroll(13500.0))
+    graft.dialogs.branch.redraw(mut w, s)
+    assert(w.rect_of(err.child("line-900")) is .Some(_) && w.rect_of(list.index(0)) is .None)
+    send(mut s, .Scroll(9.0e6))
+    graft.dialogs.branch.redraw(mut w, s)
+    assert(w.rect_of(list.index(199)) is .Some(_))
+    click(mut w, mut s, graft.dialogs.branch.footer_button("clear"))
+    assert(s.command_logs.is_empty())
+}
+
+test "empty lists say so" {
+    let s = live_scene("reflog")
+    s.reflog_entries = []
+    s.file_history_commits = []
+    s.command_logs = []
+    let dialogs: Vec<graft.Dialog> = [.Reflog, .FileHistory { path: "a" }, .CommandLog]
+    for d in dialogs {
+        s.dialog = d.clone()
+        let w = graft.dialogs.branch.open_window(s)
+        assert(w.rect_of(body_part("empty")) is .Some(_))
+    }
+}
+
+test "log times follow the clock and the absolute-date setting" {
+    let s = live_scene("reflog")
+    let at = s.reflog_entries[0].timestamp
+    s.clock_secs = (at + 24 * 86400).to_f64()
+    assert(when(s, at) == "3 weeks ago")
+    s.store.prefs.prefer_absolute_dates = true
+    assert(when(s, 1796138000) == "Dec 1, 2026 15:13")
+}

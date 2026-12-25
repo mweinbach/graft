@@ -1,0 +1,122 @@
+/// Reads the host, owner and name out of remote URLs, and checks ref names before git sees them.
+namespace graft.git
+
+/// Whether `host` is a Cursor Origin forge: production, staging, test, or a subdomain of one.
+pub fn is_origin_host(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host.trim())
+    for base in ["origin.cursor.com", "origin-staging.cursor.com", "origin-test.cursor.com"] {
+        if lower == base || lower.ends_with(".$base") { return true }
+    }
+    false
+}
+
+/// Who hosts the remote at `url`, read from an HTTPS, SSH or scp-like address.
+pub fn parse_github_remote(url: str) -> RepoHost {
+    let .Some(parts) = split_remote_url(url.trim()) else { return .Other }
+    let path = parts.path.clone()
+    let origin = is_origin_host(parts.host)
+    if origin {
+        path = path.trim_bytes({ b => b == '/' })
+        path = path.strip_prefix("git/") ?? path
+        path = path.strip_suffix("/local") ?? path
+    }
+    path = path[0..path.rskip_bytes(path.len()) { b => b == '/' }].clone()
+    path = path.strip_suffix(".git") ?? path
+    let segments: Vec<str> = []
+    for segment in path.split("/") { if !segment.is_empty() { segments.push(segment.clone()) } }
+    if segments.len() != 2 { return .Other }
+    let owner = segments[0].clone()
+    let name = segments[1].clone()
+    if origin { return .Origin { owner, name, host: std.text.ascii_lower_str(parts.host) } }
+    let enterprise_host: Option<str> = if std.text.eq_ignore_ascii_case(parts.host, "github.com") { .None } else { .Some(parts.host.clone()) }
+    .GitHub { owner, name, enterprise_host }
+}
+
+/// The two halves of a remote address.
+pub struct RemoteParts {
+    pub host: str
+    pub path: str
+}
+
+/// `user@host:path` split into `user@host` and `path`, keeping a bracketed IPv6 host whole.
+pub fn split_scp_remote_url(url: str) -> Option<RemoteParts> {
+    if find_at(url, "@", 0) is .Some(at) && !contains_any(url[0..at], ":/\\") && url.matches_at(at + 1, "[") {
+        let close = url.find_from("]:", at + 2) catch { std.NotFound { .. } => return .None }
+        if close == at + 2 || contains_any(url[at + 2..close], "[]") { return .None }
+        return .Some(RemoteParts { host: url[0..close + 1].clone(), path: url[close + 2..url.len()].clone() })
+    }
+    let colon = url.find(":") catch { std.NotFound { .. } => return .None }
+    .Some(RemoteParts { host: url[0..colon].clone(), path: url[colon + 1..url.len()].clone() })
+}
+
+fn split_remote_url(url: str) -> Option<RemoteParts> {
+    let parts = RemoteParts { host: "", path: "" }
+    if find_at(url, "://", 0) is .Some(at) {
+        let scheme = std.text.ascii_lower_str(url[0..at].clone())
+        if scheme != "https" && scheme != "http" && scheme != "ssh" { return .None }
+        let slash = url.find_from("/", at + 3) catch { std.NotFound { .. } => return .None }
+        parts = RemoteParts { host: url[at + 3..slash].clone(), path: url[slash + 1..url.len()].clone() }
+    } else {
+        let .Some(scp) = split_scp_remote_url(url) else { return .None }
+        if !scp.host.contains("@") || scp.host.contains("/") { return .None }
+        parts = scp
+    }
+    let host = after_last_at(parts.host)
+    if host.starts_with("[") {
+        let close = host.find("]") catch { std.NotFound { .. } => return .None }
+        if close == 1 || (close + 1 < host.len() && host.byte(close + 1) != ':') { return .None }
+        host = host[0..close + 1].clone()
+    } else if find_at(host, ":", 0) is .Some(colon) {
+        host = host[0..colon].clone()
+    }
+    if host.is_empty() { return .None }
+    .Some(RemoteParts { host, path: parts.path.clone() })
+}
+
+fn after_last_at(authority: str) -> str {
+    let at = authority.rfind("@") catch { std.NotFound { .. } => return authority.clone() }
+    authority[at + 1..authority.len()].clone()
+}
+
+fn contains_any(text: str, set: str) -> bool {
+    for i in 0..text.len() { for j in 0..set.len() { if text.byte(i) == set.byte(j) { return true } } }
+    false
+}
+
+/// The host a git authentication error names, or `remote` when it names none.
+pub fn auth_host(stderr: str) -> str {
+    for marker in ["https://", "http://", "ssh://", "git@"] {
+        let at = std.text.find_fold_from(stderr, marker, 0) catch { std.NotFound { .. } => continue }
+        let start = at + marker.len()
+        let end = stderr.skip_bytes(start) { b =>
+            !(b == '/' || b == '?' || b == '#' || b == '\'' || b == '"' || b == ' ' || b == '\t' || b == '\r' || b == '\n')
+        }
+        let host = after_last_at(stderr[start..end].clone())
+        if host.starts_with("[") && find_at(host, "]", 0) is .Some(close) {
+            host = host[0..close + 1].clone()
+        } else if find_at(host, ":", 0) is .Some(colon) {
+            host = host[0..colon].clone()
+        }
+        return if host.is_empty() { "remote" } else { host }
+    }
+    "remote"
+}
+
+/// Refuses a branch, tag or remote ref name that git would reject or read as a flag.
+pub fn validate_ref_name(name: str) fails { Error } {
+    if name.trim().is_empty() { fail .InvalidInput("ref name cannot be empty") }
+    if name == "@" { fail .InvalidInput("ref name cannot be '@'") }
+    if name.starts_with("-") { fail .InvalidInput("ref name cannot start with '-': $name") }
+    if name.starts_with(".") || name.ends_with(".") { fail .InvalidInput("ref name cannot start or end with '.': $name") }
+    if name.starts_with("/") || name.ends_with("/") { fail .InvalidInput("ref name cannot start or end with '/': $name") }
+    if name.ends_with(".lock") { fail .InvalidInput("ref name cannot end with '.lock': $name") }
+    for part in name.split("/") {
+        if part.starts_with(".") || part.ends_with(".lock") { fail .InvalidInput("ref name contains invalid path component: $name") }
+    }
+    if name.contains("..") || name.contains("@{") || name.contains("//") { fail .InvalidInput("ref name contains invalid sequence: $name") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 0x20 || b == 0x7f { fail .InvalidInput("ref name contains invalid character: $name") }
+    }
+    if contains_any(name, "\\~^:?*[") { fail .InvalidInput("ref name contains invalid character: $name") }
+}

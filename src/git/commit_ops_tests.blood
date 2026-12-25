@@ -1,0 +1,335 @@
+namespace graft.git
+
+fn untracked(path: str) -> FileChange { FileChange { path: path.clone(), status: .Untracked } }
+
+fn find_change(files: Vec<FileChange>, path: str) -> FileChange fails { NotFound } {
+    for file in files { if file.path == path { return file.clone() } }
+    fail NotFound {}
+}
+
+fn commit_everything(mut g: Session, r: TestRepo, summary: str) -> UndoCommitInfo needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let files = read_status(mut g, r.path)?.files
+    create_commit(mut g, r.path, CommitRequest { summary: summary.clone(), files })?
+}
+
+/// The commit subjects reachable from HEAD, newest first.
+fn subjects(r: TestRepo) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } { r.git(["log", "--format=%s"])?.lines() }
+
+/// Leaves `main` and `side` with different content in `shared.txt`, on `main`.
+fn diverge(r: TestRepo) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    r.commit("shared.txt", "header\n", "base")?
+    let _ = r.git(["checkout", "-b", "side"])?
+    r.commit("shared.txt", "from side\n", "side change")?
+    let _ = r.git(["checkout", "main"])?
+    r.commit("shared.txt", "from main\n", "main change")?
+}
+
+test "commit, reword, commit again and undo" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("commit")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("hello.txt", "hello\n")?
+        let first = commit_everything(mut g, r, "Initial commit")?
+        assert first.sha == r.git(["rev-parse", "HEAD"])? && first.sha.starts_with(first.short_sha)
+        assert first.summary == "Initial commit" && first.timestamp > 1700000000
+
+        reword_commit(mut g, r.path, first.sha, "Reworded initial", "body line")?
+        assert r.git(["log", "-1", "--format=%s|%b"])? == "Reworded initial|body line"
+        let root = r.git(["rev-parse", "HEAD"])?
+
+        r.write("second.txt", "two\n")?
+        let _ = commit_everything(mut g, r, "Second commit")?
+        undo_last_commit(mut g, r.path)?
+        assert r.git(["rev-parse", "HEAD"])? == root
+        assert r.git(["diff", "--cached", "--name-only"])? == "second.txt"
+
+        checkout_commit(mut g, r.path, root)?
+        assert (try undo_last_commit(mut g, r.path)) is .Err(.InvalidInput(_))
+        assert r.git(["rev-parse", "HEAD"])? == root
+
+        let _ = r.git(["checkout", "main"])?
+        undo_last_commit(mut g, r.path)?
+        assert (try r.git(["rev-parse", "--verify", "HEAD"])).is_err()
+        assert r.read("hello.txt")? == "hello\n"
+    }
+}
+
+test "a commit takes only the chosen files, with their co-authors, and amend replaces it" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("choose")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("gone.txt", "bye\n", "base")?
+        r.commit("old name.txt", "one\ntwo\nthree\n", "more")?
+        std.sys.Fs.remove(r.file("gone.txt"))?
+        let _ = r.git(["mv", "old name.txt", "new name.txt"])?
+        r.write("skip.txt", "skip\n")?
+        r.write("take.txt", "take\n")?
+        let files = read_status(mut g, r.path)?.files
+        for f in mut files { if f.path == "skip.txt" { f.selection = .None } }
+        let people: Vec<CoAuthor> = [
+            CoAuthor { name: " Ann ", email: "ann@example.com" }
+            CoAuthor { name: "Bad\nName", email: "x@example.com" }
+            CoAuthor { name: "Eve <e>", email: "e@example.com" }
+            CoAuthor { name: "Bob", email: "bob@example.com" }
+        ]
+        let info = create_commit(mut g, r.path, CommitRequest { summary: " Pick ", description: "why\n# not a comment", co_authors: people, files })?
+        assert info.summary == "Pick" && info.co_authors.len() == 4
+        assert r.git(["log", "-1", "--format=%B"])? == "Pick\n\nwhy\n# not a comment\n\nCo-authored-by: Ann <ann@example.com>\nCo-authored-by: Bob <bob@example.com>"
+        assert r.git(["ls-tree", "--name-only", "HEAD"])?.lines() == ["new name.txt", "take.txt"]
+        assert r.git(["status", "--porcelain"])? == "?? skip.txt"
+
+        let _ = create_commit(mut g, r.path, CommitRequest { summary: "Amended", amend: true, files: [untracked("skip.txt")] })?
+        assert subjects(r)? == ["Amended", "more", "base"]
+        assert r.git(["status", "--porcelain"])? == ""
+
+        let refused = CommitRequest { summary: " ", co_authors: [CoAuthor { name: "Ann", email: "a@b" }] }
+        assert (try create_commit(mut g, r.path, refused)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "only the chosen lines are committed" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("lines")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("notes.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base")?
+        r.write("notes.txt", "a_changed\nb\nc\nd\ne\nf\ng\nh_changed\n")?
+        let file = find_change(read_status(mut g, r.path)?.files, "notes.txt")?
+        let lines = read_working_tree_diff(mut g, r.path, file, false, 3, true)?.diffable_lines()
+        assert lines.len() == 4
+        file.selection = .Partial([lines[0], lines[1]])
+        let _ = create_commit(mut g, r.path, CommitRequest { summary: "first change only", files: [file] })?
+        assert r.git(["show", "HEAD:notes.txt"])? == "a_changed\nb\nc\nd\ne\nf\ng\nh"
+        assert r.read("notes.txt")? == "a_changed\nb\nc\nd\ne\nf\ng\nh_changed\n"
+    }
+}
+
+test "one line of a staged new file, and part of a renamed one, can be committed" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("new-lines")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("was.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "base")?
+        r.write("new.txt", "line1\nline2\nline3\n")?
+        let _ = r.git(["add", "new.txt"])?
+        let file = find_change(read_status(mut g, r.path)?.files, "new.txt")?
+        assert file.status == .New
+        let first = read_working_tree_diff(mut g, r.path, file, false, 3, true)?.diffable_lines()[0]
+        file.selection = .Partial([first])
+        let _ = create_commit(mut g, r.path, CommitRequest { summary: "first line", files: [file] })?
+        assert r.git(["show", "HEAD:new.txt"])? == "line1"
+        assert r.read("new.txt")? == "line1\nline2\nline3\n"
+
+        let _ = r.git(["checkout", "new.txt"])?
+        let _ = r.git(["mv", "was.txt", "now.txt"])?
+        r.write("now.txt", "one\n2\n3\n4\n5\n6\n7\n8\nnine\n")?
+        let _ = r.git(["add", "-A"])?
+        let moved = find_change(read_status(mut g, r.path)?.files, "now.txt")?
+        assert moved.status == .Renamed && moved.old_path == .Some("was.txt")
+        let lines = read_working_tree_diff(mut g, r.path, moved, false, 3, true)?.diffable_lines()
+        moved.selection = .Partial([lines[0], lines[1]])
+        let _ = create_commit(mut g, r.path, CommitRequest { summary: "rename", files: [moved] })?
+        assert r.git(["show", "HEAD:now.txt"])? == "one\n2\n3\n4\n5\n6\n7\n8\n9"
+        assert !r.git(["ls-tree", "--name-only", "HEAD"])?.contains("was.txt")
+    }
+}
+
+test "a failed commit puts the index back" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("restore")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("staged.txt", "keep staged\n")?
+        r.write("other.txt", "other\n")?
+        let _ = r.git(["add", "staged.txt"])?
+        let blank = CommitRequest { summary: "   ", files: [untracked("other.txt")] }
+        assert (try create_commit(mut g, r.path, blank)) is .Err(.CommandFailed { .. })
+        assert r.git(["diff", "--cached", "--name-only"])? == "staged.txt"
+        let status = read_status(mut g, r.path)?
+        assert status.is_unborn && find_change(status.files, "staged.txt")?.staged_status == .Some('A')
+
+        let _ = r.git(["commit", "-m", "first"])?
+        r.write("staged.txt", "staged edit\n")?
+        let _ = r.git(["add", "staged.txt"])?
+        r.write("staged.txt", "later edit\n")?
+        assert (try create_commit(mut g, r.path, blank)) is .Err(.CommandFailed { .. })
+        let missing = CommitRequest { summary: "missing", files: [untracked("other.txt"), untracked("nowhere.txt")] }
+        assert (try create_commit(mut g, r.path, missing)) is .Err(.CommandFailed { .. })
+        assert r.git(["show", ":staged.txt"])? == "staged edit"
+        assert r.git(["status", "--porcelain"])? == "MM staged.txt\n?? other.txt"
+        assert subjects(r)? == ["first"]
+        for entry in std.sys.Fs.list(r.file(".git"))? { assert !entry.name.contains("tmp") && entry.name != "index.lock" }
+    }
+}
+
+test "a file whose name looks like a pattern is committed alone" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("pattern")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("i.ts", "one\n", "base")?
+        r.write("i.ts", "two\n")?
+        r.write("[id].ts", "page\n")?
+        let _ = create_commit(mut g, r.path, CommitRequest { summary: "page", files: [untracked("[id].ts")] })?
+        assert r.git(["show", "--name-only", "--format=", "HEAD"])? == "[id].ts"
+        assert r.git(["status", "--porcelain"])? == "M i.ts"
+    }
+}
+
+test "nothing is committed while files conflict" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("conflicted")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        let .Err(.Conflict { files }) = try merge_branch(mut g, r.path, "side", false) else { assert false; return }
+        assert files == [ConflictFile { path: "shared.txt", conflict_markers: 1, our_status: "U", their_status: "U" }]
+        assert (try create_commit(mut g, r.path, CommitRequest { summary: "no" })) is .Err(.Conflict { .. })
+        assert r.git(["ls-files", "-u"])? != ""
+    }
+}
+
+test "cherry-picks apply oldest first, and a merge against its first parent" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("pick")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("base.txt", "base\n", "base")?
+        create_branch(mut g, r.path, "feature", .None)?
+        r.commit("feat.txt", "one\n", "feat 1")?
+        let one = r.git(["rev-parse", "HEAD"])?
+        r.commit("feat.txt", "one\ntwo\n", "feat 2")?
+        let two = r.git(["rev-parse", "HEAD"])?
+        create_branch(mut g, r.path, "sub", .None)?
+        r.commit("sub.txt", "sub line\n", "sub commit")?
+        switch_branch(mut g, r.path, "feature", false, false)?
+        let _ = r.git(["merge", "--no-ff", "sub", "-m", "merge sub"])?
+        let merge = r.git(["rev-parse", "HEAD"])?
+
+        cherry_pick_commits(mut g, r.path, "main", [two, one])?
+        assert subjects(r)? == ["feat 2", "feat 1", "base"]
+        cherry_pick_commits(mut g, r.path, "main", [merge])?
+        assert r.read("sub.txt")? == "sub line\n"
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "main"
+
+        assert (try cherry_pick_commits(mut g, r.path, "main", [])) is .Err(.InvalidInput(_))
+        assert (try cherry_pick_commits(mut g, r.path, "--orphan", ["HEAD"])) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a cherry-pick that conflicts can be aborted" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("pick-conflict")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        diverge(r)?
+        let head = r.git(["rev-parse", "HEAD"])?
+        assert (try cherry_pick_commits(mut g, r.path, "main", ["side"])) is .Err(.Conflict { .. })
+        let op = read_status(mut g, r.path)?.operation
+        assert op is .CherryPicking { .. }
+        abort_operation(mut g, r.path, op)?
+        assert r.git(["rev-parse", "HEAD"])? == head && r.read("shared.txt")? == "from main\n"
+        assert read_status(mut g, r.path)?.operation is .None
+    }
+}
+
+test "reverting undoes a commit, or a merge against its first parent" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("revert")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("main.txt", "main\n", "main")?
+        create_branch(mut g, r.path, "side", .None)?
+        r.commit("side.txt", "side\n", "side")?
+        let _ = r.git(["checkout", "main"])?
+        let _ = r.git(["merge", "--no-ff", "side", "-m", "merge side"])?
+        revert_commit(mut g, r.path, "HEAD")?
+        assert !std.sys.Fs.exists(r.file("side.txt"))? && std.sys.Fs.exists(r.file("main.txt"))?
+        assert subjects(r)?[0] == "Revert \"merge side\""
+        revert_commit(mut g, r.path, "HEAD")?
+        assert std.sys.Fs.exists(r.file("side.txt"))?
+    }
+}
+
+test "a revert that conflicts can be continued" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("revert-conflict")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        r.commit("a.txt", "2\n", "two")?
+        r.commit("a.txt", "3\n", "three")?
+        assert (try revert_commit(mut g, r.path, r.git(["rev-parse", "HEAD~1"])?)) is .Err(.Conflict { .. })
+        let op = read_status(mut g, r.path)?.operation
+        assert op is .Reverting { .. }
+        assert (try continue_operation(mut g, r.path, op)) is .Err(.Conflict { .. })
+        resolve_conflict_side(mut g, r.path, "a.txt", true)?
+        continue_operation(mut g, r.path, op)?
+        assert r.read("a.txt")? == "1\n" && subjects(r)?[0] == "Revert \"two\""
+    }
+}
+
+test "reset moves the branch and keeps or drops the changes" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("reset")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        let one = r.git(["rev-parse", "HEAD"])?
+        r.commit("a.txt", "2\n", "two")?
+        let two = r.git(["rev-parse", "HEAD"])?
+        reset_to_commit(mut g, r.path, one, .Soft)?
+        assert r.git(["status", "--porcelain"])? == "M  a.txt"
+        reset_to_commit(mut g, r.path, two, .Soft)?
+        reset_to_commit(mut g, r.path, one, .Mixed)?
+        assert r.git(["diff", "--cached", "--name-only"])? == "" && r.read("a.txt")? == "2\n"
+        reset_to_commit(mut g, r.path, two, .Hard)?
+        reset_to_commit(mut g, r.path, one, .Hard)?
+        assert r.read("a.txt")? == "1\n"
+        assert (try reset_to_commit(mut g, r.path, "--hard", .Hard)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "the reflog splits what happened from its message" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("reflog")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        assert read_reflog(mut g, r.path, 10)?.is_empty()
+        r.commit("a.txt", "1\n", "add: a file")?
+        r.commit("a.txt", "2\n", "change")?
+        let entries = read_reflog(mut g, r.path, 10)?
+        assert entries.len() == 2
+        assert entries[0].selector == "HEAD@{0}" && entries[0].action == "commit" && entries[0].message == "change"
+        assert entries[1].action == "commit (initial)" && entries[1].message == "add: a file"
+        assert entries[0].sha == r.git(["rev-parse", "HEAD"])? && entries[0].timestamp > 1700000000
+        assert read_reflog(mut g, r.path, 1)?.len() == 1
+    }
+}
+
+test "tags are made, listed, and deleted here and on the remote" {
+    provide { std.sys.Host } {
+        let remote = TestRepo.open("tag-remote")?
+        defer TestRepo.close(move remote)
+        let r = TestRepo.open("tags")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        let head = r.git(["rev-parse", "HEAD"])?
+        create_tag(mut g, r.path, "light", head, .None)?
+        create_tag(mut g, r.path, "rel/v1", head, .Some("Version 1"))?
+        let tags = list_tags(mut g, r.path)?
+        assert tags.len() == 2
+        for tag in tags { assert tag.target_sha == head && tag.is_annotated == (tag.name == "rel/v1") }
+        let _ = r.git(["remote", "add", "origin", remote.path.clone()])?
+        let _ = r.git(["push", "origin", "--tags"])?
+        delete_tag(mut g, r.path, "light", false)?
+        delete_tag(mut g, r.path, "rel/v1", true)?
+        assert list_tags(mut g, r.path)?.is_empty()
+        assert remote.git(["tag"])? == "light"
+        assert (try create_tag(mut g, r.path, "-d", head, .None)) is .Err(.InvalidInput(_))
+        assert (try delete_tag(mut g, r.path, "a b", false)) is .Err(.InvalidInput(_))
+    }
+}

@@ -1,0 +1,154 @@
+/// The prompt that asks a model for a commit message, and reading the message out of its answer.
+namespace graft.git
+
+const MAX_PROMPT_DIFF_BYTES: u64 = 24000
+const RECENT_COMMITS_TIMEOUT: u64 = 5
+const LOCKFILES: [str; 12] = [
+    "cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "uv.lock"
+    "poetry.lock", "gemfile.lock", "go.sum", "composer.lock", "podfile.lock", "package.resolved"
+]
+const COMMIT_INSTRUCTIONS: str = "Write a git commit message for the changes below. Output ONLY the raw commit message with no markdown fences, no commentary, no \"Summary:\" prefix, and no wrapping quotes.
+Rules:
+- Line 1: concise imperative summary, ideally <= 50 characters, max 72 characters, no trailing period.
+- Optional blank line followed by a short body (1-3 concise bullets or sentences explaining why and key changes); omit the body for trivial changes.
+- Match the style of recent commits if consistent (e.g. conventional commits if used).
+- Base the message strictly on the supplied diff; do not mention files not shown.
+"
+
+fn commit_prompt(branch: str, subjects: Vec<str>, diff: str) -> str {
+    let out = COMMIT_INSTRUCTIONS.clone()
+    if !branch.trim().is_empty() { out.push("\nBranch: ${branch.trim()}\n") }
+    if !subjects.is_empty() {
+        out.push("\nRecent commits:\n")
+        for subject in subjects { out.push("- $subject\n") }
+    }
+    out.push("\n")
+    out.push(diff)
+    out
+}
+
+/// The last five commit subjects; none when the history can't be read.
+fn recent_subjects(mut g: Session, repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let .Ok(output) = try run_git_allow_fail(mut g, repo, ["log", "-n", "5", "--format=%s"], RECENT_COMMITS_TIMEOUT) else { return [] }
+    let subjects: Vec<str> = []
+    if output.exit_code == 0 {
+        for line in output.text().lines() { if !line.trim().is_empty() { subjects.push(line.trim()) } }
+    }
+    subjects
+}
+
+/// The selected files and as much of their selected changes as fits in `max_bytes`.
+fn selected_diff(mut g: Session, repo: str, files: Vec<FileChange>, max_bytes: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let listing = "Files:\n"
+    let diff = ""
+    let truncated = false
+    let omitted: u64 = 0
+    for file in files {
+        if file.selection.is_none() { continue }
+        let renamed = if file.old_path is .Some(old) { " <- $old" } else { "" }
+        let locked = is_lockfile(file.path)
+        let note = if locked { " (lockfile diff omitted)" } else { "" }
+        listing.push("- ${file.status.short_label()} ${file.path}$renamed (+${file.additions} -${file.deletions})$note\n")
+        if locked { continue }
+        if truncated || diff.len() >= max_bytes {
+            truncated = true
+            omitted += 1
+            continue
+        }
+        let partial = file.selection is .Partial(_)
+        let section = match try read_working_tree_diff(mut g, repo, file, false, 3, partial) {
+            .Ok(data) => prompt_section(file, data)
+            .Err(_) => "--- ${file.path}: diff unavailable\n"
+        }
+        let room = max_bytes - diff.len()
+        if section.len() > room {
+            diff.push(section[0..section.floor_char_boundary(room)])
+            truncated = true
+        } else {
+            diff.push(section)
+            if !section.is_empty() && !section.ends_with("\n") { diff.push("\n") }
+        }
+    }
+    if truncated { diff.push(if omitted > 0 { "\n... (diff truncated; $omitted more file(s) omitted)" } else { "\n... (diff truncated)" }) }
+    if diff.is_empty() { listing } else { "$listing\nDiff:\n$diff" }
+}
+
+fn prompt_section(file: FileChange, data: FileDiffData) -> str {
+    if file.selection is .Partial(_) {
+        if build_partial_patch(data, file.selection, false) is .Some(patch) && !patch.trim().is_empty() { return patch }
+        return "--- ${file.path}: no selected diff lines\n"
+    }
+    let what = match data.kind {
+        .Text { hunks, .. } => return if data.raw_patch.trim().is_empty() { rebuild_patch(file.path, hunks) } else { data.raw_patch.clone() }
+        .Binary { .. } => "binary file diff omitted"
+        .Image { .. } => "image file diff omitted"
+        .LargeText { .. } => "large file diff omitted"
+        .Submodule(_) => "submodule diff omitted"
+        .Empty => "empty diff"
+    }
+    "--- ${file.path}: $what\n"
+}
+
+fn rebuild_patch(path: str, hunks: Vec<DiffHunk>) -> str {
+    let out = "--- $path\n+++ $path\n"
+    for hunk in hunks {
+        out.push("${hunk.header}\n")
+        for line in hunk.lines {
+            let mark = match line.kind {
+                .Context => " "
+                .Added => "+"
+                .Removed => "-"
+                .HunkHeader => continue
+            }
+            out.push("$mark${line.text}\n")
+        }
+    }
+    out
+}
+
+/// Whether `path` is a dependency lockfile, whose diff says nothing worth a model's attention.
+fn is_lockfile(path: str) -> bool {
+    let name = std.text.ascii_lower_str(base_name(path.replace("\\", "/")))
+    for lockfile in LOCKFILES { if name == lockfile { return true } }
+    false
+}
+
+/// Splits a model's answer into summary and description, dropping the fences, labels and quotes
+/// models add despite the instructions.
+fn parse_commit_message(raw: str) -> GeneratedCommitMessage fails { Error } {
+    let lines = strip_code_fence(raw.trim()).lines()
+    let at: u64 = 0
+    while at < lines.len() && lines[at].trim().is_empty() { at += 1 }
+    let summary = if at < lines.len() { strip_wrapping_quotes(lines[at].trim()) } else { "" }
+    summary = strip_label(summary, ["summary:", "subject:", "commit message:"]).trim()
+    summary = strip_wrapping_quotes(summary)
+    summary = summary[0..summary.rskip_bytes(summary.len()) { b => b == '.' }].trim()
+    if summary.is_empty() { fail .InvalidInput("Generated commit message was empty.") }
+
+    let description = std.text.join(lines.slice(at + 1, lines.len()), "\n").trim()
+    let body = strip_label(description, ["description:", "body:"])
+    if body.is_empty() || std.text.is_ascii_space(body.byte(0)) { description = body.trim() }
+    GeneratedCommitMessage { summary, description }
+}
+
+/// The text inside a Markdown code fence that wraps all of `text`.
+fn strip_code_fence(text: str) -> str {
+    if !text.starts_with("```") { return text.clone() }
+    let parts = text.split_once("\n") catch { std.NotFound { .. } => return text.clone() }
+    let inner = parts.after.trim_end().strip_suffix("```") catch { std.NotFound { .. } => return text.clone() }
+    if inner.is_empty() || inner.ends_with("\n") { inner.trim() } else { text.clone() }
+}
+
+fn strip_wrapping_quotes(text: str) -> str {
+    let n = text.len()
+    if n < 2 { return text.clone() }
+    let quote = text.byte(0)
+    if quote != text.byte(n - 1) || !(quote == '"' || quote == '\'' || quote == '`') { return text.clone() }
+    text[1..n - 1].trim()
+}
+
+/// `text` without the first of `labels` it starts with, in any letter case.
+fn strip_label(text: str, labels: Vec<str>) -> str {
+    for label in labels { if starts_with_fold(text, label) { return text[label.len()..].clone() } }
+    text.clone()
+}

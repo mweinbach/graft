@@ -1,0 +1,104 @@
+/// The menu bar: GitHub Desktop's menus, running the same commands as the shortcuts.
+namespace graft
+
+/// Every command, at the position that is its menu item's number minus one.
+const MENU_COMMANDS: [AppCommand; 33] = [
+    .About, .Preferences, .NewRepository, .AddLocalRepository, .CloneRepository, .ShowChanges, .ShowHistory,
+    .ShowRepositoryList, .ShowBranchesList, .ShowWorktreesList, .FilterChangedFiles, .Push, .Pull, .Fetch, .OpenInEditor,
+    .OpenInTerminal, .ViewOnGitHub, .NewWorktree, .RepositorySettings, .NewBranch, .MergeIntoCurrentBranch,
+    .CreatePullRequest, .GenerateCommitMessage, .StashAllChanges, .DiscardAllChanges, .CommandPalette, .ToggleSplitDiff,
+    .ToggleAllBranches, .OpenReflog, .OpenCommandLog, .RefreshRepository, .PruneWorktrees, .KeyboardShortcuts,
+]
+
+const ENABLED: u64 = 1
+const CHECKED: u64 = 2
+const SHIFT: u64 = 1
+
+/// The command of menu item `id`.
+pub fn menu_command(id: u32) -> Option<AppCommand> {
+    let at = id.to_u64()
+    if at == 0 || at > MENU_COMMANDS.len() { .None } else { .Some(MENU_COMMANDS[at - 1]) }
+}
+
+/// The ⌘ key of `command` in the menu bar, and whether it takes shift.
+fn menu_key(command: AppCommand) -> (str, u64) {
+    for ch in CHORDS.chars() {
+        let code: u32 = ch
+        for shift in [false, true] {
+            if chord_command(code, shift) == .Some(command) {
+                let key = ""
+                std.text.push_char(mut key, ch)
+                return (key, if shift { SHIFT } else { 0 })
+            }
+        }
+    }
+    ("", 0)
+}
+
+struct MenuSpec { text: str = "" }
+
+fn MenuSpec.menu(mut m: MenuSpec, title: str) { m.text.push("menu\t$title\n") }
+
+fn MenuSpec.line(mut m: MenuSpec) { m.text.push("line\n") }
+
+fn MenuSpec.item(mut m: MenuSpec, s: AppState, title: str, command: AppCommand) {
+    let id: u64 = 1
+    for c in MENU_COMMANDS { if c == command { break }; id += 1 }
+    let (key, mods) = menu_key(command)
+    let on = (command == .ToggleSplitDiff && s.store.prefs.diff_mode == .Split) || (command == .ToggleAllBranches && s.store.prefs.history_all_branches)
+    let flags = (if s.can_run(command) { ENABLED } else { 0 }) | (if on { CHECKED } else { 0 })
+    m.text.push("item\t$id\t$title\t$key\t$mods\t$flags\n")
+}
+
+/// The menus as `Native.menu_set` reads them, for the state `s`.
+pub fn menu_spec(s: AppState) -> str {
+    let m = MenuSpec {}
+    m.menu("Graft")
+    m.item(s, "About Graft", .About)
+    m.line()
+    m.item(s, "Settings…", .Preferences)
+    m.line()
+    m.menu("File")
+    m.item(s, "New Repository…", .NewRepository)
+    m.item(s, "Add Local Repository…", .AddLocalRepository)
+    m.item(s, "Clone Repository…", .CloneRepository)
+    m.menu("View")
+    m.item(s, "Show Changes", .ShowChanges)
+    m.item(s, "Show History", .ShowHistory)
+    m.item(s, "Command Palette…", .CommandPalette)
+    m.item(s, "Toggle Split Diff", .ToggleSplitDiff)
+    m.item(s, "Show All Branches", .ToggleAllBranches)
+    m.item(s, "Git Command Log…", .OpenCommandLog)
+    m.line()
+    m.item(s, "Show Repository List", .ShowRepositoryList)
+    m.item(s, "Show Branches List", .ShowBranchesList)
+    m.item(s, "Show Worktrees List", .ShowWorktreesList)
+    m.line()
+    m.item(s, "Filter Changed Files", .FilterChangedFiles)
+    m.line()
+    m.menu("Repository")
+    m.item(s, "Push", .Push)
+    m.item(s, "Pull", .Pull)
+    m.item(s, "Fetch", .Fetch)
+    m.item(s, "Refresh", .RefreshRepository)
+    m.item(s, "Reflog / Recovery…", .OpenReflog)
+    m.line()
+    m.item(s, "Open in External Editor", .OpenInEditor)
+    m.item(s, "Open in Terminal", .OpenInTerminal)
+    m.item(s, "View on GitHub / Origin", .ViewOnGitHub)
+    m.line()
+    m.item(s, "New Worktree…", .NewWorktree)
+    m.item(s, "Prune Worktrees", .PruneWorktrees)
+    m.item(s, "Repository Settings…", .RepositorySettings)
+    m.menu("Branch")
+    m.item(s, "New Branch…", .NewBranch)
+    m.item(s, "Create Pull Request…", .CreatePullRequest)
+    m.item(s, "Merge into Current Branch…", .MergeIntoCurrentBranch)
+    m.line()
+    m.item(s, "Generate Commit Message", .GenerateCommitMessage)
+    m.item(s, "Stash All Changes", .StashAllChanges)
+    m.item(s, "Discard All Changes…", .DiscardAllChanges)
+    m.menu("Help")
+    m.item(s, "Keyboard Shortcuts", .KeyboardShortcuts)
+    m.text
+}

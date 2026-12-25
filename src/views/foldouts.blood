@@ -1,0 +1,374 @@
+/// The panels that drop from the toolbar: repositories, worktrees, branches and pull requests.
+namespace graft.foldouts
+
+/// A list entry by identity, so a refresh between drawing and clicking cannot shift it.
+@derive(Eq)
+pub enum Pick {
+    Repo(str)
+    Worktree(str)
+    Branch { name: str, is_remote: bool }
+    Pull(u64)
+}
+
+pub enum Msg {
+    /// Step the keyboard selection through a list shown `room` points tall.
+    Move { down: bool, room: f32 }
+    /// Open what the keyboard selection is on.
+    Activate
+    Choose(Pick)
+    Tab(graft.BranchFoldoutTab)
+    Scroll(f32)
+    NewWorktree
+    NewBranch
+    Merge
+    Refresh
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    scroll: f32 = 0.0
+}
+
+const TOP_BAR_H: f32 = 46.0
+const FOOTER_H: f32 = 46.0
+const TAB_BAR_MARK_H: f32 = 3.0
+const PAD: f32 = 10.0
+const ADD_MENU_W: f32 = 220.0
+
+/// Where a panel hangs and how much of its height the list gets.
+@derive(Copy, Eq, Show)
+struct Panel {
+    x: f32
+    w: f32
+    h: f32
+    list_h: f32
+}
+
+/// The panel for `content` points of rows in a `win_w` by `win_h` window.
+fn panel_at(s: graft.AppState, content: f32, win_w: f32, win_h: f32) -> Panel {
+    let at = graft.toolbar.segment(graft.toolbar.frames(s, win_w), s.foldout)
+    let (x, wide, max_h, chrome): (f32, f32, f32, f32) = match s.foldout {
+        .Worktrees => (at.x - 1.0, 340.0, 460.0, TOP_BAR_H + FOOTER_H)
+        .Branches => (at.x - 1.0, 365.0, 560.0, graft.theme.TAB_BAR_H + TOP_BAR_H + FOOTER_H)
+        _ => (0.0, std.num.max(s.sidebar_width, 280.0), 540.0, TOP_BAR_H)
+    }
+    let w = std.num.min(wide, win_w)
+    let limit = std.num.min(max_h, std.num.max(win_h - graft.theme.TOOLBAR_H, 0.0))
+    let list_h = std.num.min(content, std.num.max(limit - chrome, 0.0))
+    Panel { x: std.num.clamp(x, 0.0, win_w - w), w, h: std.num.min(chrome + list_h, limit), list_h }
+}
+
+/// The filter's focus id.
+fn filter_id() -> ui.Id {
+    graft.kit.field_at(ui.key("graft-root").child("foldout").child("layer").child("place").child("panel").child("body").child("filter-bar").child("content"), "filter")
+}
+
+/// The open panel's filter, which takes the caret when it appears.
+pub fn first_field(s: graft.AppState) -> Option<ui.Id> { if s.foldout == .None { .None } else { .Some(filter_id()) } }
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    if s.foldout == .None || (s.foldout == .Worktrees && !s.shows_worktrees()) { return }
+    let list = rows(s)
+    let vp = v.vp()
+    let p = panel_at(s, content_h(list), vp.w, vp.h)
+    v.col("foldout", ui.Box { h: .Fill, pad: ui.Insets { top: graft.theme.TOOLBAR_H } }) { mut v =>
+        let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.foldout_scrim) })
+        v.stack("layer", ui.Box { style: scrim, h: .Fill }) { mut v =>
+            v.key(.Down, graft.kit.no_mods(), .Foldouts(.Move { down: true, room: p.list_h }))
+            v.key(.Up, graft.kit.no_mods(), .Foldouts(.Move { down: false, room: p.list_h }))
+            v.rect("backdrop", ui.Box.fill())
+            v.on_click(.CloseFoldout)
+            v.describe(0, "Close")
+            v.row("place", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: p.x } }) { mut v => panel(s, t, mut v, p, list) }
+        }
+    }
+}
+
+/// The open segment's surface carried downward: hairlines on every side but the top, and on the
+/// left only when the panel is not at the window's edge.
+fn panel(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: Panel, list: Vec<Row>) {
+    let radii = ui.CornerRadii { br: graft.theme.RADIUS, bl: graft.theme.RADIUS }
+    let face = v.style(ui.Style { overlay: false, clip_children: true, bg: .Some(t.toolbar_active_bg), border_w: 0.0, radii: .Some(radii), ..graft.kit.floating(t, 0.0) })
+    v.stack("panel", ui.Box { style: face, w: graft.kit.pt(p.w), h: graft.kit.pt(p.h) }) { mut v =>
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            match s.foldout {
+                .Worktrees => worktree_panel(s, t, mut v, p, list)
+                .Branches => branch_panel(s, t, mut v, p, list)
+                _ => repo_panel(s, t, mut v, p, list)
+            }
+        }
+        v.row("frame", ui.Box { h: .Fill }) { mut v =>
+            let out: f32 = if s.foldout == .Repositories { 8.0 } else { 0.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0 - out, y: -8.0, w: p.w + out, h: p.h + 8.0 }, fill: ui.Color.clear(), radius: graft.theme.RADIUS, border_w: 1.0, border_color: t.border })
+        }
+    }
+    v.on_input { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+}
+
+@derive(Copy, Eq)
+enum Side {
+    Top
+    Bottom
+}
+
+/// A 46-point bar with a hairline on `side`.
+fn bar(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, side: Side, body: |mut ui.View<graft.Msg>| -> ()) {
+    v.stack(key, ui.Box { h: graft.kit.pt(TOP_BAR_H) }) { mut v =>
+        v.col("edge", ui.Box { h: .Fill, justify: if side == .Top { .Start } else { .End } }) { mut v => graft.kit.h_line(mut v, "line", t.border) }
+        v.row("content", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => body(mut v) }
+    }
+}
+
+/// The filter and what stands right of it. Up, Down and Return in the filter work the list.
+fn filter_bar(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, p: Panel, placeholder: str, f: ui.TextField, id: graft.FieldId, action: |mut ui.View<graft.Msg>| -> ()) {
+    bar(mut v, t, "filter-bar", .Bottom) { mut v =>
+        graft.kit.input_with(mut v, t, "filter", placeholder, f, id, .Some(.Foldouts(.Activate))) { mut v =>
+            v.on_key(.Down, graft.kit.no_mods(), .Foldouts(.Move { down: true, room: p.list_h }))
+            v.on_key(.Up, graft.kit.no_mods(), .Foldouts(.Move { down: false, room: p.list_h }))
+        }
+        action(mut v)
+    }
+}
+
+fn list_view(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: Panel, list: Vec<Row>) {
+    let total = content_h(list)
+    let y = graft.kit.clamp_scroll(s.foldouts_ui.scroll, total, p.list_h)
+    let first: u64 = 0
+    let top: f32 = 0.0
+    while first + 1 < list.len() && top + list[first].height() <= y {
+        top += list[first].height()
+        first += 1
+    }
+    let end = first
+    let bottom = top
+    while end < list.len() && bottom < y + p.list_h {
+        bottom += list[end].height()
+        end += 1
+    }
+    let at = selected_row(list, s.foldout_selected_index)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("list", ui.Box { style: clip, h: graft.kit.pt(p.list_h) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: top - y, sticky: .None, count: list.len() }) { mut v =>
+            for i in first..end {
+                v.stack_ix(i, ui.Box { h: graft.kit.pt(list[i].height()) }) { mut v => row(s, t, mut v, list[i], at == .Some(i), p.w) }
+            }
+        }
+        graft.kit.scroll_thumb(mut v, t, y, total, p.list_h)
+    }
+    // A wheel or right press reaches only the innermost handler, so the list answers for its rows.
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => {
+                let to = graft.kit.clamp_scroll(y + dy, total, p.list_h)
+                if to == y { .Pass } else { .Send(.Foldouts(.Scroll(to))) }
+            }
+            .Down { button: .Right, .. } => {
+                let items = if row_at(list, y + e.y) is .Some(i) { row_menu(s, list[i]) } else { [] }
+                if items.is_empty() { .Pass } else { .Send(.OpenMenu(graft.ContextMenuState { x: e.rect.x + e.x, y: e.rect.y + e.y, items: move items })) }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn repo_panel(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: Panel, list: Vec<Row>) {
+    filter_bar(mut v, t, p, "Filter", s.repo_filter, .RepoFilter) { mut v => add_button(mut v, t, p.w) }
+    list_view(s, t, mut v, p, list)
+}
+
+/// The look of a secondary button, for ones that hold an icon.
+fn raised(t: graft.theme.Theme, enabled: bool) -> ui.Style {
+    ui.Style {
+        radius: graft.theme.RADIUS
+        bg: .Some(t.secondary_btn_bg)
+        hover_bg: .Some(if enabled { t.secondary_btn_hover_bg } else { t.secondary_btn_bg })
+        pressed_bg: .Some(if enabled { graft.theme.mix(t.secondary_btn_hover_bg, t.text, 0.08) } else { t.secondary_btn_bg })
+        border_w: if t.dark { 0.5 } else { 1.0 }
+        border: .Some(if t.dark { t.wash(ui.Color.from_rgb(0xffffff, 1.0), 0.2) } else { t.border })
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: if t.dark { 0.4 } else { 0.04 }
+        opacity: if enabled { 1.0 } else { 0.5 }
+    }
+}
+
+fn add_menu() -> Vec<graft.ContextMenuItem> {
+    [
+        graft.kit.menu_item("Clone repository…", "", true, .OpenCloneDialog),
+        graft.kit.menu_item("Create new repository…", "", true, .OpenCreateRepoDialog),
+        graft.kit.menu_item("Add existing repository…", "", true, .OpenAddLocalDialog),
+    ]
+}
+
+fn add_button(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, panel_w: f32) {
+    let style = v.style(raised(t, true))
+    v.row("add", ui.Box { style, w: .Hug, h: graft.kit.pt(graft.theme.CONTROL_H), gap: 5.0, align: .Center, pad: ui.Insets { left: 10.0, right: 7.0 } }) { mut v =>
+        graft.kit.line_w(mut v, "label", "Add", .Hug, graft.theme.ui_medium(), t.text)
+        graft.kit.icon(mut v, "chevron", graft.icons.CHEVRON_DOWN, 10.0, t.text_secondary)
+    }
+    v.on_click(.OpenMenu(graft.ContextMenuState { x: std.num.max(panel_w - ADD_MENU_W - PAD, 0.0), y: graft.theme.TOOLBAR_H + TOP_BAR_H - 6.0, items: add_menu() }))
+    v.describe(0, "Add")
+}
+
+fn worktree_panel(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: Panel, list: Vec<Row>) {
+    let ready = can_mutate(s)
+    filter_bar(mut v, t, p, "Filter worktrees", s.worktree_filter, .WorktreeFilter) { mut _v => {} }
+    list_view(s, t, mut v, p, list)
+    bar(mut v, t, "footer", .Top) { mut v =>
+        graft.kit.button(mut v, t, "prune", "Prune", .Secondary, ready, .Act(.PruneWorktrees))
+        graft.kit.grow(mut v, "space")
+        graft.kit.button(mut v, t, "new", "New Worktree…", .Secondary, ready, .Foldouts(.NewWorktree))
+    }
+}
+
+fn branch_panel(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: Panel, list: Vec<Row>) {
+    let ready = can_mutate(s)
+    let on_pulls = s.branch_foldout_tab == .PullRequests
+    tab_bar(s, t, mut v, p.w)
+    if on_pulls {
+        filter_bar(mut v, t, p, "Filter pull requests", s.pr_filter, .PrFilter) { mut v => refresh_button(s, t, mut v) }
+    } else {
+        filter_bar(mut v, t, p, "Filter", s.branch_filter, .BranchFilter) { mut v => graft.kit.button(mut v, t, "new", "New Branch", .Secondary, ready, .Foldouts(.NewBranch)) }
+    }
+    list_view(s, t, mut v, p, list)
+    bar(mut v, t, "footer", .Top) { mut v =>
+        if on_pulls {
+            graft.kit.button_w(mut v, t, "create", "Create Pull Request…", .Fill, .Secondary, s.can_create_pr() && s.progress is .None, .Act(.OpenCreatePrDialog))
+        } else {
+            graft.kit.button_w(mut v, t, "merge", "Choose a branch to merge into ${s.current_branch_name()}", .Fill, .Secondary, ready && !s.status.is_detached && !s.status.is_unborn, .Foldouts(.Merge))
+        }
+    }
+}
+
+fn refresh_button(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let ready = s.progress is .None && s.selected_repo() is .Some(r) && r.owner_repo() is .Some(_)
+    let style = v.style(raised(t, ready))
+    v.row("refresh", ui.Box { style, w: graft.kit.pt(graft.theme.CONTROL_H), h: graft.kit.pt(graft.theme.CONTROL_H), align: .Center, justify: .Center }) { mut v => graft.kit.icon(mut v, "glyph", graft.icons.SYNC, 13.0, t.text_secondary) }
+    if ready { v.on_click(.Foldouts(.Refresh)) }
+    v.describe(if ready { 0 } else { ui.DISABLED }, "Refresh pull requests")
+}
+
+fn tab_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let on_pulls = s.branch_foldout_tab == .PullRequests
+    v.stack("tabs", ui.Box { h: graft.kit.pt(graft.theme.TAB_BAR_H) }) { mut v =>
+        v.col("edge", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.h_line(mut v, "line", t.border) }
+        v.row("tabs", ui.Box { h: .Fill }) { mut v =>
+            tab(mut v, t, "branches", "Branches", 0, !on_pulls, .Branches, (w - 1.0) * 0.5)
+            graft.kit.v_line(mut v, "between", t.border)
+            tab(mut v, t, "pulls", "Pull Requests", s.pull_requests.len(), on_pulls, .PullRequests, (w - 1.0) * 0.5)
+        }
+    }
+}
+
+fn tab(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, count: u64, on: bool, target: graft.BranchFoldoutTab, w: f32) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover_overlay), pressed_bg: .Some(t.hover_overlay) })
+    v.col(key, ui.Box { style, w: graft.kit.pt(w), h: .Fill }) { mut v =>
+        v.row("content", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "label", label, .Hug, if on { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, if on { t.text } else { t.text_secondary })
+            if count > 0 { graft.kit.badge(mut v, "count", "$count", t.tab_count_bg, t.text) }
+        }
+        if on {
+            let mark = graft.kit.fill(mut v, t.tab_active_bar)
+            v.rect("mark", ui.Box { style: mark, h: graft.kit.pt(TAB_BAR_MARK_H) })
+        }
+    }
+    v.on_click(.Foldouts(.Tab(target)))
+    v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), label)
+}
+
+/// Whether the repository can be changed now: its folder is there and nothing is running.
+fn can_mutate(s: graft.AppState) -> bool { s.has_present_repo() && s.progress is .None }
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .Move { down, room } => move_selection(mut s, down, room)
+        .Activate => {
+            let list = rows(s)
+            if selected_row(list, s.foldout_selected_index) is .Some(i) && pick_of(s, list[i]) is .Some(pick) { choose(mut s, pick) }
+        }
+        .Choose(pick) => choose(mut s, pick)
+        .Tab(tab) => {
+            if tab == .PullRequests && s.pull_requests.is_empty() { s.request_github_metadata() }
+            s.branch_foldout_tab = tab
+            s.foldout_selected_index = 0
+            s.foldouts_ui.scroll = 0.0
+            if first_field(s) is .Some(field) { cmds.focus(field) }
+        }
+        .Scroll(y) => s.foldouts_ui.scroll = y
+        .NewWorktree => {
+            s.foldout = .None
+            s.clear_modal_fields()
+            s.dialog = .CreateWorktree { repo_id: .None, create_new_branch: true }
+        }
+        .NewBranch => {
+            s.foldout = .None
+            s.modal_field_1.set("")
+            s.dialog = .CreateBranch { from_commit: .None, use_default_branch: false }
+        }
+        .Merge => open_merge(mut s)
+        .Refresh => s.request_github_metadata()
+    }
+}
+
+fn move_selection(mut s: graft.AppState, down: bool, room: f32) {
+    let list = rows(s)
+    let n = item_count(list)
+    if n == 0 { return }
+    let cur = std.num.min(s.foldout_selected_index, n - 1)
+    s.foldout_selected_index = if down { (cur + 1) % n } else if cur == 0 { n - 1 } else { cur - 1 }
+    if selected_row(list, s.foldout_selected_index) is .Some(i) {
+        s.foldouts_ui.scroll = reveal(list, i, graft.kit.clamp_scroll(s.foldouts_ui.scroll, content_h(list), room), room)
+    }
+}
+
+fn pick_of(s: graft.AppState, r: Row) -> Option<Pick> {
+    match r {
+        .Repo(i) => .Some(.Repo(s.store.repositories[i].id.clone()))
+        .Worktree(i) => .Some(.Worktree(s.worktrees[i].path.clone()))
+        .Branch(i) => .Some(.Branch { name: s.branches[i].name.clone(), is_remote: s.branches[i].kind == .Remote })
+        .Pull(i) => .Some(.Pull(s.pull_requests[i].number))
+        _ => .None
+    }
+}
+
+fn choose(mut s: graft.AppState, pick: Pick) {
+    match pick {
+        .Repo(id) => s.select_repository(id)
+        .Worktree(path) => {
+            let .Some(i) = s.worktrees.find_index { w => w.path == path } else { return }
+            if !is_stale(s.worktrees[i]) {
+                s.switch_worktree(path)
+            } else if can_mutate(s) {
+                s.foldout = .None
+                s.dialog = .DeleteWorktree { path: path.clone(), name: s.worktrees[i].name.clone(), force: true }
+            }
+        }
+        .Branch { name, is_remote } => {
+            let .Some(i) = s.branches.find_index { b => b.name == name && (b.kind == .Remote) == is_remote } else { return }
+            if s.branches[i].is_head {
+                s.foldout = .None
+            } else if can_mutate(s) {
+                s.execute_context_action(.SwitchBranch(name.clone(), is_remote))
+            }
+        }
+        .Pull(number) => {
+            let .Some(i) = s.pull_requests.find_index { p => p.number == number } else { return }
+            if !can_mutate(s) { return }
+            let p = s.pull_requests[i].clone()
+            s.execute_context_action(.CheckoutPullRequest { number, head_ref: p.head_ref.clone(), head_sha: p.head_sha.clone(), head_repo_clone_url: p.head_repo_clone_url.clone() })
+        }
+    }
+}
+
+/// Offer to merge the default branch into the current one, unless it is the current one.
+fn open_merge(mut s: graft.AppState) {
+    s.merge_preview = .None
+    s.merge_filter.set("")
+    s.foldout = .None
+    let source: Option<str> = if s.selected_repo() is .Some(r) && s.status.current_branch != .Some(r.default_branch.clone()) { .Some(r.default_branch.clone()) } else { .None }
+    s.dialog = .MergeOrRebase { mode: .Merge, selected_branch: source.clone() }
+    if s.active_repo_path() is .Some(repo_path) && source is .Some(branch) {
+        s.send_bg(.PreviewMerge { repo_path: repo_path.clone(), source_branch: branch.clone() })
+    }
+}

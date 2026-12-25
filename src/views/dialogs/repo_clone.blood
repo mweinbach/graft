@@ -1,0 +1,181 @@
+/// Cloning: the GitHub.com, Origin, Enterprise and URL tabs.
+namespace graft.dialogs.repo
+
+const CLONE_LIST_H: f32 = 190.0
+const CLONE_ROW_H: f32 = 33.0
+
+/// Whether `r` belongs on `tab`.
+fn on_tab(r: graft.git.RemoteRepoInfo, tab: graft.CloneTab) -> bool {
+    match tab {
+        .GitHubCom => r.forge == .GitHub && !r.is_enterprise
+        .Origin => r.forge == .Origin
+        .Enterprise => r.forge == .GitHub && r.is_enterprise
+        .Url => false
+    }
+}
+
+fn signed_in_for(s: graft.AppState, tab: graft.CloneTab) -> bool {
+    let at = s.store.accounts.find_index { a =>
+        match tab {
+            .GitHubCom => a.forge == .GitHub && !a.is_enterprise
+            .Origin => a.is_origin()
+            .Enterprise => a.forge == .GitHub && a.is_enterprise
+            .Url => false
+        }
+    }
+    at is .Some(_)
+}
+
+/// Indices into `remote_repos` shown on `tab`.
+fn listed_repos(s: graft.AppState, tab: graft.CloneTab) -> Vec<u64> {
+    let query = graft.git.lower(s.clone_filter.value.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.remote_repos.len() {
+        if on_tab(s.remote_repos[i], tab) && graft.git.lower(s.remote_repos[i].full_name).contains(query) { out.push(i) }
+    }
+    out
+}
+
+fn show_clone_tab(mut s: graft.AppState, target: graft.CloneTab) {
+    let .CloneRepository { tab, .. } = s.dialog else { return }
+    if tab == target { return }
+    if target == .Url {
+        s.modal_field_1.set("")
+        s.modal_field_2.set(s.store.prefs.clone_base_dir)
+    }
+    s.repo_dialogs_ui.clone_scroll = 0.0
+    s.dialog = .CloneRepository { tab: target, selected_url: .None }
+}
+
+/// `base/name`, numbered from 2 while a known repository already has that path.
+fn free_folder(s: graft.AppState, base: str, name: str) -> str {
+    let folder = folder_name(name)
+    let path = std.path.join(base, folder)
+    let n: u64 = 2
+    while (s.store.repositories.find_index { r => r.path == path }) is .Some(_) {
+        path = std.path.join(base, "$folder-$n")
+        n += 1
+    }
+    path
+}
+
+fn pick_repo(mut s: graft.AppState, url: str, name: str) {
+    let .CloneRepository { tab, .. } = s.dialog else { return }
+    let path = free_folder(s, s.store.prefs.clone_base_dir, name)
+    s.modal_field_1.set(url)
+    s.modal_field_2.set(path)
+    s.effects.push(.FreeFolder { field: .Modal2, path: move path })
+    s.dialog = .CloneRepository { tab, selected_url: .Some(url.clone()) }
+}
+
+/// The token to clone `url` with, when an account for its host has a usable one.
+/// Only Origin's `oit_` tokens work with Git; its API keys do not.
+fn clone_token(s: graft.AppState, tab: graft.CloneTab, url: str) -> Option<str> {
+    let host = graft.extract_host(url)
+    let owner = ""
+    for r in s.remote_repos { if owner.is_empty() && on_tab(r, tab) && r.clone_url == url { owner = r.account_id.clone() } }
+    let listed: Option<u64> = if owner.is_empty() { .None } else { s.store.accounts.find_index { a => a.id == owner } }
+    let found = if listed is .Some(i) {
+        s.store.accounts.get_view(i)
+    } else if is_cursor_codebase(url) {
+        s.account_for_origin("origin.cursor.com")
+    } else if host is .Some(h) && graft.git.is_origin_host(h) {
+        s.account_for_origin(h)
+    } else if host == .Some("github.com") || host == .Some("www.github.com") {
+        s.account_for_host(.None)
+    } else {
+        s.account_for_host(host)
+    }
+    let .Some(a) = found else { return .None }
+    if a.token.is_empty() || (a.is_origin() && !a.token.starts_with("oit_")) { .None } else { .Some(a.token.clone()) }
+}
+
+/// The address the dialog would clone; empty while there is none.
+fn clone_url(s: graft.AppState, tab: graft.CloneTab, selected: str) -> str { if tab == .Url { s.modal_field_1.value.trim() } else { selected.clone() } }
+
+fn can_clone(s: graft.AppState, url: str) -> bool { !url.is_empty() && !s.modal_field_2.value.trim().is_empty() && s.progress is .None }
+
+fn clone(mut s: graft.AppState) {
+    let .CloneRepository { tab, selected_url } = s.dialog.clone() else { return }
+    let url = clone_url(s, tab, selected_url ?? "")
+    if !can_clone(s, url) { return }
+    let home = s.repo_dialogs_ui.home
+    let destination = expand_home(home, s.modal_field_2.value)
+    let number_folder = trim_slashes(destination) == trim_slashes(expand_home(home, s.store.prefs.clone_base_dir))
+    if number_folder { destination = free_folder(s, destination, repo_name_from_url(url)) }
+    let token = clone_token(s, tab, url)
+    s.send_bg(.CloneRepo { url: move url, destination: move destination, number_folder, token: move token })
+    s.dialog = .None
+}
+
+fn clone_dialog(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, tab: graft.CloneTab, selected: str) {
+    let enabled = can_clone(s, clone_url(s, tab, selected))
+    let base = s.store.prefs.clone_base_dir
+    graft.shell.dialog(mut v, t, "Clone a repository", 540.0, { mut v =>
+        graft.shell.subtitle(mut v, t, match tab {
+            .GitHubCom => "Clone a repository from GitHub.com to your local machine."
+            .Origin => "Clone a repository from Cursor Origin to your local machine."
+            .Enterprise => "Clone a repository from GitHub Enterprise to your local machine."
+            .Url => "Clone a repository by URL to your local machine."
+        })
+        v.stack("tabs", ui.Box { h: .Hug }) { mut v =>
+            v.col("line", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.h_line(mut v, "line", t.border) }
+            v.row("row", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                graft.shell.dialog_tab(mut v, t, "github", "GitHub.com", tab == .GitHubCom, .RepoDialog(.ShowTab(.GitHubCom)))
+                graft.shell.dialog_tab(mut v, t, "origin", "Origin", tab == .Origin, .RepoDialog(.ShowTab(.Origin)))
+                graft.shell.dialog_tab(mut v, t, "enterprise", "Enterprise", tab == .Enterprise, .RepoDialog(.ShowTab(.Enterprise)))
+                graft.shell.dialog_tab(mut v, t, "url", "URL", tab == .Url, .RepoDialog(.ShowTab(.Url)))
+            }
+        }
+        if tab == .Url {
+            graft.kit.form_field(mut v, t, "url", "Repository URL") { mut v => graft.kit.input(mut v, t, "field", "https://github.com/owner/repo.git or https://origin.cursor.com/owner/repo.git", s.modal_field_1, .Modal1) }
+        } else {
+            graft.kit.search(mut v, t, "filter", "Filter your repositories", s.clone_filter, .CloneFilter, .None)
+            repo_list(s, t, mut v, tab, selected)
+        }
+        graft.shell.path_field(mut v, t, "path", "Local path", base, s.modal_field_2, .Modal2, base)
+    }) { mut v =>
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "clone", "Clone", .Primary, enabled, .RepoDialog(.Clone))
+    }
+}
+
+fn nothing_listed(s: graft.AppState, tab: graft.CloneTab) -> str {
+    if signed_in_for(s, tab) { return if s.clone_filter.value.trim().is_empty() { "No repositories found." } else { "No repositories match your filter." } }
+    match tab {
+        .Origin => "Sign in to Origin in Preferences (or run `origin auth login`) to browse repositories."
+        .Enterprise => "Sign in to a GitHub Enterprise account in Preferences to browse repositories."
+        _ => "Sign in to GitHub in Preferences to browse your repositories."
+    }
+}
+
+fn repo_list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, tab: graft.CloneTab, selected: str) {
+    let shown = listed_repos(s, tab)
+    graft.dialogs.settings.list_well(mut v, t, CLONE_LIST_H) { mut v =>
+        if shown.is_empty() {
+            v.col("empty", ui.Box { h: .Hug, pad: ui.Insets.all(12.0) }) { mut v => graft.kit.hint(mut v, t, "text", nothing_listed(s, tab)) }
+        } else {
+            graft.kit.rows(mut v, t, "repos", shown.len(), CLONE_ROW_H, CLONE_LIST_H - 8.0, s.repo_dialogs_ui.clone_scroll, { y => .RepoDialog(.ScrollRepos(y)) }) { mut v, i =>
+                let r = s.remote_repos[shown[i]]
+                repo_row(mut v, t, r, r.clone_url == selected)
+            }
+        }
+    }
+}
+
+fn repo_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, r: graft.git.RemoteRepoInfo, on: bool) {
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(if on { t.box_selected_bg } else { ui.Color.clear() }), hover_bg: .Some(if on { t.box_selected_bg } else { t.box_hover_bg }) })
+    v.row("repo", ui.Box { style, h: graft.kit.pt(CLONE_ROW_H - 1.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.RepoDialog(.PickRepo { url: r.clone_url.clone(), name: r.name.clone() }))
+        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), r.full_name)
+        graft.kit.icon(mut v, "glyph", if r.forge == .Origin { graft.icons.ORIGIN } else { graft.icons.REPO }, 14.0, t.text_secondary)
+        graft.kit.line(mut v, "name", r.full_name, graft.theme.ui_font(), t.text)
+        if r.mirror_status == .Some("inbound") {
+            let pill = graft.kit.fill(mut v, t.badge_bg, graft.theme.RADIUS_SM)
+            v.row("mirror", ui.Box { style: pill, w: .Hug, h: graft.kit.pt(18.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                graft.kit.line_w(mut v, "label", "mirror", .Hug, graft.theme.sm(), t.text_secondary)
+            }
+        }
+        if r.is_private { graft.kit.icon(mut v, "private", graft.icons.LOCK, 12.0, t.text_muted) }
+    }
+}

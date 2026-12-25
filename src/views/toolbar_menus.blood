@@ -1,0 +1,70 @@
+namespace graft.toolbar
+
+fn item(label: str, enabled: bool, move action: graft.ContextMenuAction) -> graft.ContextMenuItem { graft.kit.menu_item(label, "", enabled, move action) }
+
+/// "Open in Zed", or `fallback` when nothing is installed.
+pub fn open_in(name: Option<str>, fallback: str) -> str { if name is .Some(n) { "Open in $n" } else { fallback.clone() } }
+
+/// The chosen editor's and terminal's names, for menu labels.
+pub fn editor_name(s: graft.AppState) -> Option<str> { if s.selected_editor() is .Some(e) { .Some(e.name.clone()) } else { .None } }
+
+pub fn shell_name(s: graft.AppState) -> Option<str> { if s.selected_shell() is .Some(e) { .Some(e.name.clone()) } else { .None } }
+
+/// The Origin commands, for repositories hosted there.
+fn push_origin_items(mut items: Vec<graft.ContextMenuItem>, r: graft.git.Repository, idle: bool) {
+    let ready = !r.missing && idle
+    items.push(.Separator)
+    if r.is_origin_inbound_mirror() {
+        items.push(item("Origin: Sync Mirror", ready, .OriginSyncMirror))
+        items.push(item("Origin: Push Local (origin/*)", ready, .OriginPushLocal))
+    }
+    items.push(item("Origin: Run Repo Doctor", ready, .OriginRepoDoctor))
+    items.push(item("Origin Stack: Restack", ready, .OriginStackAction("restack")))
+    items.push(item("Origin Stack: Push", ready, .OriginStackAction("push")))
+    items.push(item("Origin Stack: Sync", ready, .OriginStackAction("sync")))
+}
+
+/// The repository segment's right-click menu.
+pub fn repository_menu(s: graft.AppState) -> Vec<graft.ContextMenuItem> {
+    let .Some(r) = s.selected_repo() else { return [] }
+    let here = !r.missing
+    let editor = editor_name(s)
+    let shell = shell_name(s)
+    let items: Vec<graft.ContextMenuItem> = [
+        item(if r.alias is .Some(_) { "Change Alias…" } else { "Create Alias…" }, true, .RenameRepoAlias(r.id.clone())),
+        item("Repository Settings…", here, .OpenRepositorySettings(r.id.clone())),
+        item("New Worktree…", here, .NewWorktreeForRepo(r.id.clone())),
+        .Separator,
+        item("View on ${r.host.forge_name()}", r.owner_repo() is .Some(_), .ViewRepoOnGitHub),
+        item(open_in(shell, "Open in Terminal"), here && shell is .Some(_), .OpenRepoInShell(r.id.clone())),
+        item("Show in Finder", here, .RevealRepo(r.id.clone())),
+        item(open_in(editor, "Open in Editor"), here && editor is .Some(_), .OpenRepoInEditor(r.id.clone())),
+        item("Reflog / Recovery…", here, .OpenReflog),
+    ]
+    if r.is_origin() { push_origin_items(mut items, r, s.progress is .None) }
+    items.push(.Separator)
+    items.push(graft.kit.menu_item("Remove Repository", "", true, .RemoveRepo(r.id.clone()), true))
+    items
+}
+
+/// The menu under the arrow beside the push/pull button.
+pub fn sync_menu(s: graft.AppState) -> Vec<graft.ContextMenuItem> {
+    let .Some(r) = s.selected_repo() else { return [] }
+    let idle = s.progress is .None
+    let reachable = r.remote_url is .Some(_) && idle && !r.missing
+    let on_branch = s.status.current_branch is .Some(_) && !s.status.is_detached && !s.status.is_unborn
+    let on_forge = r.owner_repo() is .Some(_)
+    let items: Vec<graft.ContextMenuItem> = [
+        item("Fetch origin", reachable, .FetchOrigin),
+        item("Pull origin", reachable, .PullOrigin),
+        item("Pull origin with rebase", reachable, .PullRebaseOrigin),
+        item("Force push origin", reachable && on_branch && s.status.upstream is .Some(_), .ForcePushOrigin),
+        .Separator,
+        item("View on ${r.host.forge_name()}", on_forge, .ViewRepoOnGitHub),
+    ]
+    if r.is_origin() { push_origin_items(mut items, r, idle) } else { items.push(item("Create Issue on GitHub", on_forge, .CreateIssueOnGitHub)) }
+    items.push(.Separator)
+    items.push(item("Create Pull Request…", s.can_create_pr(), .OpenCreatePrDialog))
+    items.push(item("Git Command Log…", true, .OpenCommandLog))
+    items
+}

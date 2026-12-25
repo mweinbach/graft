@@ -1,0 +1,170 @@
+namespace graft.git
+
+/// This process's environment with `home` as the home folder, so a test's Trash is its own.
+fn home_at(home: str) -> std.sys.EnvPatch fails { std.Malformed } { std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "HOME", home)? }
+
+test "discarding refuses to leave the repository" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("discard-escape")?
+        defer TestRepo.close(move r)
+        let outside = std.r#test.TempDir.with_prefix("graft-outside-")?
+        defer std.r#test.TempDir.close_quiet(move outside)
+        let g = Session {}
+        let kept = std.path.join(outside.path(), "escape.txt")
+        std.sys.write_text(kept, "keep me")?
+        let folder = std.path.file_name(outside.path())?
+        for bad in ["../escape.txt", "../$folder/escape.txt", kept.clone(), "", ".", "a/../../$folder/escape.txt"] {
+            assert (try discard_files(mut g, r.path, [untracked(bad)], true)) is .Err(.InvalidInput(_))
+        }
+        std.sys.Fs.symlink(outside.path(), r.file("folder"))?
+        assert (try discard_files(mut g, r.path, [untracked("folder/escape.txt")], true)) is .Err(.InvalidInput(_))
+        std.sys.Fs.symlink(std.path.join(outside.path(), "missing"), r.file("dangling"))?
+        assert (try discard_files(mut g, r.path, [untracked("dangling/child.txt")], true)) is .Err(.InvalidInput(_))
+        assert (try discard_files(mut g, r.path, [untracked("dangling/more/child.txt")], true)) is .Err(.InvalidInput(_))
+
+        std.sys.Fs.symlink(kept, r.file("link.txt"))?
+        discard_files(mut g, r.path, [untracked("link.txt"), untracked("dangling"), untracked("folder"), untracked("gone/already.txt")], true)?
+        for name in ["link.txt", "dangling", "folder"] { assert !std.sys.Fs.exists(r.file(name))? }
+        assert std.sys.Fs.read_text(kept)? == "keep me"
+    }
+}
+
+test "discarding puts each kind of change back as it was" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("discard-kinds")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("edit.txt", "1\n", "one")?
+        r.commit("gone.txt", "2\n", "two")?
+        r.commit("was.txt", "some text to rename\n", "three")?
+        r.commit("i.ts", "4\n", "four")?
+        r.commit("[id].ts", "5\n", "five")?
+        r.write("edit.txt", "changed\n")?
+        std.sys.Fs.remove(r.file("gone.txt"))?
+        let _ = r.git(["mv", "was.txt", "now.txt"])?
+        r.write("new.txt", "new\n")?
+        let _ = r.git(["add", "new.txt"])?
+        r.write("dir/un.txt", "un\n")?
+        r.write("i.ts", "keep this\n")?
+        r.write("[id].ts", "drop this\n")?
+        let files = read_status(mut g, r.path)?.files.filter { f => f.path != "i.ts" }
+        assert files.len() == 6
+        discard_files(mut g, r.path, files, true)?
+        // `[id].ts` as a pattern would have matched `i.ts` too.
+        assert r.git(["status", "--porcelain"])? == "M i.ts"
+        assert r.read("i.ts")? == "keep this\n" && r.read("was.txt")? == "some text to rename\n"
+    }
+}
+
+test "a staged new file is discarded before the first commit" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("discard-unborn")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.write("first.txt", "hello\n")?
+        let _ = r.git(["add", "first.txt"])?
+        let files = read_status(mut g, r.path)?.files
+        assert files.len() == 1 && files[0].status == .New
+        discard_files(mut g, r.path, files, true)?
+        assert !std.sys.Fs.exists(r.file("first.txt"))? && r.git(["ls-files"])? == ""
+        assert read_status(mut g, r.path)?.files.is_empty()
+    }
+}
+
+test "discarded files land in the Trash under a free name" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("graft-home-")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let trash = std.path.join(home.path(), ".Trash")
+        provide { std.sys.Env.Overlay(home_at(home.path())?) } {
+            let r = TestRepo.open("trash")?
+            defer TestRepo.close(move r)
+            let g = Session {}
+            r.commit("a.txt", "1\n", "one")?
+            for text in ["first", "second", "third"] {
+                r.write("note.txt", text)?
+                r.write(".env", text)?
+                r.write("folder/sub/x", text)?
+                std.sys.Fs.symlink("nowhere", r.file("folder/link"))?
+                r.write("a.txt", text)?
+                discard_all_changes(mut g, r.path)?
+                assert r.git(["status", "--porcelain"])? == "" && r.read("a.txt")? == "1\n"
+            }
+            assert std.sys.Fs.read_text("$trash/note.txt")? == "first"
+            assert std.sys.Fs.read_text("$trash/note 2.txt")? == "second"
+            assert std.sys.Fs.read_text("$trash/note 3.txt")? == "third"
+            assert std.sys.Fs.read_text("$trash/.env 3")? == "third"
+            assert std.sys.Fs.read_text("$trash/x 2")? == "second"
+            assert std.sys.Fs.read_link("$trash/link 3")? == "nowhere"
+        }
+    }
+}
+
+test "before the first commit everything goes to the Trash" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("graft-home-")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        provide { std.sys.Env.Overlay(home_at(home.path())?) } {
+            let r = TestRepo.open("trash-unborn")?
+            defer TestRepo.close(move r)
+            let g = Session {}
+            r.write("staged.txt", "staged\n")?
+            r.write("loose.txt", "loose\n")?
+            let _ = r.git(["add", "staged.txt"])?
+            // With a file where the Trash should be, the move fails and the index comes back.
+            std.sys.write_text(std.path.join(home.path(), ".Trash"), "in the way")?
+            assert (try discard_all_changes(mut g, r.path)).is_err()
+            assert r.git(["ls-files"])? == "staged.txt"
+            assert r.read("staged.txt")? == "staged\n" && r.read("loose.txt")? == "loose\n"
+
+            std.sys.Fs.remove(std.path.join(home.path(), ".Trash"))?
+            discard_all_changes(mut g, r.path)?
+            assert read_status(mut g, r.path)?.files.is_empty()
+            assert std.sys.Fs.read_text(std.path.join(home.path(), ".Trash/staged.txt"))? == "staged\n"
+        }
+    }
+}
+
+test "a tree is copied whole, links and all" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("graft-copy-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let from = std.path.join(dir.path(), "from")
+        let to = std.path.join(dir.path(), "to")
+        std.sys.Fs.make_dir_all("$from/deep/empty")?
+        std.sys.write_text("$from/deep/file", "text")?
+        std.sys.Fs.symlink("../nowhere", "$from/link")?
+        copy_tree(from, to)?
+        assert std.sys.Fs.read_text("$to/deep/file")? == "text" && std.sys.Fs.read_link("$to/link")? == "../nowhere"
+        assert std.sys.Fs.lstat("$to/deep/empty")?.kind == .Dir
+    }
+}
+
+test "only the chosen lines are discarded" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("discard-lines")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("notes.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", "base")?
+        r.write("notes.txt", "A\nb\nc\nd\ne\nf\ng\nH\n")?
+        let file = find_change(read_status(mut g, r.path)?.files, "notes.txt")?
+        let lines = read_working_tree_diff(mut g, r.path, file, false, 3, true)?.diffable_lines()
+        discard_selected_lines(mut g, r.path, file, .Partial([lines[0], lines[1]]))?
+        assert r.read("notes.txt")? == "a\nb\nc\nd\ne\nf\ng\nH\n"
+        discard_selected_lines(mut g, r.path, file, .None)?
+        assert r.read("notes.txt")? == "a\nb\nc\nd\ne\nf\ng\nH\n"
+    }
+}
+
+test "ignore patterns are added on their own lines" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("ignore")?
+        defer TestRepo.close(move r)
+        ignore_pattern(r.path, "*.log")?
+        assert r.read(".gitignore")? == "*.log\n"
+        r.write(".gitignore", "a\nb")?
+        ignore_pattern(r.path, "/dist/")?
+        ignore_pattern(r.path, "c.txt")?
+        assert r.read(".gitignore")? == "a\nb\n/dist/\nc.txt\n"
+    }
+}

@@ -1,0 +1,320 @@
+/// The toolbar: repository, worktree, branch and push/pull buttons.
+namespace graft.toolbar
+
+@derive(Copy)
+pub enum Msg {
+    Toggle(graft.Foldout)
+    /// The push/pull button, whatever it currently does.
+    Sync
+    SyncMenu { x: f32 }
+    Checks { pr_number: u64 }
+}
+
+const MENU_W: f32 = 200.0
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let f = frames(s, v.vp().w)
+    let style = graft.kit.fill(mut v, t.toolbar_bg)
+    v.stack("toolbar", ui.Box { style, h: graft.kit.pt(graft.theme.TOOLBAR_H) }) { mut v =>
+        v.col("edge", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.h_line(mut v, "line", t.toolbar_border) }
+        v.row("bar", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: 8.0 } }) { mut v =>
+            repository(s, t, mut v, f.repo.w)
+            if s.shows_worktrees() { worktree(s, t, mut v, f.worktree.w) }
+            branch(s, t, mut v, f.branch.w)
+            sync(s, t, mut v, f.sync.w)
+            sync_arrow(s, t, mut v, f.arrow)
+            graft.kit.grow(mut v, "space")
+            quick_actions(s, t, mut v, f.compact)
+        }
+    }
+}
+
+fn pressed(t: graft.theme.Theme) -> ui.Color { graft.theme.mix(t.toolbar_hover_bg, t.toolbar_text, 0.08) }
+
+fn segment_style(t: graft.theme.Theme, active: bool) -> ui.Style {
+    let rest = if active { t.toolbar_active_bg } else { t.toolbar_bg }
+    ui.Style {
+        bg: .Some(rest)
+        hover_bg: .Some(if active { rest } else { t.toolbar_hover_bg })
+        pressed_bg: .Some(if active { rest } else { pressed(t) })
+    }
+}
+
+/// A disabled part. Its opacity is the one that looks like 0.45, since layers blend in linear light.
+fn dimmed(t: graft.theme.Theme) -> ui.Style { ui.Style { bg: .Some(t.toolbar_bg), opacity: graft.theme.wash(t.toolbar_secondary, 0.45, t.toolbar_bg).a } }
+
+/// A full-height segment `w` points wide, closed by a hairline on its right.
+fn framed(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, w: f32, st: ui.Style, body: |mut ui.View<graft.Msg>| -> ()) {
+    let style = v.style(st)
+    v.stack(key, ui.Box { style, w: graft.kit.pt(w), h: .Fill }) { mut v =>
+        v.row("content", ui.Box { h: .Fill, gap: SEGMENT_PAD, align: .Center, justify: .Center, pad: ui.Insets.xy(SEGMENT_PAD, 0.0) }) { mut v => body(mut v) }
+        v.row("edge", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.v_line(mut v, "line", t.toolbar_border) }
+    }
+}
+
+/// The label over its value, and the chevron at the right. `badge` draws between them.
+fn dropdown_body(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, glyph: str, label: str, value: str, active: bool, badge: |mut ui.View<graft.Msg>| -> ()) {
+    let ink = if active { t.toolbar_active_text } else { t.toolbar_text }
+    graft.kit.icon(mut v, "icon", glyph, 16.0, ink)
+    v.col("text", ui.Box { h: .Hug }) { mut v =>
+        graft.kit.line(mut v, "label", label, graft.theme.sm(), if active { t.text_secondary } else { t.toolbar_secondary })
+        graft.kit.line(mut v, "value", value, graft.theme.ui_semibold(), ink)
+    }
+    badge(mut v)
+    graft.kit.icon(mut v, "chevron", graft.icons.CHEVRON_DOWN, 12.0, if active { t.toolbar_active_text } else { t.toolbar_secondary })
+}
+
+/// The icon a repository shows in the toolbar and the repository list.
+pub fn repo_glyph(r: graft.git.Repository) -> str {
+    if r.is_private { graft.icons.LOCK } else if r.is_fork { graft.icons.REPO_FORKED } else if r.is_origin() { graft.icons.ORIGIN } else { graft.icons.REPO }
+}
+
+fn repository(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let active = s.foldout == .Repositories
+    let name = ""
+    let glyph = graft.icons.REPO.clone()
+    if s.selected_repo() is .Some(r) {
+        name = r.display_name()
+        glyph = repo_glyph(r)
+    }
+    framed(mut v, t, "repository", w, segment_style(t, active)) { mut v =>
+        dropdown_body(mut v, t, glyph, "Current Repository", name, active) { mut _v => {} }
+    }
+    v.on_click(.Toolbar(.Toggle(.Repositories)))
+    v.describe(0, "Current Repository $name")
+    if s.has_repo() { graft.kit.right_click(mut v, { => repository_menu(s) }) }
+}
+
+fn active_worktree_name(s: graft.AppState) -> str {
+    let at: Option<u64> = if s.active_worktree_path is .Some(path) { s.worktrees.find_index { w => w.path == path } } else { .None }
+    let main = at ?? s.worktrees.find_index { w => w.is_main } ?? 0
+    if main < s.worktrees.len() { s.worktrees[main].name.clone() } else { "" }
+}
+
+fn worktree(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let active = s.foldout == .Worktrees
+    let name = active_worktree_name(s)
+    framed(mut v, t, "worktree", w, segment_style(t, active)) { mut v =>
+        dropdown_body(mut v, t, graft.icons.WORKTREE, "Current Worktree", name, active) { mut _v => {} }
+    }
+    v.on_click(.Toolbar(.Toggle(.Worktrees)))
+    v.describe(0, "Current Worktree $name")
+}
+
+fn branch(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let has_repo = s.has_repo()
+    let active = has_repo && s.foldout == .Branches
+    let name = if has_repo { s.current_branch_name() } else { "" }
+    let drop_here = s.drag is .HistoryCommits { hover_branch_target: true, .. }
+    let look = if !has_repo {
+        dimmed(t)
+    } else if drop_here {
+        ui.Style { bg: .Some(graft.theme.mix(t.accent, t.toolbar_bg, 0.82)), border_w: 1.0, border: .Some(t.accent) }
+    } else {
+        segment_style(t, active)
+    }
+    framed(mut v, t, "branch", w, look) { mut v =>
+        dropdown_body(mut v, t, graft.icons.GIT_BRANCH, "Current Branch", name, active) { mut v =>
+            if s.active_pr() is .Some(pr) { pr_pill(mut v, t, pr.number, pr.ci_status, active) }
+        }
+    }
+    if has_repo { v.on_click(.Toolbar(.Toggle(.Branches))) }
+    v.describe(if has_repo { 0 } else { ui.DISABLED }, "Current Branch $name")
+}
+
+/// The pull request of the current branch and how its checks stand.
+fn pr_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, number: u64, status: Option<graft.git.CheckStatus>, active: bool) {
+    let bg = if active { t.badge_bg } else { t.toolbar_badge_bg }
+    let ink = if active { t.text } else { t.toolbar_text }
+    let hover = graft.theme.mix(bg, ink, 0.08)
+    let style = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(hover), pressed_bg: .Some(hover), radius: 10.0 })
+    v.row("pr", ui.Box { style, w: .Hug, h: graft.kit.pt(20.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        graft.kit.line_w(mut v, "number", "#$number", .Hug, graft.theme.sm_medium(), ink)
+        if status is .Some(k) { graft.kit.icon(mut v, "checks", graft.theme.check_icon(k), 12.0, t.check_color(k)) }
+    }
+    v.on_click(.Toolbar(.Checks { pr_number: number }))
+    v.describe(0, "Pull Request #$number")
+}
+
+/// What the push/pull button does in the repository's current state.
+@derive(Copy, Eq, Show)
+pub enum SyncAction {
+    PublishRepository
+    PublishBranch
+    Pull
+    Push
+    Fetch
+}
+
+pub fn SyncAction.current(s: graft.AppState) -> SyncAction {
+    let .Some(r) = s.selected_repo() else { return .Fetch }
+    if r.remote_url is .None { return .PublishRepository }
+    if s.status.is_detached || s.status.is_unborn || s.status.current_branch is .None { return .Fetch }
+    if s.status.upstream is .None { return .PublishBranch }
+    if s.status.ahead_behind.behind > 0 { .Pull } else if s.status.ahead_behind.ahead > 0 { .Push } else { .Fetch }
+}
+
+fn SyncAction.title(a: SyncAction) -> str {
+    match a {
+        .PublishRepository => "Publish repository"
+        .PublishBranch => "Publish branch"
+        .Pull => "Pull origin"
+        .Push => "Push origin"
+        .Fetch => "Fetch origin"
+    }
+}
+
+fn SyncAction.glyph(a: SyncAction) -> str {
+    match a {
+        .PublishRepository | .PublishBranch => graft.icons.CLOUD_UPLOAD
+        .Pull => graft.icons.ARROW_DOWN
+        .Push => graft.icons.ARROW_UP
+        .Fetch => graft.icons.SYNC
+    }
+}
+
+fn last_fetched(s: graft.AppState) -> str {
+    let .Some(r) = s.selected_repo() else { return "" }
+    if r.last_fetched_epoch is .Some(epoch) { "Last fetched ${s.time_text(epoch, false)}" } else { "Never fetched" }
+}
+
+fn sync(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32) {
+    let action = SyncAction.current(s)
+    let title = action.title()
+    let glyph = action.glyph()
+    let under = if action is .Pull | .Push | .Fetch { last_fetched(s) } else { "" }
+    let done: Option<f32> = .None
+    if s.progress is .Some(p) {
+        title = p.title.clone()
+        glyph = graft.icons.SYNC.clone()
+        under = p.description.clone()
+        done = .Some(std.num.clamp(p.fraction ?? 0.5, 0.0, 1.0))
+    }
+    let idle = done is .None
+    let ready = idle && s.has_present_repo()
+    let look = if ready { segment_style(t, false) } else if idle { dimmed(t) } else { ui.Style { bg: .Some(t.toolbar_bg) } }
+    v.stack("sync", ui.Box { w: graft.kit.pt(w), h: .Fill }) { mut v =>
+        framed(mut v, t, "button", w, look) { mut v =>
+            graft.kit.icon(mut v, "icon", glyph, 16.0, t.toolbar_text)
+            v.col("text", ui.Box { h: .Hug }) { mut v =>
+                graft.kit.line(mut v, "title", title, graft.theme.ui_semibold(), t.toolbar_text)
+                if !under.is_empty() { graft.kit.line(mut v, "under", under, graft.theme.sm(), t.toolbar_secondary) }
+            }
+            if idle && action is .Pull | .Push { counts(mut v, t, s.status.ahead_behind) }
+        }
+        if ready { v.on_click(.Toolbar(.Sync)) }
+        v.describe(if ready { 0 } else { ui.DISABLED }, title)
+        if done is .Some(part) {
+            v.col("progress", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                let fill = graft.kit.fill(mut v, t.accent)
+                v.rect("done", ui.Box { style: fill, w: graft.kit.pt(w * part), h: graft.kit.pt(2.0) })
+            }
+        }
+    }
+}
+
+/// Commits to pull and to push, as one pill.
+fn counts(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, n: graft.git.AheadBehind) {
+    let style = graft.kit.fill(mut v, t.toolbar_badge_bg, 8.0)
+    v.row("counts", ui.Box { style, w: .Hug, h: graft.kit.pt(16.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => count_arrows(mut v, n, t.toolbar_text, t.toolbar_text) }
+}
+
+/// Behind and ahead counts with their arrows, leaving out the zero ones.
+pub fn count_arrows(mut v: ui.View<graft.Msg>, n: graft.git.AheadBehind, ink: ui.Color, arrow_ink: ui.Color) {
+    if n.behind > 0 { count_arrow(mut v, "behind", n.behind, graft.icons.ARROW_DOWN, ink, arrow_ink) }
+    if n.ahead > 0 { count_arrow(mut v, "ahead", n.ahead, graft.icons.ARROW_UP, ink, arrow_ink) }
+}
+
+fn count_arrow(mut v: ui.View<graft.Msg>, key: str, n: u32, glyph: str, ink: ui.Color, arrow_ink: ui.Color) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        let text = "$n"
+        let w = std.f32.ceil(v.measure_text("0", graft.theme.xs()) * text.len().to_f32())
+        graft.kit.line_w(mut v, "count", text, graft.kit.pt(w), graft.theme.xs(), ink)
+        graft.kit.icon(mut v, "arrow", glyph, 10.0, arrow_ink)
+    }
+}
+
+fn sync_arrow(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, at: Span) {
+    let ready = s.has_repo()
+    framed(mut v, t, "sync-menu", at.w, if ready { segment_style(t, false) } else { dimmed(t) }) { mut v =>
+        graft.kit.icon(mut v, "chevron", graft.icons.CHEVRON_DOWN, 12.0, t.toolbar_secondary)
+    }
+    if ready { v.on_click(.Toolbar(.SyncMenu { x: std.num.max(at.end() - MENU_W, 8.0) })) }
+    v.describe(if ready { 0 } else { ui.DISABLED }, "Sync options")
+}
+
+fn quick_actions(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, compact: bool) {
+    let present = s.has_present_repo()
+    v.row("actions", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+        if compact {
+            quick(mut v, t, "palette", "Command Palette", graft.icons.SEARCH, true, .Run(.CommandPalette))
+        } else {
+            palette_pill(mut v, t)
+            graft.kit.gap_w(mut v, "palette-gap", 2.0)
+        }
+        quick(mut v, t, "log", "Git Command Log", graft.icons.LOG, true, .Act(.OpenCommandLog))
+        quick(mut v, t, "editor", "Open in External Editor", graft.icons.CODE, present && s.selected_editor() is .Some(_), .Run(.OpenInEditor))
+        quick(mut v, t, "terminal", "Open in Terminal", graft.icons.TERMINAL, present && s.selected_shell() is .Some(_), .Run(.OpenInTerminal))
+        quick(mut v, t, "preferences", "Preferences", graft.icons.GEAR, true, .Run(.Preferences))
+    }
+}
+
+fn quick(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, glyph: str, enabled: bool, move msg: graft.Msg) {
+    let look = segment_style(t, false)
+    let style = v.style(if enabled { ui.Style { radius: graft.theme.RADIUS, color: .Some(t.toolbar_secondary), hover_color: .Some(t.toolbar_text), ..look } } else { dimmed(t) })
+    v.row(key, ui.Box { style, w: graft.kit.pt(ICON_BUTTON), h: graft.kit.pt(ICON_BUTTON), align: .Center, justify: .Center }) { mut v =>
+        graft.kit.icon(mut v, "glyph", glyph, 16.0, t.toolbar_secondary)
+    }
+    if enabled { v.on_click(move msg) }
+    v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+}
+
+fn palette_pill(mut v: ui.View<graft.Msg>, t: graft.theme.Theme) {
+    let bg = graft.theme.mix(t.toolbar_badge_bg, t.toolbar_bg, 0.45)
+    let style = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.toolbar_hover_bg)
+        pressed_bg: .Some(pressed(t))
+        border_w: 1.0
+        border: .Some(graft.theme.wash(t.toolbar_text, 0.14, bg))
+        radius: graft.theme.RADIUS
+    })
+    v.row("palette", ui.Box { style, w: graft.kit.pt(PALETTE_W), h: graft.kit.pt(graft.theme.CONTROL_H), gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 } }) { mut v =>
+        graft.kit.icon(mut v, "glass", graft.icons.SEARCH, 13.0, t.toolbar_secondary)
+        graft.kit.line(mut v, "label", "Commands", graft.theme.sm(), t.toolbar_secondary)
+        let cap = v.style(ui.Style { bg: .Some(t.toolbar_bg), border_w: 1.0, border: .Some(graft.theme.wash(t.toolbar_text, 0.16, t.toolbar_bg)), radius: graft.theme.RADIUS_SM })
+        v.row("keys", ui.Box { style: cap, w: .Hug, h: graft.kit.pt(18.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => graft.kit.line_w(mut v, "chord", "⌘K", .Hug, graft.theme.sm_medium(), t.toolbar_secondary) }
+    }
+    v.on_click(.Run(.CommandPalette))
+    v.describe(0, "Commands")
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .Toggle(f) => s.toggle_foldout(f)
+        .Sync => sync_now(mut s)
+        .SyncMenu { x } => {
+            let items = sync_menu(s)
+            s.foldout = .None
+            s.context_menu = .Some(graft.ContextMenuState { x, y: graft.theme.TOOLBAR_H + 2.0, items: move items })
+        }
+        .Checks { pr_number } => {
+            s.foldout = .None
+            s.dialog = .PrChecks { pr_number }
+        }
+    }
+}
+
+fn sync_now(mut s: graft.AppState) {
+    if s.progress is .Some(_) || !s.has_present_repo() { return }
+    let action = SyncAction.current(s)
+    match action {
+        .PublishRepository => s.open_publish_repository()
+        .PublishBranch | .Push => {
+            let .Some(name) = s.status.current_branch.clone() else { return }
+            s.push_branch(name, action == .PublishBranch, false)
+        }
+        .Pull => s.execute_context_action(.PullOrigin)
+        .Fetch => s.execute_context_action(.FetchOrigin)
+    }
+}

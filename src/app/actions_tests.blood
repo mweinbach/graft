@@ -1,0 +1,436 @@
+namespace graft
+
+const GRAFT: str = "/workspace/graft"
+const RUNE: str = "anomalyco/rune"
+const CHECKOUT: str = "origin:origin.cursor.com/acme/checkout"
+const SANDBOX: str = "local/sandbox"
+
+/// The demo repository with a worker attached, as if it were a real one.
+priv fn live_state() -> AppState {
+    let s = AppState {}
+    s.load_demo_fixture(true)
+    s.fixture_mode = false
+    s.bootstrapped = true
+    s.worker_up = true
+    s.store.prefs.clone_base_dir = "/code"
+    s
+}
+
+/// Run `action` with nothing queued before it.
+priv fn act(mut s: AppState, move action: ContextMenuAction) {
+    s.outbox.clear()
+    s.effects.clear()
+    s.toasts.clear()
+    s.dialog = .None
+    s.context_menu = .Some(ContextMenuState {})
+    s.execute_context_action(move action)
+    assert s.context_menu is .None
+}
+
+priv fn busy(mut s: AppState) { s.progress = .Some(graft.git.GitProgress { title: "Fetching origin…" }) }
+
+priv fn quiet(s: AppState) -> bool { s.outbox.is_empty() && s.effects.is_empty() && s.toasts.is_empty() && s.dialog == .None }
+
+priv fn only_toast(s: AppState, text: str, is_error: bool) -> bool {
+    s.outbox.is_empty() && s.dialog == .None && s.toasts.len() == 1 && s.toasts[0].message == text && s.toasts[0].is_error == is_error
+}
+
+test "file actions open dialogs, copy, reveal and ignore" {
+    let s = live_state()
+    act(mut s, .DiscardFile("a.rs"))
+    assert s.dialog == .DiscardChanges { paths: ["a.rs"], discard_all: false }
+    act(mut s, .DiscardFiles(["a.rs", "b.rs"]))
+    assert s.dialog == .DiscardChanges { paths: ["a.rs", "b.rs"], discard_all: false }
+    act(mut s, .DiscardFiles([]))
+    assert quiet(s)
+    act(mut s, .DiscardAllChanges)
+    assert s.dialog == .DiscardChanges { paths: [], discard_all: true }
+    act(mut s, .IgnoreFile("a.log"))
+    assert s.outbox[0].cmd is .IgnorePattern { repo_path, pattern } && repo_path == GRAFT && pattern == "a.log"
+    act(mut s, .IgnoreExtension("log"))
+    assert s.outbox[0].cmd is .IgnorePattern { pattern, .. } && pattern == "*.log"
+    act(mut s, .RevealFile("src/a.rs"))
+    assert s.effects[0] is .Reveal(p) && p == "/workspace/graft/src/a.rs"
+    act(mut s, .CopyFilePath("src/a.rs"))
+    assert s.effects[0] is .Copy(p) && p == "/workspace/graft/src/a.rs"
+    assert only_toast(s, "Copied full path", false)
+    act(mut s, .CopyRelativePath("src/a.rs"))
+    assert s.effects[0] is .Copy(p) && p == "src/a.rs"
+    assert only_toast(s, "Copied relative path", false)
+    act(mut s, .CopyText("x", "Copied x"))
+    assert s.effects[0] is .Copy(p) && p == "x"
+    assert only_toast(s, "Copied x", false)
+    act(mut s, .CopyText("x", ""))
+    assert s.toasts.is_empty()
+    s.file_history_commits = s.commits.clone()
+    act(mut s, .ViewFileHistory("a.rs"))
+    assert s.dialog == .FileHistory { path: "a.rs" } && s.file_history_commits.is_empty()
+    assert s.outbox[0].cmd is .LoadFileHistory { path, .. } && path == "a.rs"
+    assert s.pending_file_history_seq == s.outbox[0].seq
+}
+
+test "include and exclude set every file" {
+    let s = live_state()
+    let before = s.status_revision
+    act(mut s, .ExcludeAllFiles)
+    assert s.selected_file_count() == 0
+    act(mut s, .IncludeAllFiles)
+    assert !s.status.files.any({ f => !f.selection.is_all() })
+    assert s.status_revision == before + 2
+}
+
+test "editor and shell actions need one configured" {
+    let s = live_state()
+    s.editors.clear()
+    s.shells.clear()
+    act(mut s, .OpenFileInEditor("a.rs"))
+    assert only_toast(s, "No external editor configured. Choose one in Preferences → Integrations.", true)
+    act(mut s, .OpenRepoInShell(RUNE))
+    assert only_toast(s, "No shell configured. Choose one in Preferences → Integrations.", true)
+    s.editors = [graft.git.ExternalEditor { id: "zed", name: "Zed" }]
+    s.shells = [graft.git.ExternalShell { id: "terminal", name: "Terminal" }]
+    act(mut s, .OpenFileInEditor("a.rs"))
+    assert s.effects[0] is .OpenInEditor { target, editor, shell } && target == "/workspace/graft/a.rs" && editor.id == "zed" && shell is .Some(_)
+    act(mut s, .OpenRepoInEditor(RUNE))
+    assert s.effects[0] is .OpenInEditor { target, .. } && target == "/workspace/rune"
+    act(mut s, .OpenRepoInShell(RUNE))
+    assert s.effects[0] is .OpenInShell { target, .. } && target == "/workspace/rune"
+    act(mut s, .OpenWorktreeInEditor("/w"))
+    assert s.effects[0] is .OpenInEditor { target, .. } && target == "/w"
+    act(mut s, .OpenWorktreeInShell("/w"))
+    assert s.effects[0] is .OpenInShell { target, .. } && target == "/w"
+    act(mut s, .RevealWorktree("/w"))
+    assert s.effects[0] is .Reveal(p) && p == "/w"
+    act(mut s, .RevealRepo(RUNE))
+    assert s.effects[0] is .Reveal(p) && p == "/workspace/rune"
+    s.store.repositories[1].missing = true
+    for action in [ContextMenuAction.OpenRepoInEditor(RUNE), .OpenRepoInShell(RUNE), .RevealRepo(RUNE), .RevealRepo("nobody/nothing")] {
+        act(mut s, action.clone())
+        assert quiet(s)
+    }
+}
+
+test "a missing folder stops everything that works in it" {
+    let s = live_state()
+    s.status.files.clear()
+    s.store.repositories[0].missing = true
+    for action in [ContextMenuAction.StashAllChanges, .IgnoreFile("a"), .OpenFileInEditor("a"), .RevealFile("a"), .CopyFilePath("a"), .UndoCommit, .RevertCommit("a"), .CheckoutCommit("a"), .SwitchBranch("main", false), .DiscardSelectedLines, .ToggleLockWorktree("/w", true), .FetchOrigin, .PullOrigin, .PullRebaseOrigin, .PruneWorktrees, .FixupCommit { source_sha: "a", target_sha: "b" }, .OriginSyncMirror] {
+        act(mut s, action.clone())
+        assert quiet(s) && s.progress is .None
+    }
+}
+
+test "a running network operation blocks what would collide with it" {
+    let s = live_state()
+    s.status.files.clear()
+    busy(mut s)
+    for action in [ContextMenuAction.StashAllChanges, .AmendCommit, .UndoCommit, .RevertCommit("a"), .CheckoutCommit("a"), .SwitchBranch("main", false), .FetchOrigin, .PullOrigin, .PullRebaseOrigin, .ForcePushOrigin, .PruneWorktrees, .FixupCommit { source_sha: "a", target_sha: "b" }, .ResolveConflictWith { path: "a", mode: .Ours }, .OriginSyncMirror, .OriginPushLocal, .OriginRepoDoctor, .OriginStackAction("submit"), .CheckoutPullRequest { number: 1, head_ref: "x", head_sha: "y", head_repo_clone_url: .None }] {
+        act(mut s, action.clone())
+        assert quiet(s)
+    }
+    assert !s.amend_mode && !s.undo_in_flight && !s.stash_in_flight
+}
+
+test "stash and undo run once at a time" {
+    let s = live_state()
+    act(mut s, .StashAllChanges)
+    assert s.stash_in_flight && s.pending_stash_seq == s.outbox[0].seq
+    assert s.outbox[0].cmd is .StashAll { branch_name, .. } && branch_name == "feat/virtual-diff-gutter"
+    act(mut s, .StashAllChanges)
+    assert quiet(s)
+    act(mut s, .UndoCommit)
+    assert s.undo_in_flight && s.outbox[0].cmd is .UndoLastCommit { .. }
+    act(mut s, .UndoCommit)
+    assert quiet(s)
+}
+
+test "without a worker nothing is marked as running" {
+    let s = live_state()
+    s.worker_up = false
+    for action in [ContextMenuAction.StashAllChanges, .UndoCommit, .FetchOrigin, .PullOrigin] { act(mut s, action.clone()) }
+    assert !s.stash_in_flight && !s.undo_in_flight && s.progress is .None
+}
+
+test "amend brings back the last commit's message" {
+    let s = live_state()
+    s.active_tab = .History
+    s.viewing_stash = true
+    s.active_stash_file = .Some("a")
+    s.commit_error = .Some("old")
+    act(mut s, .AmendCommit)
+    assert s.amend_mode && s.active_tab == .Changes && !s.viewing_stash && s.active_stash_file is .None && s.commit_error is .None
+    assert s.commit_summary.value == s.commits[0].summary && s.commit_description.text == s.commits[0].body
+
+    let t = live_state()
+    t.commits.clear()
+    t.undo_commit = .Some(graft.git.UndoCommitInfo { sha: "8f3a12c94b0e12d4567890abcdef1234567890ab", summary: "From undo" })
+    act(mut t, .AmendCommit)
+    assert t.amend_mode && t.commit_summary.value == "From undo"
+
+    let u = live_state()
+    u.status.head_sha = .Some("elsewhere")
+    act(mut u, .AmendCommit)
+    assert !u.amend_mode
+    u.status.head_sha = .Some(u.commits[0].sha.clone())
+    u.commit_in_flight = true
+    act(mut u, .AmendCommit)
+    assert !u.amend_mode
+}
+
+test "commit actions" {
+    let s = live_state()
+    let sha = s.commits[0].sha.clone()
+    act(mut s, .RevertCommit(sha.clone()))
+    assert s.outbox[0].cmd is .RevertCommit { sha: x, .. } && x == sha
+    act(mut s, .ResetCommit(sha.clone(), .Hard))
+    assert s.dialog == .ResetConfirm { sha: sha.clone(), short_sha: "8f3a12c", summary: s.commits[0].summary.clone(), mode: .Hard }
+    act(mut s, .RewordCommit(sha.clone()))
+    assert s.dialog == .RewordCommit { sha: sha.clone(), short_sha: "8f3a12c" }
+    assert s.modal_field_1.value == s.commits[0].summary && s.modal_textarea.text == s.commits[0].body
+    act(mut s, .DropCommit(sha.clone()))
+    assert s.dialog == .DropCommitConfirm { sha: sha.clone(), short_sha: "8f3a12c", summary: s.commits[0].summary.clone() }
+    for action in [ContextMenuAction.ResetCommit("gone", .Soft), .RewordCommit("gone"), .DropCommit("gone")] {
+        act(mut s, action.clone())
+        assert quiet(s)
+    }
+    act(mut s, .CherryPickCommits(["a", "b"]))
+    assert s.dialog == .CherryPick { shas: ["a", "b"], target_branch: .None }
+    act(mut s, .FixupCommit { source_sha: "a", target_sha: "b" })
+    assert s.outbox[0].cmd is .FixupCommit { source_sha, target_sha, .. } && source_sha == "a" && target_sha == "b"
+    s.modal_field_1.set("x")
+    act(mut s, .CreateBranchFromCommit("a"))
+    assert s.dialog == .CreateBranch { from_commit: .Some("a"), use_default_branch: false } && s.modal_field_1.value.is_empty()
+    act(mut s, .CreateTagOnCommit("a"))
+    assert s.dialog == .CreateTag { target_sha: "a", push_to_remote: false }
+    act(mut s, .CopyCommitSha("a"))
+    assert only_toast(s, "Copied commit SHA", false)
+    act(mut s, .OpenReflog)
+    assert s.dialog == .Reflog && s.reflog_entries.is_empty() && s.outbox[0].cmd is .LoadReflog { .. }
+}
+
+test "checking out a commit or pull request needs a clean tree" {
+    let s = live_state()
+    let pr = ContextMenuAction.CheckoutPullRequest { number: 7, head_ref: "fix", head_sha: "abc", head_repo_clone_url: .Some("https://x/y.git") }
+    act(mut s, .CheckoutCommit("abc"))
+    assert only_toast(s, "Commit or stash your changes before checking out.", true)
+    act(mut s, pr.clone())
+    assert only_toast(s, "Commit or stash your changes before checking out.", true)
+    s.status.files.clear()
+    act(mut s, .CheckoutCommit("abc"))
+    assert s.outbox[0].cmd is .CheckoutCommit { sha, .. } && sha == "abc"
+    s.foldout = .Branches
+    act(mut s, move pr)
+    assert s.foldout == .None && s.outbox[0].cmd is .CheckoutPullRequest { number, head_ref, .. } && number == 7 && head_ref == "fix"
+}
+
+test "squash targets the oldest selected commit" {
+    let s = live_state()
+    act(mut s, .SquashSelectedCommits)
+    assert quiet(s)
+    s.selected_commit_shas = [s.commits[2].sha.clone(), "gone", s.commits[0].sha.clone(), s.commits[1].sha.clone()]
+    act(mut s, .SquashSelectedCommits)
+    assert s.dialog == .SquashCommits { target_sha: s.commits[2].sha.clone(), source_shas: [s.commits[0].sha.clone(), s.commits[1].sha.clone()] }
+    assert s.modal_field_1.value == s.commits[2].summary
+}
+
+test "branch actions" {
+    let s = live_state()
+    act(mut s, .SwitchBranch("main", false))
+    assert s.dialog == .SwitchBranchDirty { target_branch: "main", is_remote: false, leave_on_current: true }
+    s.status.files.clear()
+    s.foldout = .Branches
+    act(mut s, .SwitchBranch("origin/x", true))
+    assert s.foldout == .None && s.outbox[0].cmd is .SwitchBranch { name, is_remote, stash_first, .. } && name == "origin/x" && is_remote && !stash_first
+    act(mut s, .RenameBranch("old"))
+    assert s.dialog == .RenameBranch { old_name: "old" } && s.modal_field_1.value == "old"
+    act(mut s, .DeleteBranch("old"))
+    assert s.dialog == .DeleteBranch { branch_name: "old", delete_remote: false, force: false }
+    s.merge_preview = .Some(graft.git.MergeTreePreview {})
+    act(mut s, .MergeBranchIntoCurrent("main"))
+    assert s.dialog == .MergeOrRebase { mode: .Merge, selected_branch: .Some("main") } && s.merge_preview is .None
+    assert s.outbox[0].cmd is .PreviewMerge { source_branch, .. } && source_branch == "main"
+    act(mut s, .RebaseCurrentOnto("main"))
+    assert s.dialog == .MergeOrRebase { mode: .Rebase, selected_branch: .Some("main") }
+    assert s.outbox[0].cmd is .PreviewRebase { base_branch, .. } && base_branch == "main"
+    act(mut s, .ResolveConflictWith { path: "a", mode: .Theirs })
+    assert s.outbox[0].cmd is .ResolveConflictWith { path, mode, .. } && path == "a" && mode == .Theirs
+}
+
+test "network actions show their progress" {
+    let s = live_state()
+    act(mut s, .FetchOrigin)
+    assert s.outbox[0].cmd is .Fetch { .. } && s.progress is .Some(p) && p.title == "Fetching origin…"
+    s.progress = .None
+    act(mut s, .PullOrigin)
+    assert s.outbox[0].cmd is .Pull { rebase, .. } && !rebase && s.progress is .Some(p) && p.title == "Pulling origin…"
+    s.progress = .None
+    act(mut s, .PullRebaseOrigin)
+    assert s.outbox[0].cmd is .Pull { rebase, .. } && rebase && s.progress is .Some(p) && p.title == "Pulling (rebase)…"
+}
+
+test "force push asks, and refuses without a branch" {
+    let s = live_state()
+    act(mut s, .ForcePushOrigin)
+    assert s.dialog == .ForcePushConfirm { branch: "feat/virtual-diff-gutter" }
+    s.status.is_detached = true
+    act(mut s, .ForcePushOrigin)
+    assert only_toast(s, "Cannot force push from a detached HEAD.", true)
+    s.status.is_unborn = true
+    act(mut s, .ForcePushOrigin)
+    assert only_toast(s, "Cannot force push an unborn branch.", true)
+}
+
+test "web links follow the repository's host" {
+    let s = live_state()
+    act(mut s, .ViewRepoOnGitHub)
+    assert s.effects[0] is .OpenUrl(u) && u == "https://github.com/R44VC0RP/graft"
+    act(mut s, .ViewCommitOnGitHub("abc"))
+    assert s.effects[0] is .OpenUrl(u) && u == "https://github.com/R44VC0RP/graft/commit/abc"
+    act(mut s, .CreateIssueOnGitHub)
+    assert s.effects[0] is .OpenUrl(u) && u == "https://github.com/R44VC0RP/graft/issues/new"
+    s.store.selected_repo_id = .Some(CHECKOUT.clone())
+    act(mut s, .ViewRepoOnGitHub)
+    assert s.effects[0] is .OpenUrl(u) && u == "https://cursor.com/codebase/acme/checkout"
+    act(mut s, .CreateIssueOnGitHub)
+    assert only_toast(s, "Origin repositories do not have an issue tracker.", false)
+    s.store.selected_repo_id = .Some(SANDBOX.clone())
+    for action in [ContextMenuAction.ViewRepoOnGitHub, .ViewCommitOnGitHub("abc"), .CreateIssueOnGitHub] {
+        act(mut s, action.clone())
+        assert quiet(s)
+    }
+}
+
+test "discarding selected lines asks unless told not to" {
+    let s = live_state()
+    act(mut s, .DiscardSelectedLines)
+    assert s.dialog == .DiscardSelectedLines { path: "apps/desktop/src/diff_view.rs", line_count: 3 }
+    assert s.pending_discard_selection is .Some((f, sel)) && f.path == "apps/desktop/src/diff_view.rs" && sel == .Partial([2, 3, 4])
+    s.status.files[0].selection = .All
+    act(mut s, .DiscardSelectedLines)
+    assert s.dialog == .DiscardSelectedLines { path: "apps/desktop/src/diff_view.rs", line_count: 8 }
+    s.active_diff = .None
+    act(mut s, .DiscardSelectedLines)
+    assert s.dialog is .DiscardSelectedLines { line_count, .. } && line_count == 1
+    s.store.prefs.confirm_discard_changes = false
+    act(mut s, .DiscardSelectedLines)
+    assert s.dialog == .None && s.outbox[0].cmd is .DiscardSelectedLines { selection, .. } && selection == .All
+    s.status.files[0].selection = .None
+    act(mut s, .DiscardSelectedLines)
+    assert quiet(s)
+    s.status.files[0].selection = .All
+    s.viewing_stash = true
+    act(mut s, .DiscardSelectedLines)
+    assert quiet(s)
+}
+
+test "worktree actions" {
+    let s = live_state()
+    act(mut s, .CreateWorktreeForBranch("feat/a/b"))
+    assert s.dialog == .CreateWorktree { repo_id: .Some("R44VC0RP/graft"), create_new_branch: false }
+    assert s.modal_field_1.value.is_empty() && s.modal_field_2.value == "feat/a/b" && s.modal_field_3.value == "feat-a-b"
+    act(mut s, .NewWorktreeForRepo(RUNE))
+    assert s.dialog == .CreateWorktree { repo_id: .Some(RUNE.clone()), create_new_branch: true } && s.modal_field_2.value.is_empty()
+    act(mut s, .RenameWorktree("/w", "w"))
+    assert s.dialog == .RenameWorktree { old_path: "/w", old_name: "w" } && s.modal_field_1.value == "w"
+    act(mut s, .DeleteWorktree("/w", "w"))
+    assert s.dialog == .DeleteWorktree { path: "/w", name: "w", force: false }
+    act(mut s, .ToggleLockWorktree("/w", true))
+    assert s.outbox[0].cmd is .ToggleLockWorktree { path, lock, .. } && path == "/w" && lock
+    act(mut s, .PruneWorktrees)
+    assert s.outbox[0].cmd is .PruneWorktrees { repo_path } && repo_path == GRAFT
+}
+
+test "an alias starts from the shown name" {
+    let s = live_state()
+    act(mut s, .RenameRepoAlias(RUNE))
+    assert s.dialog == .RepoAlias { repo_id: RUNE.clone() } && s.modal_field_1.value == "rune"
+    s.store.repositories[1].alias = .Some("Runes")
+    act(mut s, .RenameRepoAlias(RUNE))
+    assert s.modal_field_1.value == "Runes"
+}
+
+test "repository settings open on the repository they are for" {
+    let s = live_state()
+    s.repo_gitignore_cache = "target/"
+    act(mut s, .OpenRepositorySettings("R44VC0RP/graft"))
+    assert s.dialog == .RepositorySettings { tab: .Remote, draft_fork_behavior: .ContributeToParent }
+    assert s.modal_field_1.value == "https://github.com/R44VC0RP/graft.git" && s.modal_field_2.value == "Alex Chen" && s.modal_textarea.text == "target/"
+    assert s.outbox.len() == 1 && s.outbox[0].cmd is .ListRemotes { .. }
+    let generation = s.repo_generation
+    act(mut s, .OpenRepositorySettings(SANDBOX))
+    assert s.repo_generation == generation + 1 && s.store.selected_repo_id == .Some(SANDBOX.clone())
+    assert s.dialog == .RepositorySettings { tab: .Remote, draft_fork_behavior: .ForMyOwnPurposes }
+    assert s.modal_field_1.value.is_empty() && s.modal_field_2.value.is_empty() && s.modal_textarea.text.is_empty()
+    act(mut s, .OpenRepositorySettings("nobody/nothing"))
+    assert quiet(s)
+}
+
+test "removing a repository asks, then selects the next one" {
+    let s = live_state()
+    act(mut s, .RemoveRepo(RUNE))
+    assert s.dialog == .ConfirmRemoveRepo { repo_id: RUNE.clone(), name: "rune" } && s.store.repositories.len() == 4
+    s.store.repositories[1].missing = true
+    act(mut s, .RemoveRepo(RUNE))
+    assert s.dialog == .None && s.store.repositories.len() == 3 && s.outbox.is_empty() && s.effects[0] is .SaveStore
+    s.store.prefs.confirm_repo_removal = false
+    let generation = s.repo_generation
+    act(mut s, .RemoveRepo("R44VC0RP/graft"))
+    assert s.store.selected_repo_id == .Some(CHECKOUT.clone()) && s.repo_generation == generation + 1 && s.commits.is_empty()
+    assert s.outbox[0].cmd is .RefreshRepo { repo_path, .. } && repo_path == "/workspace/checkout"
+    act(mut s, .RemoveRepo(CHECKOUT))
+    act(mut s, .RemoveRepo(SANDBOX))
+    assert s.store.repositories.is_empty() && s.store.selected_repo_id is .None && s.outbox.is_empty()
+}
+
+test "the repository dialogs start clean" {
+    let s = live_state()
+    s.foldout = .Repositories
+    s.modal_field_1.set("x")
+    act(mut s, .OpenCloneDialog)
+    assert s.dialog == .CloneRepository { tab: .GitHubCom, selected_url: .None } && s.foldout == .None
+    assert s.modal_field_1.value.is_empty() && s.modal_field_2.value == "/code" && s.remote_repos.is_empty()
+    assert s.outbox.len() == 2 && s.outbox[1].cmd is .FetchRemoteRepos { account } && account.is_origin()
+    act(mut s, .OpenCreateRepoDialog)
+    assert s.dialog == .CreateRepository { init_readme: true, gitignore_idx: 0, license_idx: 0 } && s.modal_field_3.value == "/code"
+    act(mut s, .OpenAddLocalDialog)
+    assert s.dialog == .AddLocalRepository
+    act(mut s, .OpenCommandLog)
+    assert s.dialog == .CommandLog && s.outbox.is_empty() && !s.command_logs.is_empty()
+}
+
+test "Origin actions carry the Origin account" {
+    let s = live_state()
+    s.store.selected_repo_id = .Some(CHECKOUT.clone())
+    act(mut s, .OriginSyncMirror)
+    assert s.outbox[0].cmd is .OriginSyncMirror { account, repo_path } && account is .Some(a) && a.is_origin() && repo_path == "/workspace/checkout"
+    act(mut s, .OriginPushLocal)
+    assert s.outbox[0].cmd is .OriginPushLocal { account, .. } && account is .Some(_)
+    act(mut s, .OriginStackAction("submit"))
+    assert s.outbox[0].cmd is .OriginStackAction { subcmd, .. } && subcmd == "submit"
+    s.store.accounts.clear()
+    act(mut s, .OriginRepoDoctor)
+    assert s.outbox[0].cmd is .OriginRepoDoctor { account, .. } && account is .None
+}
+
+test "a pull request starts from the unpushed commits" {
+    let s = live_state()
+    act(mut s, .OpenCreatePrDialog)
+    assert s.dialog == .CreatePullRequest { draft: false, base_branch: "main", account_idx: 0, stack_on: .None }
+    assert s.modal_field_1.value == s.commits[0].summary
+    assert s.modal_textarea.text == "- ${s.commits[0].summary}\n- ${s.commits[1].summary}"
+    for c in mut s.commits { c.is_unpushed = false }
+    act(mut s, .OpenCreatePrDialog)
+    assert s.modal_field_1.value == s.commits[0].summary && s.modal_textarea.text.is_empty()
+    s.commits.clear()
+    act(mut s, .OpenCreatePrDialog)
+    assert s.modal_field_1.value == "feat virtual diff gutter"
+}
+
+test "the pull request scenes pick the account of the host" {
+    let s = AppState {}
+    assert s.load_scene("create-pr")
+    assert s.dialog == .CreatePullRequest { draft: false, base_branch: "main", account_idx: 0, stack_on: .None }
+    let o = AppState {}
+    assert o.load_scene("origin-pr")
+    assert o.dialog == .CreatePullRequest { draft: false, base_branch: "main", account_idx: 1, stack_on: .None }
+}

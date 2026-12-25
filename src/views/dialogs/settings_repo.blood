@@ -1,0 +1,134 @@
+/// Repository Settings: remotes, ignored files, Git config and fork behaviour.
+namespace graft.dialogs.settings
+
+const BAD_REMOTE: str = "Remote URL cannot start with '-' or contain whitespace or control characters."
+const NAV_W: f32 = 140.0
+const REPO_W: f32 = 600.0
+
+fn can_edit(s: graft.AppState) -> bool { s.has_present_repo() && s.progress is .None }
+
+fn valid_remote_url(url: str) -> bool { !url.starts_with("-") && !has_blank(url) }
+
+/// Whether the primary remote's draft can be saved; an empty one is left alone.
+fn remote_draft_ok(s: graft.AppState) -> bool { valid_remote_url(s.modal_field_1.value.trim()) }
+
+fn settings_ready(s: graft.AppState) -> bool { s.repo_settings_loaded || s.fixture_mode }
+
+fn remote_named(s: graft.AppState, name: str) -> bool { s.remotes.find_index { r => r.name == name } is .Some(_) }
+
+fn can_add_remote(s: graft.AppState) -> bool {
+    let name = s.remote_name_input.value.trim()
+    let url = s.remote_url_input.value.trim()
+    can_edit(s) && !url.is_empty() && ref_problem(name).is_empty() && !remote_named(s, name) && valid_remote_url(url)
+}
+
+fn add_remote(mut s: graft.AppState) {
+    if !can_add_remote(s) { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let request = graft.BgCommand.AddRemote { repo_path: move repo_path, name: s.remote_name_input.value.trim(), url: s.remote_url_input.value.trim() }
+    if s.try_send_bg(move request) is .Some(_) {
+        s.remote_name_input.set("")
+        s.remote_url_input.set("")
+    }
+}
+
+fn remove_remote(mut s: graft.AppState, name: str) {
+    if !can_edit(s) || s.remotes.len() <= 1 { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    s.send_bg(.RemoveRemote { repo_path: move repo_path, name: name.clone() })
+}
+
+fn save_repository(mut s: graft.AppState) {
+    let .RepositorySettings { draft_fork_behavior, .. } = s.dialog else { return }
+    if !settings_ready(s) || !can_edit(s) || !remote_draft_ok(s) { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let request = graft.BgCommand.SaveRepoSettings {
+        repo_path: move repo_path
+        remote_url: s.modal_field_1.value.trim()
+        gitignore: s.modal_textarea.text.clone()
+        user_name: s.modal_field_2.value.trim()
+        user_email: s.modal_field_3.value.trim()
+    }
+    if s.try_send_bg(move request) is .None { return }
+    let id = s.store.selected_repo_id.clone() ?? ""
+    for r in mut s.store.repositories { if r.id == id { r.fork_behavior = draft_fork_behavior } }
+    s.save_prefs()
+    s.dialog = .None
+}
+
+fn repository(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, tab: graft.RepoSettingsTab, fork: graft.git.ForkBehavior) {
+    let w = graft.shell.dialog_w(v, REPO_W) - 40.0 - NAV_W - 16.0
+    let ready = settings_ready(s)
+    let remote_ok = remote_draft_ok(s)
+    graft.shell.dialog(mut v, t, "Repository settings", REPO_W, { mut v =>
+        graft.shell.subtitle(mut v, t, if s.selected_repo() is .Some(r) { r.display_name() } else { "" })
+        v.row("settings", ui.Box { h: graft.kit.pt(360.0), gap: 16.0 }) { mut v =>
+            v.col("nav", ui.Box { w: graft.kit.pt(NAV_W), h: .Hug, gap: 2.0 }) { mut v =>
+                graft.shell.nav_item(mut v, t, "remote", "Remote", graft.icons.LINK_EXTERNAL, tab == .Remote, .Settings(.ShowRepoTab(.Remote)))
+                graft.shell.nav_item(mut v, t, "ignored", "Ignored Files", graft.icons.FILE, tab == .IgnoredFiles, .Settings(.ShowRepoTab(.IgnoredFiles)))
+                graft.shell.nav_item(mut v, t, "git-config", "Git Config", graft.icons.GIT_COMMIT, tab == .GitConfig, .Settings(.ShowRepoTab(.GitConfig)))
+                graft.shell.nav_item(mut v, t, "fork", "Fork Behavior", graft.icons.REPO_FORKED, tab == .ForkBehavior, .Settings(.ShowRepoTab(.ForkBehavior)))
+            }
+            match tab {
+                .Remote => v.scroll("remote-tab", ui.Box { h: .Fill, gap: 10.0 }) { mut v => remote_tab(s, t, mut v) }
+                .IgnoredFiles => v.scroll("ignored-tab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                    heading(mut v, t, "Ignored files")
+                    graft.kit.hint(mut v, t, "hint", "Changes to these files will be ignored by Git.")
+                    graft.kit.text_area_box(mut v, t, "gitignore", "Patterns to ignore (one per line)", s.modal_textarea, .ModalText, w, 180.0)
+                }
+                .GitConfig => v.scroll("config-tab", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                    heading(mut v, t, "Git config")
+                    graft.kit.form_field(mut v, t, "name", "Name") { mut v => graft.kit.input(mut v, t, "field", "(uses global git config)", s.modal_field_2, .Modal2) }
+                    graft.kit.form_field(mut v, t, "email", "Email") { mut v => graft.kit.input(mut v, t, "field", "(uses global git config)", s.modal_field_3, .Modal3) }
+                    graft.kit.hint(mut v, t, "hint", "Leave a field empty to clear the repository override and fall back to global git config.")
+                }
+                .ForkBehavior => v.scroll("fork-tab", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    heading(mut v, t, "Fork behavior")
+                    graft.kit.hint(mut v, t, "hint", "Choose how you want to contribute to this repository.")
+                    graft.kit.radio_row(mut v, t, "parent", "Contribute to parent repository", "Your changes are pushed to the parent repository.", fork == .ContributeToParent, .Settings(.SetFork(.ContributeToParent)))
+                    graft.kit.radio_row(mut v, t, "own", "For my own purposes", "Your changes are pushed to your fork.", fork == .ForMyOwnPurposes, .Settings(.SetFork(.ForMyOwnPurposes)))
+                    if !(s.selected_repo() is .Some(r) && r.is_fork) { graft.kit.hint(mut v, t, "not-a-fork", "This repository is not a fork.") }
+                }
+            }
+        }
+    }) { mut v =>
+        if !ready {
+            graft.kit.hint(mut v, t, "loading", "Loading repository settings…")
+        } else if !remote_ok && tab != .Remote {
+            problem(mut v, t, "remote-problem", "Fix the invalid remote URL on the Remote tab before saving.")
+        }
+        graft.shell.cancel(mut v, t)
+        graft.kit.button(mut v, t, "save", "Save", .Primary, ready && can_edit(s) && remote_ok, .Settings(.SaveRepo))
+    }
+}
+
+fn remote_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    heading(mut v, t, "Primary remote repository (origin)")
+    let current = if s.selected_repo() is .Some(r) { r.remote_url.clone() ?? "" } else { "" }
+    graft.kit.input(mut v, t, "primary-url", current, s.modal_field_1, .Modal1)
+    problem(mut v, t, "primary-problem", if remote_draft_ok(s) { "" } else { BAD_REMOTE })
+    graft.kit.hint(mut v, t, "primary-hint", "The URL used to fetch and push changes for this repository.")
+    graft.kit.divider(mut v, t, "remotes-line")
+    heading(mut v, t, "Configured remotes")
+    if s.remotes.is_empty() { graft.kit.hint(mut v, t, "no-remotes", "No remotes configured.") }
+    let removable = s.remotes.len() > 1 && can_edit(s)
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(t.box_alt_bg), border_w: 1.0, border: .Some(t.border_muted) })
+    for r in s.remotes {
+        v.row("remote-${r.name}", ui.Box { style, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.all(8.0) }) { mut v =>
+            v.col("text", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                graft.kit.line(mut v, "name", r.name, graft.theme.ui_semibold(), t.text)
+                graft.kit.line(mut v, "url", r.fetch_url, graft.theme.mono_sm(), t.text_secondary)
+            }
+            graft.kit.button(mut v, t, "remove", "Remove", .Secondary, removable, .Settings(.RemoveRemote(r.name.clone())))
+        }
+    }
+    graft.kit.divider(mut v, t, "add-line")
+    heading(mut v, t, "Add remote")
+    v.row("add", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("name-box", ui.Box { w: graft.kit.pt(105.0), h: .Hug }) { mut v => graft.kit.input(mut v, t, "name", "upstream", s.remote_name_input, .RemoteName) }
+        graft.kit.input(mut v, t, "url", "https://github.com/org/repo.git", s.remote_url_input, .RemoteUrl)
+        graft.kit.button(mut v, t, "button", "Add", .Primary, can_add_remote(s), .Settings(.AddRemote))
+    }
+    let taken = remote_named(s, s.remote_name_input.value.trim())
+    problem(mut v, t, "add-problem", if taken { "A remote with that name already exists." } else if !valid_remote_url(s.remote_url_input.value.trim()) { BAD_REMOTE } else { "" })
+}

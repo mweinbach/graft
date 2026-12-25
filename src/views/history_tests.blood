@@ -1,0 +1,357 @@
+namespace graft.history
+
+priv fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+priv fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds = ui.Cmds.new<graft.Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+/// The demo repository on the History tab, with a worker to send requests to.
+priv fn demo() -> graft.AppState {
+    let s = graft.AppState {}
+    s.load_demo_fixture(true)
+    s.active_tab = .History
+    s.fixture_mode = false
+    s.worker_up = true
+    s
+}
+
+/// `n` commits on one line, "c0" the newest; the first two are unpushed.
+priv fn line_of(n: u64) -> Vec<graft.git.Commit> {
+    let out: Vec<graft.git.Commit> = []
+    for i in 0..n {
+        let parents: Vec<str> = if i + 1 < n { ["c${i + 1}"] } else { [] }
+        out.push(graft.git.Commit { sha: "c$i", short_sha: "c$i", summary: "Commit $i", author_name: "Ada", parent_shas: move parents, is_unpushed: i < 2 })
+    }
+    out
+}
+
+priv fn linear(n: u64) -> graft.AppState {
+    let s = demo()
+    s.commits = line_of(n)
+    s.status.head_sha = .Some("c0")
+    s.rebuild_commit_graph()
+    s.selected_commit_shas = ["c0"]
+    s
+}
+
+priv fn open(s: graft.AppState) -> ui.Scene<graft.Msg> {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 792.0)
+    w.prefer(.Instant)
+    show(mut w, s)
+    w
+}
+
+priv fn show(mut w: ui.Scene<graft.Msg>, s: graft.AppState) {
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+}
+
+priv fn input(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, e: ui.Input) {
+    w.input_with(mut s, e, graft.draw, on)
+    show(mut w, s)
+}
+
+/// `input` with a mouse button and modifiers.
+priv fn input_as(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, e: ui.Input, meta: ui.engine.InputMeta) {
+    let (driver, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, e, 1, meta)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                graft.draw(s, mut w.draft)
+                pump = driver.after_draw(mut w)
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut w)
+                ui.dispatch_commit(mut w, on(mut s, move msg, move cmds))
+                pump = .Draw
+            }
+        }
+    }
+    show(mut w, s)
+}
+
+priv fn panes() -> ui.Id { ui.key("graft-root").child("shell").child("body").child("panes") }
+
+priv fn list_id() -> ui.Id { panes().child("sidebar").child("history").child("commits") }
+
+priv fn rect(w: ui.Scene<graft.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else { assert false; return ui.Rect.zero() }
+    r
+}
+
+priv fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, id: ui.Id, meta: ui.engine.InputMeta = ui.engine.InputMeta {}) {
+    let r = rect(w, id)
+    input_as(mut w, mut s, .Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, meta)
+    input_as(mut w, mut s, .Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, meta)
+}
+
+priv fn row_id(i: u64) -> ui.Id { list_id().child("list").index(i).child("commit") }
+
+/// Press commit row `from`, move to `rows` rows from the top of the list and let go.
+priv fn drag(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, from: u64, rows: f32) {
+    let top = rect(w, list_id()).y
+    let row_h = graft.theme.COMMIT_ROW_H
+    input(mut w, mut s, .Down { x: 100.0, y: top + (from.to_f32() + 0.5) * row_h })
+    input(mut w, mut s, .Move { x: 100.0, y: top + (from.to_f32() + 0.7) * row_h })
+    input(mut w, mut s, .Move { x: 100.0, y: top + rows * row_h })
+    input(mut w, mut s, .Up { x: 100.0, y: top + rows * row_h })
+}
+
+priv fn last_sent(s: graft.AppState) -> Option<view graft.BgRequest> {
+    if s.outbox.is_empty() { .None } else { s.outbox.get_view(s.outbox.len() - 1) }
+}
+
+priv fn enabled(items: [graft.ContextMenuItem], name: str) -> bool {
+    for i in 0..items.len() { if items[i] is .Action { label, enabled, .. } && label == name { return enabled } }
+    false
+}
+
+priv fn has_item(items: [graft.ContextMenuItem], name: str) -> bool {
+    for i in 0..items.len() { if items[i] is .Action { label, .. } && label == name { return true } }
+    false
+}
+
+test "the middle of a row squashes and its edges reorder" {
+    let list = line_of(5)
+    assert landing(list, ["c1"], 3.5) == .Squash(3)
+    assert landing(list, ["c1"], 3.1) == .Gap(3)
+    assert landing(list, ["c1"], 3.9) == .Gap(4)
+    assert landing(list, ["c1"], -2.0) == .Gap(0)
+    assert landing(list, ["c1"], 99.0) == .Gap(5)
+}
+
+test "a landing that changes nothing is none at all" {
+    let list = line_of(5)
+    for row in [1.0f32, 1.5, 2.1] { assert landing(list, ["c1"], row) == .Nowhere }
+    assert landing(list, ["c1", "c2"], 2.0) == .Nowhere
+    assert landing(list, ["c1", "c3"], 2.0) == .Gap(2)
+}
+
+test "commits are not moved across a merge" {
+    let list = line_of(5)
+    list[2].parent_shas = ["c3", "x"]
+    assert landing(list, ["c0"], 2.0) == .Gap(2)
+    assert landing(list, ["c0"], 3.0) == .Nowhere
+    assert landing(list, ["c0"], 2.5) == .Nowhere
+    assert landing(list, ["c4"], 0.0) == .Nowhere
+}
+
+test "clicking selects, command adds and shift extends" {
+    let s = linear(6)
+    let w = open(s)
+    click(mut w, mut s, row_id(2))
+    assert s.selected_commit_shas == ["c2"]
+    assert last_sent(s) is .Some(r) && r.cmd is .LoadCommitDetails { commits, .. } && commits.len() == 1 && commits[0].sha == "c2"
+    click(mut w, mut s, row_id(4), ui.engine.InputMeta { mods: ui.Mods { cmd: true } })
+    assert s.selected_commit_shas == ["c2", "c4"]
+    assert !selection_contiguous(s)
+    click(mut w, mut s, row_id(1), ui.engine.InputMeta { mods: ui.Mods { shift: true } })
+    assert s.selected_commit_shas == ["c1", "c2"]
+    assert selection_contiguous(s)
+}
+
+test "a pressed row lights up and a click leaves no drag behind" {
+    let s = linear(6)
+    let w = open(s)
+    let r = rect(w, row_id(3))
+    input(mut w, mut s, .Down { x: 100.0, y: r.y + 5.0 })
+    assert s.drag is .HistoryCommits { shas, .. } && shas == ["c3"]
+    input(mut w, mut s, .Up { x: 102.0, y: r.y + 6.0 })
+    assert s.drag is .None && s.history_ui.press is .None
+    assert s.selected_commit_shas == ["c3"]
+}
+
+test "dragging a row to a gap reorders it" {
+    let s = linear(6)
+    let w = open(s)
+    drag(mut w, mut s, 1, 4.05)
+    assert s.selected_commit_shas == ["c0"]
+    assert last_sent(s) is .Some(r) && r.cmd is .ReorderCommits { moved_shas, before_sha, .. } && moved_shas == ["c1"] && before_sha == .Some("c3")
+    drag(mut w, mut s, 3, 0.0)
+    assert last_sent(s) is .Some(r) && r.cmd is .ReorderCommits { before_sha, .. } && before_sha is .None
+}
+
+test "a dragged selection moves together, oldest first" {
+    let s = linear(6)
+    s.selected_commit_shas = ["c2", "c1"]
+    let w = open(s)
+    drag(mut w, mut s, 1, 5.0)
+    assert last_sent(s) is .Some(r) && r.cmd is .ReorderCommits { moved_shas, before_sha, .. } && moved_shas == ["c2", "c1"] && before_sha == .Some("c4")
+}
+
+test "dropping onto a commit asks to squash into it" {
+    let s = linear(6)
+    let w = open(s)
+    drag(mut w, mut s, 0, 2.5)
+    assert s.dialog is .SquashCommits { target_sha, source_shas } && target_sha == "c2" && source_shas == ["c0"]
+    assert s.modal_field_1.value == "Commit 2"
+}
+
+test "dropping on the branch button asks where to cherry-pick" {
+    let s = linear(6)
+    let w = open(s)
+    let r = rect(w, row_id(1))
+    input(mut w, mut s, .Down { x: 100.0, y: r.y + 20.0 })
+    input(mut w, mut s, .Move { x: s.sidebar_width + 200.0, y: 25.0 })
+    assert s.drag is .HistoryCommits { hover_branch_target: true, .. }
+    input(mut w, mut s, .Up { x: s.sidebar_width + 200.0, y: 25.0 })
+    assert s.dialog is .CherryPick { shas, target_branch } && shas == ["c1"] && target_branch is .None
+}
+
+test "merges and filtered lists are not dragged" {
+    let s = demo()
+    send(mut s, .Press(Press { index: 1, sha: s.commits[1].sha.clone() }))
+    assert is_merge(s.commits[1]) && s.drag is .None
+    let t = linear(4)
+    t.history_filter.set("commit")
+    send(mut t, .Press(Press { index: 1, sha: "c1" }))
+    assert t.drag is .None
+    send(mut t, .Release { inside: true })
+    assert t.selected_commit_shas == ["c1"]
+}
+
+test "the wheel scrolls the list even over a row" {
+    let s = linear(60)
+    let w = open(s)
+    input(mut w, mut s, .Wheel { x: 100.0, y: 400.0, dy: 120.0 })
+    assert s.history_ui.commits_y == 120.0
+    input(mut w, mut s, .Wheel { x: 100.0, y: 400.0, dy: -500.0 })
+    assert s.history_ui.commits_y == 0.0
+}
+
+test "a right click selects the commit and opens its menu there" {
+    let s = linear(6)
+    let w = open(s)
+    let r = rect(w, row_id(2))
+    input_as(mut w, mut s, .Down { x: 90.0, y: r.y + 10.0 }, ui.engine.InputMeta { button: .Right })
+    assert s.selected_commit_shas == ["c2"]
+    assert s.context_menu is .Some(m) && m.x == 90.0 && m.y == r.y + 10.0 && has_item(m.items, "Copy SHA")
+}
+
+test "the menu offers what a commit's place in the log allows" {
+    let s = linear(6)
+    let head = commit_menu(s, "c0")
+    for name in ["Amend commit", "Undo commit", "Reword Commit…", "Drop Commit…", "Fixup into Previous Commit", "Reset to commit (mixed)"] { assert enabled(head, name) }
+    let old = commit_menu(s, "c5")
+    assert !enabled(old, "Amend commit") && !enabled(old, "Undo commit")
+    assert enabled(old, "Reword Commit…") && !enabled(old, "Drop Commit…")
+    assert !has_item(old, "Fixup into Previous Commit")
+    assert !enabled(old, "Squash selected commits")
+    s.selected_commit_shas = ["c1", "c2"]
+    assert enabled(commit_menu(s, "c1"), "Squash selected commits")
+    s.store.prefs.history_all_branches = true
+    let all = commit_menu(s, "c0")
+    assert !enabled(all, "Amend commit") && !enabled(all, "Reset to commit (soft)") && !enabled(all, "Squash selected commits")
+    assert enabled(all, "Checkout commit") && enabled(all, "Revert commit")
+}
+
+priv fn field_id() -> ui.Id { panes().child("sidebar").child("history").child("filter-bar").child("history-filter-frame").child("history-filter") }
+
+test "typing filters, Return searches and clearing brings the log back" {
+    let s = demo()
+    let w = open(s)
+    input(mut w, mut s, .Focus { id: field_id() })
+    input(mut w, mut s, .Commit { text: "sam rivera" })
+    assert shown(s) == [2]
+    input(mut w, mut s, .Key { key: .Enter })
+    assert s.history_search_active == .Some("sam rivera") && s.history_loading
+    assert last_sent(s) is .Some(r) && r.cmd is .SearchCommits { query, .. } && query == "sam rivera"
+    assert shown(s).len() == s.commits.len()
+    send(mut s, .ClearFilter)
+    assert s.history_search_active is .None && s.pending_search_seq == 0 && s.history_filter.value.is_empty()
+    assert s.outbox[s.outbox.len() - 2].cmd is .RefreshRepo { .. }
+}
+
+test "a filter matches the message, the author and the start of the SHA" {
+    let c = graft.git.Commit { sha: "abc123", summary: "Fix Crash", body: "In the Parser", author_name: "Ada" }
+    for q in ["", "crash", "parser", "ada", "abc1"] { assert commit_matches(c, q) }
+    assert !commit_matches(c, "bc123")
+}
+
+test "comparing starts with the default branch and shows both sides" {
+    let s = demo()
+    let w = open(s)
+    click(mut w, mut s, panes().child("sidebar").child("history").child("filter-bar").child("compare"))
+    assert s.compare_mode && last_sent(s) is .Some(r) && r.cmd is .CompareBranch { base_branch, .. } && base_branch == "main"
+    assert empty_text(s) == "Loading comparison…"
+    s.compare_data = .Some(graft.git.BranchCompare { base_branch: "main", behind: line_of(2), ahead: line_of(3) })
+    w = open(s)
+    assert shown(s).len() == 2
+    click(mut w, mut s, row_id(1))
+    assert last_sent(s) is .Some(r) && r.cmd is .LoadCommitDetails { commits, .. } && commits[0].sha == "c1"
+    click(mut w, mut s, panes().child("sidebar").child("history").child("merge").child("merge-button"))
+    assert s.dialog is .MergeOrRebase { mode: .Merge, selected_branch } && selected_branch == .Some("main")
+    s.dialog = .None
+    w = open(s)
+    click(mut w, mut s, panes().child("sidebar").child("history").child("compare-tabs").child("ahead"))
+    assert shown(s).len() == 3
+    send(mut s, .ToggleCompare)
+    assert !s.compare_mode && s.compare_data is .None
+}
+
+test "older commits load once at a time" {
+    let s = linear(3)
+    s.has_more_commits = true
+    let w = open(s)
+    click(mut w, mut s, panes().child("sidebar").child("history").child("load-older"))
+    assert s.loading_more_commits && last_sent(s) is .Some(r) && r.cmd is .LoadMoreCommits { skip: 3, .. }
+    let sent = s.outbox.len()
+    click(mut w, mut s, panes().child("sidebar").child("history").child("load-older"))
+    assert s.outbox.len() == sent
+}
+
+priv fn files_id() -> ui.Id { panes().child("content").child("history-detail").child("detail-body").child("panes").child("commit-files") }
+
+test "a file opens its diff, and folders fold in the tree" {
+    let s = demo()
+    let w = open(s)
+    let .Some(d) = s.commit_details else { assert false; return }
+    let path = d.files[1].path.clone()
+    click(mut w, mut s, files_id().child("files").child("list").index(1).child("file"))
+    assert s.active_commit_file == .Some(path.clone()) && s.commit_file_diff is .None
+    assert last_sent(s) is .Some(r) && r.cmd is .LoadCommitFileDiff { file, .. } && file.path == path && s.pending_commit_diff_seq == r.seq
+    click(mut w, mut s, files_id().child("files-header").child("tree"))
+    assert s.store.prefs.history_tree_view
+    click(mut w, mut s, files_id().child("files").child("list").index(0).child("folder"))
+    assert s.collapsed_history_dirs.len() == 1
+}
+
+test "the grip resizes the file list" {
+    let s = demo()
+    let w = open(s)
+    let r = rect(w, panes().child("content").child("history-detail").child("detail-body").child("grip-layer").child("grip"))
+    let x = r.x + 2.0
+    input(mut w, mut s, .Down { x, y: 500.0 })
+    input(mut w, mut s, .Move { x: x + 60.0, y: 500.0 })
+    assert s.commit_files_width == 300.0 && s.dragging_commit_files_resize
+    input(mut w, mut s, .Up { x: x + 60.0, y: 500.0 })
+    assert s.store.prefs.commit_files_width == 300 && !s.dragging_commit_files_resize
+}
+
+test "several selected commits squash into the oldest" {
+    let s = linear(5)
+    s.selected_commit_shas = ["c1", "c2", "c3"]
+    s.commit_details = .Some(graft.git.CommitDetails { commits: s.commits.slice(1, 4) })
+    let w = open(s)
+    let title = panes().child("content").child("history-detail").child("commit-summary").child("title")
+    click(mut w, mut s, title.child("squash"))
+    assert s.dialog is .SquashCommits { target_sha, source_shas } && target_sha == "c3" && source_shas == ["c1", "c2"]
+}
+
+test "a narrow header puts the badges on lines of their own" {
+    let s = demo()
+    let .Some(d) = s.commit_details else { assert false; return }
+    let v = ui.View.new<graft.Msg>(64, 1280.0, 792.0)
+    let wide = meta_layout(s, mut v, d, 900.0)
+    assert wide.beside && wide.h == 20.0
+    let narrow = meta_layout(s, mut v, d, 300.0)
+    assert !narrow.beside && narrow.h == 44.0 && narrow.breaks.is_empty()
+    let tight = meta_layout(s, mut v, d, 180.0)
+    assert tight.breaks.len() > 0 && tight.h > narrow.h
+}

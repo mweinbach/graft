@@ -1,0 +1,81 @@
+/// Puts messages into effect and lays out the window.
+namespace graft
+
+/// Put `msg` into effect, then keep the caret and the diff's cached rows in step with what is shown.
+pub fn update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let before = s.first_field()
+    apply(mut s, move msg, mut cmds)
+    if s.first_field() is .Some(field) && before != .Some(field) { cmds.focus(field) }
+    graft.diff_view.prepare(mut s)
+}
+
+/// The text field that takes the caret when the open dialog or foldout appears.
+fn AppState.first_field(s: AppState) -> Option<ui.Id> {
+    match s.dialog {
+        .None => graft.foldouts.first_field(s)
+        .CommandPalette { .. } => .Some(graft.palette.field_id())
+        .CreatePullRequest { .. } | .RewordCommit { .. } => graft.dialogs.extras.first_field(s.dialog)
+        .CloneRepository { .. } | .CreateRepository { .. } | .AddLocalRepository | .PublishRepository { .. } | .RepoAlias { .. } => graft.dialogs.repo.first_field(s.dialog)
+        _ => graft.dialogs.branch.first_field(s.dialog)
+    }
+}
+
+fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Wake => ()
+        .Tick => s.tick()
+        .SystemDark(on) => s.system_dark = on
+        .Quit => cmds.quit()
+        .Field { id, change } => s.apply_field(id, change)
+        .Area { id, change } => s.apply_area(id, change)
+        .Act(action) => s.execute_context_action(move action)
+        .OpenMenu(menu) => s.context_menu = .Some(move menu)
+        .OpenDialog(dialog) => { s.context_menu = .None; s.diff_options_open = false; s.dialog = move dialog }
+        .Run(command) => { let _ = s.run_command(command) }
+        .Send(cmd) => s.send_bg(move cmd)
+        .ClearCommandLogs => s.command_logs.clear()
+        .CopyText { text, toast } => s.copy_text(text, toast)
+        .OpenUrl(url) => s.open_url(url)
+        .ChooseFolder { field, start } => s.effects.push(.ChooseFolder { field, start: start.clone() })
+        .Close => { let _ = s.close_overlays() }
+        .CloseMenu => s.context_menu = .None
+        .CloseDialog => s.dismiss_dialog()
+        .CloseFoldout => s.foldout = .None
+        .CloseBanner => s.banner = .None
+        .CloseToast(id) => s.toasts.retain { n => n.id != id }
+        .SetTab(tab) => s.set_tab(tab)
+        .ToggleFoldout(f) => s.toggle_foldout(f)
+        .Arrow { down } => s.arrow(down)
+        .CommitKey => s.commit_key()
+        .UndoKey => s.undo_key()
+        .FindInDiff => if s.main_has_keys() { s.diff_search_open = true }
+        .ResizeSidebar(w) => {
+            s.dragging_sidebar_resize = true
+            s.sidebar_width = std.num.clamp(w, graft.theme.SIDEBAR_MIN_W, graft.theme.SIDEBAR_MAX_W)
+        }
+        .ResizeCommitFiles(w) => {
+            s.dragging_commit_files_resize = true
+            s.commit_files_width = std.num.clamp(w, graft.theme.COMMIT_FILES_MIN_W, graft.theme.COMMIT_FILES_MAX_W)
+        }
+        .ResizeDone => {
+            s.dragging_sidebar_resize = false
+            s.dragging_commit_files_resize = false
+            s.store.prefs.sidebar_width = s.sidebar_width.to_u32()
+            s.store.prefs.commit_files_width = s.commit_files_width.to_u32()
+            s.save_prefs()
+        }
+        .JumpHunk { down } => graft.diff_view.jump_hunk(mut s, down)
+        .Shell(m) => graft.shell.update(mut s, move m)
+        .Toolbar(m) => graft.toolbar.update(mut s, move m, mut cmds)
+        .Foldouts(m) => graft.foldouts.update(mut s, move m, mut cmds)
+        .Changes(m) => graft.changes.update(mut s, move m, mut cmds)
+        .History(m) => graft.history.update(mut s, move m, mut cmds)
+        .Diff(m) => graft.diff_view.update(mut s, move m, mut cmds)
+        .Palette(m) => graft.palette.update(mut s, move m, mut cmds)
+        .RepoDialog(m) => graft.dialogs.repo.update(mut s, move m, mut cmds)
+        .Settings(m) => graft.dialogs.settings.update(mut s, move m, mut cmds)
+        .BranchDialog(m) => graft.dialogs.branch.update(mut s, move m, mut cmds)
+        .ExtraDialog(m) => graft.dialogs.extras.update(mut s, move m, mut cmds)
+        .InfoDialog(m) => graft.dialogs.info.update(mut s, move m, mut cmds)
+    }
+}

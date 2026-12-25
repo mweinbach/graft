@@ -1,0 +1,220 @@
+/// Pull requests, their checks and reviewers on Origin.
+namespace graft.git
+
+fn list_origin_pull_requests(mut g: Session, account: GitAccount, owner: str, repo: str) -> Vec<PullRequest> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = "${repo_path(owner, repo)?}/pulls?state=open&pageSize=50&sortBy=updated&direction=desc"
+    let pulls = parse_origin_pulls(owner, repo, get_origin(mut g, account, path, 30)?)?
+    for i in 0..std.num.min(pulls.len(), EAGER_CHECKS) {
+        if pulls[i].head_sha.is_empty() { continue }
+        if (try list_origin_check_runs(mut g, account, owner, repo, pulls[i].head_sha)) is .Ok(checks) {
+            pulls[i].ci_status = rollup_status(checks)
+            pulls[i].checks = checks.clone()
+        }
+    }
+    pulls
+}
+
+fn create_origin_pull_request(mut g: Session, account: GitAccount, owner: str, repo: str, opts: CreatePrOptions) -> PullRequest needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let body = std.json.encode(NewOriginPullJson {
+        title: opts.title.clone()
+        body: opts.body.clone()
+        head: opts.head.clone()
+        base: opts.base.clone()
+        draft: opts.draft
+        parent_pull_request: if opts.stack_on is .Some(number) { .Some(NewOriginParentJson { number: "$number" }) } else { .None }
+    })
+    let created: OriginPullJson = parse_json(post_origin(mut g, account, .None, "${repo_path(owner, repo)?}/pulls", body)?)?
+    read_origin_pull(owner, repo, created)?
+}
+
+fn list_origin_check_runs(mut g: Session, account: GitAccount, owner: str, repo: str, commit_sha: str) -> Vec<CheckRun> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = "${repo_path(owner, repo)?}/commits/${encode_path_segment(commit_sha)?}/check-runs?pageSize=50"
+    parse_origin_check_runs(get_origin(mut g, account, path, 15)?)?
+}
+
+/// Asks Origin to run one check again; `check_run_id` is `CheckRun.external_id`.
+pub fn rerequest_check_run(mut g: Session, account: GitAccount, owner: str, repo: str, check_run_id: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = "${repo_path(owner, repo)?}/check-runs/${encode_path_segment(check_run_id)?}/rerequest"
+    let _ = call_origin(mut g, .Some(account.clone()), "api POST $path", ["api", "-X", "POST", path], .None, 15)?
+}
+
+/// People to suggest after `@`; none when Origin can't list them.
+fn fetch_origin_autocomplete_items(mut g: Session, account: GitAccount, owner: str, repo: str) -> Vec<AutocompleteItem> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = ["pr", "reviewer", "search", "", "-R", "$owner/$repo", "--json", "kind,name,handle,id"]
+    let output = run_origin(mut g, .Some(account.clone()), .None, args, .None, 15)?
+    if output.exit_code != 0 { return [] }
+    let reviewers: Vec<OriginReviewerJson> = std.json.decode(output.stdout) catch { std.json.Bad { .. } => return [] }
+    let items: Vec<AutocompleteItem> = []
+    for reviewer in reviewers {
+        let handle = filled_trimmed(reviewer.handle)
+        let name = filled_trimmed(reviewer.name)
+        let .Some(insert) = if handle is .Some(_) { handle.clone() } else { name.clone() } else { continue }
+        let label = name ?? insert.clone()
+        items.push(AutocompleteItem {
+            key: "@$insert"
+            subtitle: if handle is .Some(own) && own != label { "@$own" } else { (reviewer.kind ?? "").clone() }
+            label
+            insert_text: "@$insert"
+        })
+    }
+    items
+}
+
+fn parse_origin_pulls(owner: str, repo: str, body: str) -> Vec<PullRequest> fails { Error } {
+    let found: OriginPullsJson = parse_json(body)?
+    let out: Vec<PullRequest> = []
+    for pull in found.pull_requests { out.push(read_origin_pull(owner, repo, pull)?) }
+    out
+}
+
+fn parse_origin_check_runs(body: str) -> Vec<CheckRun> fails { Error } {
+    let found: OriginCheckRunsJson = parse_json(body)?
+    found.check_runs.map { run => read_origin_check(run) }
+}
+
+fn read_origin_pull(owner: str, repo: str, pull: OriginPullJson) -> PullRequest fails { Error } {
+    let number = read_pull_number(pull.number)?
+    let parent: Option<u64> = .None
+    if pull.stack is .Some(stack) && stack.parent_pull_request is .Some(above) { parent = .Some(read_pull_number(above.number)?) }
+    PullRequest {
+        number
+        title: pull.title.clone()
+        body: (pull.body ?? "").clone()
+        author_login: origin_author(pull.author)
+        head_ref: pull.head.name.clone()
+        head_sha: pull.head.sha.clone()
+        base_ref: pull.base.name.clone()
+        draft: pull.draft
+        html_url: filled(pull.web_url) ?? origin_web_pull_url(owner, repo, number)
+        updated_at: pull.updated_at.clone()
+        stack_parent_number: parent
+    }
+}
+
+/// Origin writes pull request numbers as text in some answers and as numbers in others.
+fn read_pull_number(value: std.json.Value) -> u64 fails { Error } {
+    if value.as_u64() is .Some(number) { return number }
+    let text = value.as_str() ?? ""
+    std.num.parse_u64(text.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => fail .Json("not a pull request number: ${value.encode()}") }
+}
+
+fn origin_author(author: Option<OriginActorJson>) -> str {
+    let .Some(actor) = author else { return "unknown" }
+    let user = actor.user ?? OriginNameJson {}
+    filled_trimmed(user.handle) ?? filled_trimmed(user.display_name) ?? filled_trimmed(user.email) ?? display_name(actor.app) ?? display_name(actor.service_account) ?? "unknown"
+}
+
+fn display_name(name: Option<OriginNameJson>) -> Option<str> { if name is .Some(found) { filled_trimmed(found.display_name) } else { .None } }
+
+fn read_origin_check(run: OriginCheckJson) -> CheckRun {
+    let done = run.status == "completed"
+    let actor = run.actor ?? OriginActorJson {}
+    CheckRun {
+        id: stable_id(run.id)
+        name: run.name.clone()
+        app_name: display_name(actor.app) ?? display_name(actor.service_account) ?? display_name(actor.user) ?? "Origin CI"
+        status: if done { check_status(run.status, run.conclusion ?? "") } else { .Pending }
+        conclusion: if done { run.conclusion.clone() } else { .None }
+        details_url: run.details_url.clone()
+        duration_secs: seconds_between(run.started_at, run.completed_at)
+        external_id: .Some(run.id.clone())
+        is_rerequestable: run.is_rerequestable
+    }
+}
+
+/// A number standing in for Origin's text id (FNV-1a).
+fn stable_id(text: str) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { hash = (hash ^ text.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    hash
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginPullsJson { pull_requests: Vec<OriginPullJson> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginPullJson {
+    number: std.json.Value
+    draft: bool = false
+    title: str = ""
+    body: Option<str>
+    head: OriginRefJson
+    base: OriginRefJson
+    author: Option<OriginActorJson>
+    updated_at: str = ""
+    web_url: Option<str>
+    stack: Option<OriginStackJson>
+}
+
+@derive(std.Json)
+struct OriginRefJson {
+    @std.Json(rename: "ref")
+    name: str = ""
+    sha: str = ""
+}
+
+/// Whoever acted: exactly one of these is set.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginActorJson {
+    user: Option<OriginNameJson> = .None
+    app: Option<OriginNameJson> = .None
+    service_account: Option<OriginNameJson> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginNameJson {
+    handle: Option<str> = .None
+    display_name: Option<str> = .None
+    email: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginStackJson { parent_pull_request: Option<OriginParentJson> }
+
+@derive(std.Json)
+struct OriginParentJson { number: std.json.Value }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct NewOriginPullJson {
+    title: str
+    body: str
+    head: str
+    base: str
+    draft: bool
+    @std.Json(omit_empty)
+    parent_pull_request: Option<NewOriginParentJson>
+}
+
+@derive(std.Json)
+struct NewOriginParentJson { number: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginCheckRunsJson { check_runs: Vec<OriginCheckJson> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OriginCheckJson {
+    id: str
+    name: str = ""
+    status: str = ""
+    conclusion: Option<str>
+    details_url: Option<str>
+    started_at: Option<str>
+    completed_at: Option<str>
+    is_rerequestable: bool = false
+    actor: Option<OriginActorJson>
+}
+
+@derive(std.Json)
+struct OriginReviewerJson {
+    kind: Option<str>
+    name: Option<str>
+    handle: Option<str>
+}

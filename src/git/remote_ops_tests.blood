@@ -1,0 +1,229 @@
+namespace graft.git
+
+test "an HTTPS address alone gets a header scoped to its host" {
+    for pair in [
+        ("https://github.com/o/r.git", "http.https://github.com.extraHeader")
+        ("  HTTPS://alice:pw@ghe.example:8443/o/r?x=1", "http.https://ghe.example:8443.extraHeader")
+        ("https://host#frag", "http.https://host.extraHeader")
+    ] {
+        assert extra_header_key(pair.0) == .Some(pair.1)
+    }
+    for url in ["http://github.com/o/r", "git@github.com:o/r.git", "ssh://git@github.com/o/r", "https:///o/r", "https://bad host/o", "https:/é", ""] {
+        assert extra_header_key(url) is .None
+    }
+}
+
+test "a token becomes git settings after the ones already in the environment" {
+    assert basic_auth_header("tok") == "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9r"
+    assert config_env(.None, "k", "v") == ["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=k", "GIT_CONFIG_VALUE_0=v"]
+    assert config_env(.Some("2"), "k", "v") == ["GIT_CONFIG_COUNT=3", "GIT_CONFIG_KEY_2=k", "GIT_CONFIG_VALUE_2=v"]
+    assert config_env(.Some("junk"), "k", "v")[0] == "GIT_CONFIG_COUNT=1"
+    provide { std.sys.Host } {
+        assert auth_env("https://github.com/o/r", .None).is_empty()
+        assert auth_env("https://github.com/o/r", .Some("")).is_empty()
+        assert auth_env("git@github.com:o/r", .Some("tok")).is_empty()
+        assert auth_env("https://github.com/o/r", .Some("tok")).len() == 3
+    }
+}
+
+test "remotes are added, changed, listed and removed" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("remotes")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        add_remote(mut g, r.path, "upstream", "https://github.com/org/repo.git")?
+        assert list_remotes(mut g, r.path)? == [RemoteInfo { name: "upstream", fetch_url: "https://github.com/org/repo.git", push_url: "https://github.com/org/repo.git" }]
+        set_remote_url(mut g, r.path, "upstream", "https://github.com/org/repo2.git")?
+        assert list_remotes(mut g, r.path)?[0].fetch_url == "https://github.com/org/repo2.git"
+        let _ = r.git(["remote", "set-url", "--push", "upstream", "git@github.com:org/push.git"])?
+        add_remote(mut g, r.path, "alpha", " /tmp/a \n")?
+        let both = list_remotes(mut g, r.path)?
+        assert both.len() == 2 && both[0].name == "alpha" && both[0].push_url == "/tmp/a"
+        assert both[1].fetch_url == "https://github.com/org/repo2.git" && both[1].push_url == "git@github.com:org/push.git"
+        remove_remote(mut g, r.path, "alpha")?
+        remove_remote(mut g, r.path, "upstream")?
+        assert list_remotes(mut g, r.path)?.is_empty()
+
+        assert (try add_remote(mut g, r.path, "-x", "https://h/o/r")) is .Err(.InvalidInput(_))
+        assert (try add_remote(mut g, r.path, "x", "--upload-pack=evil")) is .Err(.InvalidInput(_))
+        assert (try set_remote_url(mut g, r.path, "x", "  ")) is .Err(.InvalidInput(_))
+    }
+}
+
+test "origin's address is trimmed, added once and then updated" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("origin-url")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        assert get_origin_url(mut g, r.path) is .None
+        set_origin_url(mut g, r.path, "  https://github.com/org/first.git \t\n")?
+        assert get_origin_url(mut g, r.path) == .Some("https://github.com/org/first.git")
+        set_origin_url(mut g, r.path, "\n  https://github.com/org/second.git  ")?
+        assert get_origin_url(mut g, r.path) == .Some("https://github.com/org/second.git")
+    }
+}
+
+/// A bare copy of `r` inside its own folder, set as `origin`.
+fn add_bare_origin(r: TestRepo) -> str needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let bare = r.file("origin.git")
+    let _ = r.git(["clone", "--quiet", "--bare", ".", bare.clone()])?
+    let _ = r.git(["remote", "add", "origin", bare.clone()])?
+    bare
+}
+
+test "a push, a clone, a fetch and a pull move commits through a bare repository" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("network")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("a.txt", "one\n", "first")?
+        let bare = add_bare_origin(r)?
+        r.commit("a.txt", "two\n", "second")?
+        let _ = r.git(["tag", "-a", "v1", "-m", "v1"])?
+        let _ = r.git(["tag", "light"])?
+        let seen: u64 = 0
+        push(mut g, r.path, "main", true, false, true) { _ => seen += 1 }?
+        assert seen > 0
+        assert r.git(["rev-parse", "main@{upstream}"])? == r.git(["rev-parse", "HEAD"])?
+        assert r.git(["--git-dir", bare.clone(), "tag"])? == "v1"
+        push_tag(mut g, r.path, "origin", "light")?
+        assert r.git(["--git-dir", bare.clone(), "tag"])? == "light\nv1"
+
+        let copy = r.file("copy")
+        let titles = ""
+        let made = clone_repository(mut g, " file://$bare ", copy, .Some("unused-token")) { p => titles.push("${p.title};") }?
+        assert titles.contains("Receiving objects")
+        assert made.name == "copy" && made.default_branch == "main" && made.remote_url == .Some("file://$bare")
+        assert made.id == std.sys.Fs.resolve(copy)? && made.last_opened_epoch > 1700000000
+
+        r.commit("a.txt", "three\n", "third")?
+        push_with_token(mut g, r.path, "origin", "main", false, true, .Some("tok-secret"))?
+        fetch(mut g, copy, true) { _ => {} }?
+        assert r.git(["-C", copy.clone(), "rev-parse", "origin/main"])? == r.git(["rev-parse", "HEAD"])?
+        assert r.read("copy/a.txt")? == "two\n"
+        pull(mut g, copy, false) { _ => {} }?
+        assert r.read("copy/a.txt")? == "three\n"
+
+        // The clone falls behind and has its own commit: a push is refused, a rebasing pull settles it.
+        r.commit("a.txt", "four\n", "fourth")?
+        push(mut g, r.path, "main", false, false, false) { _ => {} }?
+        r.write("copy/b.txt", "mine\n")?
+        let _ = run_git(mut g, copy, ["config", "user.name", "T"], DEFAULT_TIMEOUT)?
+        let _ = run_git(mut g, copy, ["config", "user.email", "t@example.com"], DEFAULT_TIMEOUT)?
+        let _ = run_git(mut g, copy, ["config", "commit.gpgsign", "false"], DEFAULT_TIMEOUT)?
+        let _ = run_git(mut g, copy, ["add", "b.txt"], DEFAULT_TIMEOUT)?
+        let _ = run_git(mut g, copy, ["commit", "-m", "mine"], DEFAULT_TIMEOUT)?
+        assert (try push(mut g, copy, "main", false, false, false) { _ => {} }) is .Err(.PushRejectedNeedsPull { .. })
+        pull(mut g, copy, true) { _ => {} }?
+        assert r.git(["-C", copy.clone(), "log", "--format=%s", "-2"])? == "mine\nfourth"
+
+        for entry in g.take_logs() { assert !entry.command.contains("tok") && !entry.stderr.contains("tok-secret") }
+        assert r.git(["-C", copy.clone(), "config", "--local", "--list"])?.contains("extraheader") == false
+    }
+}
+
+test "bad branches, remotes and clone arguments are refused before git runs" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("refuse")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        assert (try push(mut g, r.path, "--mirror", false, false, false) { _ => {} }) is .Err(.InvalidInput(_))
+        assert (try push_tag(mut g, r.path, "origin", "a b")) is .Err(.InvalidInput(_))
+        assert (try clone_repository(mut g, "-u", r.file("x"), .None) { _ => {} }) is .Err(.InvalidInput(_))
+        assert (try clone_repository(mut g, "https://h/o/r", "-x", .None) { _ => {} }) is .Err(.InvalidInput(_))
+        assert (try fetch(mut g, r.path, false) { _ => {} }) is .Err(.CommandFailed { .. })
+        let _ = r.git(["config", "branch.main.remote", "--upload-pack=x"])?
+        assert (try fetch(mut g, r.path, false) { _ => {} }) is .Err(.InvalidInput(_))
+        let _ = r.git(["config", "branch.main.remote", "."])?
+        assert default_remote(mut g, r.path)? == "origin"
+        let _ = r.git(["config", "branch.main.remote", "upstream"])?
+        assert default_remote(mut g, r.path)? == "upstream"
+        assert (try inspect_local_repository(mut g, r.file("missing"))) is .Err(.MissingRepository(_))
+    }
+}
+
+/// Makes git read `file` as the user's global settings, and no system ones.
+fn only_config(file: str) -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("GIT_CONFIG_GLOBAL", file)?.set("GIT_CONFIG_SYSTEM", "/dev/null")?
+}
+
+test "a new repository gets the files asked for and a first commit" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("init")?
+        defer TestRepo.close(move r)
+        r.write("global", "[user]\n\tname = Global\n\temail = global@example.com\n")?
+        provide { std.sys.Env.Overlay(only_config(r.file("global"))?) } {
+            let g = Session {}
+            let opts = InitRepoOptions {
+                path: r.file("deep/new")
+                name: "New"
+                description: "About it"
+                init_readme: true
+                gitignore_template: .Some("Rust")
+                license_template: .Some("MIT License")
+                default_branch: "trunk"
+            }
+            let made = init_repository(mut g, opts)?
+            assert made.name == "new" && made.default_branch == "trunk" && made.host is .Other && made.remote_url is .None
+            assert r.git(["-C", opts.path.clone(), "log", "--format=%s by %an"])? == "Initial commit by Global"
+            assert r.git(["-C", opts.path.clone(), "ls-files"])? == ".gitignore\nLICENSE\nREADME.md"
+            assert r.read("deep/new/README.md")? == "# New\n\nAbout it\n"
+            assert (try init_repository(mut g, opts)) is .Err(.InvalidInput(_))
+
+            r.write("kept/README.md", "mine")?
+            let kept = init_repository(mut g, InitRepoOptions { path: r.file("kept"), name: "Kept", init_readme: true, gitignore_template: .Some("None"), default_branch: "main" })?
+            assert r.read("kept/README.md")? == "mine" && kept.default_branch == "main"
+            assert (try r.git(["-C", kept.path.clone(), "rev-parse", "--verify", "HEAD"])) is .Err(_)
+
+            std.sys.Fs.make_dir_all(r.file("linked"))?
+            std.sys.Fs.symlink(r.file("outside"), r.file("linked/LICENSE"))?
+            assert (try init_repository(mut g, InitRepoOptions { path: r.file("linked"), license_template: .Some("GNU GPLv3"), default_branch: "main" })) is .Err(.InvalidInput(_))
+            assert !std.sys.Fs.exists(r.file("outside"))?
+        }
+    }
+}
+
+test "a first commit without an identity says how to finish by hand" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("no-identity")?
+        defer TestRepo.close(move r)
+        r.write("global", "[user]\n\tuseConfigOnly = true\n")?
+        provide { std.sys.Env.Overlay(only_config(r.file("global"))?) } {
+            let g = Session {}
+            let made = try init_repository(mut g, InitRepoOptions { path: r.file("new"), name: "New", init_readme: true, default_branch: "main" })
+            let .Err(e) = made else { assert false; return }
+            assert e.message().ends_with("configure user.name and user.email and commit manually)")
+            assert r.read("new/README.md")? == "# New\n\n\n"
+        }
+    }
+}
+
+test "the ignore file is read, replaced, and never written through a link" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("ignore")?
+        defer TestRepo.close(move r)
+        assert read_gitignore(r.path) == ""
+        write_gitignore(r.path, "target/\nlonger line\n")?
+        write_gitignore(r.path, "*.log\n")?
+        assert read_gitignore(r.path) == "*.log\n"
+        assert std.sys.Fs.stat(r.file(".gitignore"))?.mode & 0o777 == 0o644
+        std.sys.Fs.remove(r.file(".gitignore"))?
+        std.sys.Fs.symlink(r.file("elsewhere"), r.file(".gitignore"))?
+        assert (try write_gitignore(r.path, "x")) is .Err(.InvalidInput(_))
+        assert !std.sys.Fs.exists(r.file("elsewhere"))?
+    }
+}
+
+test "a clone folder has a safe name that is free" {
+    for pair in [("repo", "repo"), ("  my repo ", "my-repo"), ("a/b\\c:d", "a-b-c-d"), ("..", "repository"), ("", "repository"), (".hidden-", "hidden"), ("tab\there\u{a0}é", "tab-here-é")] {
+        assert clone_folder_name(pair.0) == pair.1
+    }
+    provide { std.sys.Host } {
+        let r = TestRepo.open("dest")?
+        defer TestRepo.close(move r)
+        assert resolve_clone_destination(r.path, "x y") == r.file("x-y")
+        std.sys.Fs.make_dir_all(r.file("x-y"))?
+        std.sys.Fs.symlink("nowhere", r.file("x-y-2"))?
+        assert resolve_clone_destination(r.path, "x y") == r.file("x-y-3")
+    }
+}

@@ -1,0 +1,306 @@
+namespace graft.changes
+
+const DIFF_VIEW: str = "apps/desktop/src/diff_view.rs"
+const DIFF_RS: str = "crates/git-core/src/diff.rs"
+const WORKTREE: str = "crates/git-core/src/worktree.rs"
+const OLD_TOOLBAR: str = "apps/desktop/src/old_toolbar.rs"
+
+/// The demo repository: five changed files, four of them included, and two stashes.
+priv fn demo() -> graft.AppState {
+    let s = graft.AppState {}
+    s.load_demo_fixture(true)
+    s
+}
+
+priv fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds = ui.Cmds.new<graft.Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+priv fn press_on(mut s: graft.AppState, path: str, extend: bool = false, toggle: bool = false) {
+    send(mut s, .Press { path: path.clone(), extend, toggle })
+}
+
+priv fn selected(s: graft.AppState) -> Vec<str> {
+    let out = s.selected_change_paths.items()
+    out.sort()
+    out
+}
+
+priv fn is_active(s: graft.AppState, path: str) -> bool { s.active_change_path is .Some(p) && p == path }
+
+/// A menu as text: "-" for a separator and "(…)" round what is disabled.
+priv fn labels(items: [graft.ContextMenuItem]) -> str {
+    let out: Vec<str> = []
+    for item in items {
+        match item {
+            .Action { label, enabled, .. } => out.push(if enabled { label.clone() } else { "($label)" })
+            .Separator => out.push("-")
+        }
+    }
+    std.text.join(out, "|")
+}
+
+priv fn completes(s: graft.AppState) -> str {
+    let out: Vec<str> = []
+    for i in completions(s).items { out.push(s.autocomplete_items[i].key.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a plain press selects one file, shift a range and command single files" {
+    let s = demo()
+    press_on(mut s, DIFF_RS)
+    assert selected(s) == [DIFF_RS] && is_active(s, DIFF_RS)
+    press_on(mut s, OLD_TOOLBAR, true)
+    assert selected(s) == [OLD_TOOLBAR, DIFF_RS, WORKTREE] && is_active(s, OLD_TOOLBAR)
+    press_on(mut s, WORKTREE, false, true)
+    assert selected(s) == [OLD_TOOLBAR, DIFF_RS] && is_active(s, OLD_TOOLBAR)
+    // Back to one file, which is then the one shown.
+    press_on(mut s, OLD_TOOLBAR, false, true)
+    assert selected(s) == [DIFF_RS] && is_active(s, DIFF_RS)
+    press_on(mut s, DIFF_RS, false, true)
+    assert selected(s) == [DIFF_RS]
+}
+
+test "a file's checkbox includes it whole, and one that is all in is taken out" {
+    let s = demo()
+    assert included(s, [0]) == .Mixed
+    send(mut s, .IncludeFile(DIFF_VIEW))
+    assert included(s, [0]) == .On
+    send(mut s, .IncludeFile(DIFF_VIEW))
+    assert included(s, [0]) == .Off
+}
+
+test "the header's checkbox acts on the files the filter shows" {
+    let s = demo()
+    s.changes_filter.set(" DIFF ")
+    assert filtered(s).len() == 2 && hidden_included(s) == 2
+    send(mut s, .IncludeShown)
+    assert included(s, filtered(s)) == .On && s.selected_file_count() == 4
+    send(mut s, .IncludeShown)
+    assert included(s, filtered(s)) == .Off && s.selected_file_count() == 2
+    s.show_changes_filter = true
+    send(mut s, .ToggleFilter)
+    assert s.changes_filter.value.is_empty() && filtered(s).len() == 5
+}
+
+test "a folder's checkbox acts on the files under it, collapsed or not" {
+    let s = demo()
+    let key = ""
+    for row in graft.tree_rows(s.status.files, filtered(s), s.collapsed_changes_dirs) {
+        if row is .Folder { key: k, display, .. } && display == "crates/git-core/src" { key = k.clone() }
+    }
+    send(mut s, .CollapseFolder(key.clone()))
+    send(mut s, .IncludeFolder(key.clone()))
+    assert s.selected_file_count() == 2
+    send(mut s, .CollapseFolder(key.clone()))
+    send(mut s, .IncludeFolder(key.clone()))
+    assert s.selected_file_count() == 4
+}
+
+test "the file menu offers what the file's state allows" {
+    let s = demo()
+    assert labels(file_menu(s, DIFF_RS)) == "Open in External Editor|Show in Finder|-|Copy File Path|Copy Relative File Path|-|View File History…|-|Discard Changes…"
+    assert labels(file_menu(s, OLD_TOOLBAR)).starts_with("(Open in External Editor)|(Show in Finder)|-|Copy File Path")
+    let at = s.change_index(WORKTREE) ?? 0
+    s.status.files[at].status = .Untracked
+    assert labels(file_menu(s, WORKTREE)).ends_with("-|Ignore File|Ignore Extension|-|Discard Changes…")
+}
+
+test "right-click keeps a selection it is inside and replaces one it is outside" {
+    let s = demo()
+    press_on(mut s, DIFF_RS)
+    press_on(mut s, WORKTREE, false, true)
+    send(mut s, .FileMenu { path: DIFF_RS, x: 5.0, y: 6.0 })
+    let .Some(many) = s.context_menu else { assert false; return }
+    assert many.x == 5.0 && labels(many.items).starts_with("Discard 2 selected files…|-|Stash All Changes|-|Include All Files")
+    send(mut s, .FileMenu { path: DIFF_VIEW, x: 0.0, y: 0.0 })
+    let .Some(one) = s.context_menu else { assert false; return }
+    assert labels(one.items).starts_with("Open in External Editor") && selected(s) == [DIFF_VIEW]
+}
+
+test "the header menu is disabled without changes" {
+    let s = demo()
+    assert labels(header_menu(s)) == "Stash All Changes|Discard All Changes…|-|Include All Files|Exclude All Files"
+    s.status.files.clear()
+    assert labels(header_menu(s)) == "(Stash All Changes)|(Discard All Changes…)|-|(Include All Files)|(Exclude All Files)"
+}
+
+test "file extensions" {
+    assert file_extension("a/b.c/d.tar.gz") == "gz"
+    assert file_extension("a.b/Makefile") == ""
+    assert file_extension("a/.env") == ""
+}
+
+test "the stash row opens the stash and closes it again" {
+    let s = demo()
+    send(mut s, .ToggleStash)
+    assert s.viewing_stash && s.active_stash_file is .Some(_)
+    send(mut s, .ToggleStash)
+    assert !s.viewing_stash && s.active_stash_file is .None && is_active(s, DIFF_VIEW)
+    send(mut s, .OpenStash)
+    press_on(mut s, DIFF_RS)
+    assert !s.viewing_stash && is_active(s, DIFF_RS)
+}
+
+test "a word that starts with # or @ is completed in the field it is typed in" {
+    assert trailing_token("fix #12") == "#12" && trailing_token("fix #12 ") == "" && trailing_token("a@b") == ""
+    let s = demo()
+    s.autocomplete_items = [
+        graft.git.AutocompleteItem { key: "#12", insert_text: "#12", is_issue: true },
+        graft.git.AutocompleteItem { key: "#7", insert_text: "#7", is_issue: true },
+        graft.git.AutocompleteItem { key: "@Mona", insert_text: "@Mona" },
+    ]
+    s.commit_summary.set("Fix #1")
+    assert completes(s) == "#12" && !completions(s).in_description
+    s.commit_description.set("thanks @mo")
+    s.commit_description.focused = true
+    assert completes(s) == "@Mona"
+    send(mut s, .Complete { in_description: true, insert: "@Mona" })
+    assert s.commit_description.text == "thanks @Mona "
+    send(mut s, .Complete { in_description: false, insert: "#12" })
+    assert s.commit_summary.value == "Fix #12 " && completes(s) == ""
+}
+
+test "co-authors are added once, by user name" {
+    let s = demo()
+    for typed in ["@@mona ", "MONA", "two words", "@"] {
+        s.co_authors_input.set(typed)
+        send(mut s, .AddCoAuthor)
+    }
+    assert s.co_authors.len() == 1 && s.co_authors[0].email == "mona@users.noreply.github.com"
+    send(mut s, .RemoveCoAuthor { name: "mona", email: "mona@users.noreply.github.com" })
+    assert s.co_authors.is_empty()
+}
+
+test "amend borrows the last message for an empty form and gives it back untouched" {
+    let s = demo()
+    let typed = s.commit_summary.value.clone()
+    send(mut s, .ToggleAmend)
+    assert s.amend_mode && s.commit_summary.value == typed
+    send(mut s, .StopAmend)
+    assert !s.amend_mode && s.commit_summary.value == typed
+    s.commit_summary.set("")
+    send(mut s, .ToggleAmend)
+    assert head_message(s) is .Some((summary, _)) && s.commit_summary.value == summary && !summary.is_empty()
+    send(mut s, .ToggleAmend)
+    assert s.commit_summary.value.is_empty() && s.commit_description.text.is_empty()
+}
+
+// The rest clicks and types in the whole window without a screen.
+
+priv fn on(mut s: graft.AppState, move m: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move m, mut cmds)
+    cmds
+}
+
+priv fn open(s: graft.AppState) -> ui.Scene<graft.Msg> {
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 792.0)
+    w.prefer(.Instant)
+    show(mut w, s)
+    w
+}
+
+priv fn show(mut w: ui.Scene<graft.Msg>, s: graft.AppState) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, graft.draw)
+}
+
+priv fn sidebar_id() -> ui.Id { ui.key("graft-root").child("shell").child("body").child("panes").child("sidebar") }
+
+priv fn row_id(i: u64) -> ui.Id { sidebar_id().child("files").child("list").index(i).child("file") }
+
+priv fn rect(w: ui.Scene<graft.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else { assert false; return ui.Rect.zero() }
+    r
+}
+
+priv fn input(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, e: ui.Input) {
+    w.input_with(mut s, e, graft.draw, on)
+    show(mut w, s)
+}
+
+priv fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, id: ui.Id) {
+    let r = rect(w, id)
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    input(mut w, mut s, .Move { x, y })
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Up { x, y })
+}
+
+test "clicking a row shows the file, clicking its checkbox only includes it" {
+    let s = demo()
+    let w = open(s)
+    click(mut w, mut s, row_id(1))
+    assert is_active(s, DIFF_RS) && s.status.files[1].selection.is_all()
+    click(mut w, mut s, row_id(2).child("include"))
+    assert is_active(s, DIFF_RS) && s.status.files[2].selection.is_none()
+}
+
+test "a summary is typed and committed with Return" {
+    let s = demo()
+    s.commit_summary.set("")
+    let w = open(s)
+    click(mut w, mut s, summary_field())
+    input(mut w, mut s, .Commit { text: "Tidy up" })
+    assert s.commit_summary.value == "Tidy up"
+    input(mut w, mut s, .Key { key: .Enter })
+    assert s.commit_summary.value.is_empty() && s.undo_commit is .Some(u) && u.summary == "Tidy up"
+}
+
+test "the commit button waits for a summary" {
+    let s = demo()
+    s.commit_summary.set("")
+    s.undo_commit = .None
+    let w = open(s)
+    let button = form_id().child("button").child("commit")
+    click(mut w, mut s, button)
+    assert s.undo_commit is .None
+    click(mut w, mut s, summary_field())
+    input(mut w, mut s, .Commit { text: "Ready" })
+    click(mut w, mut s, button)
+    assert s.undo_commit is .Some(_)
+}
+
+test "a long list scrolls and draws only what shows" {
+    let s = demo()
+    for i in 0..5000 { s.status.files.push(graft.git.FileChange { path: "gen/file_$i.txt", ..s.status.files[1].clone() }) }
+    let w = open(s)
+    let list = rect(w, sidebar_id().child("files"))
+    input(mut w, mut s, .Wheel { x: list.x + 20.0, y: list.y + 20.0, dy: 2900.0 })
+    assert s.changes_ui.scroll == 2900.0
+    assert rect(w, row_id(100)).y == list.y && w.rect_of(row_id(1)) is .None
+}
+
+test "the form is as tall as what it draws, whatever it shows" {
+    let s = demo()
+    s.undo_commit = .None
+    s.show_co_authors = true
+    for name in ["mona", "hubot", "a-rather-long-user-name", "x"] { add_co_author(mut s, name) }
+    s.commit_error = .Some("hook failed")
+    s.autocomplete_items = [graft.git.AutocompleteItem { key: "@Mona", insert_text: "@Mona" }]
+    s.co_authors_input.set("@m")
+    s.commit_description.set("one\ntwo\nthree\nfour\nfive\nsix\nseven\n@m")
+    let long = ""
+    for _ in 0..80 { long.push("a") }
+    s.commit_summary.set(long)
+    s.amend_mode = true
+    let w = open(s)
+    let form = rect(w, form_id())
+    let button = rect(w, form_id().child("button").child("commit"))
+    assert std.f32.abs(form.y + form.h - 792.0) < 0.01
+    assert std.f32.abs(button.y + button.h + PAD - 792.0) < 0.01
+}
+
+test "suggestions follow the repository's state" {
+    let s = demo()
+    s.status.files.clear()
+    let keys: Vec<str> = []
+    for item in suggestions(s) { keys.push(item.key.clone()) }
+    assert std.text.join(keys, " ") == "push stash view-pr editor reveal forge shell"
+    let w = open(s)
+    let content = ui.key("graft-root").child("shell").child("body").child("panes").child("content").child("no-changes").child("content")
+    click(mut w, mut s, content.child("rest").child("stash").child("go"))
+    assert s.viewing_stash
+}

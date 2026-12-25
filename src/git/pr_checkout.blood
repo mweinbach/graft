@@ -1,0 +1,95 @@
+/// Checks out the branch behind a pull request, from this repository or from a fork.
+namespace graft.git
+
+/// Checks out pull request `number`. A branch of this repository is tracked as usual; a fork's
+/// branch lands in `pr/<number>`, and so does a deleted fork's, through `refs/pull/<number>/head`.
+pub fn checkout_pull_request(mut g: Session, repo: str, number: u64, head_ref: str, head_sha: str, head_repo_clone_url: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(head_ref)?
+    if is_own_repository(mut g, repo, head_repo_clone_url)? {
+        let _ = run_git(mut g, repo, ["fetch", "origin", "+refs/heads/$head_ref:refs/remotes/origin/$head_ref"], NETWORK_TIMEOUT)?
+        let has_local = tip_of_ref(mut g, repo, "refs/heads/$head_ref")?.is_some()
+        let args: Vec<str> = if has_local { ["checkout", head_ref.clone()] } else { ["checkout", "--track", "origin/$head_ref"] }
+        let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+        return
+    }
+    let branch = "pr/$number"
+    let tip = tip_of_ref(mut g, repo, "refs/heads/$branch")?
+    let is_current = tip.is_some() && is_checked_out(mut g, repo, branch)?
+    if tip != .Some(head_sha.clone()) {
+        let remote = "origin"
+        let source = "refs/pull/$number/head"
+        if head_repo_clone_url is .Some(url) {
+            remote = validate_fork_remote_url(url)?
+            source = "refs/heads/$head_ref"
+        }
+        if is_current {
+            // Git won't fetch into the checked-out branch, so move it, keeping uncommitted changes.
+            let _ = run_git(mut g, repo, ["fetch", "--", remote, "+$source"], NETWORK_TIMEOUT)?
+            let _ = run_git(mut g, repo, ["reset", "--keep", "FETCH_HEAD"], DEFAULT_TIMEOUT)?
+            return
+        }
+        let _ = run_git(mut g, repo, ["fetch", "--", remote, "+$source:refs/heads/$branch"], NETWORK_TIMEOUT)?
+    }
+    if !is_current { let _ = run_git(mut g, repo, ["checkout", branch], DEFAULT_TIMEOUT)? }
+}
+
+fn is_own_repository(mut g: Session, repo: str, clone_url: Option<str>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let .Some(url) = clone_url.clone() else { return false }
+    let origin = run_git_allow_fail(mut g, repo, ["remote", "get-url", "origin"], DEFAULT_TIMEOUT)?
+    let key = remote_key(url)
+    origin.exit_code == 0 && !key.is_empty() && key == remote_key(origin.text())
+}
+
+/// Allows only network addresses: `https`, `http`, `ssh`, `git`, or `user@host:path`. Git would run
+/// a command for others, such as `ext::`.
+fn validate_fork_remote_url(text: str) -> str fails { Error } {
+    let url = text.trim()
+    if url.is_empty() { fail .InvalidInput("pull request remote URL cannot be empty") }
+    reject_leading_dash(url, "pull request remote URL")?
+    for i in 0..url.len() { if url.byte(i) < ' ' || url.byte(i) == 0x7f { fail .InvalidInput("pull request remote URL contains invalid control characters") } }
+    if find_at(url, "://", 0) is .Some(at) {
+        let scheme = std.text.ascii_lower_str(url[..at].clone())
+        if at + 3 < url.len() && (scheme == "https" || scheme == "http" || scheme == "ssh" || scheme == "git") { return url }
+        fail .InvalidInput("unsupported pull request remote URL scheme: ${url[..at]}")
+    }
+    if split_scp_remote_url(url) is .Some(parts) && find_at(parts.host, "@", 0) is .Some(at) {
+        let host: view str = parts.host[at + 1..]
+        let is_plain = at > 0 && !host.is_empty() && !host.starts_with("-") && !contains_any(parts.host, "/\\ ")
+        if is_plain && !parts.path.is_empty() && !parts.path.starts_with(":") { return url }
+    }
+    fail .InvalidInput("unsupported pull request remote URL: $url")
+}
+
+/// `host/path` in lower case, the same for every way of writing one repository's address.
+fn remote_key(text: str) -> str {
+    let url = trim_end_slashes(text.trim())
+    if find_at(url, "://", 0) is .Some(at) {
+        let scheme = std.text.ascii_lower_str(url[..at].clone())
+        let port = match scheme {
+            "https" => "443"
+            "http" => "80"
+            "ssh" => "22"
+            "git" => ""
+            _ => return bare_path(url)
+        }
+        let slash = find_at(url, "/", at + 3) ?? url.len()
+        let host = after_last_at(url[at + 3..slash].clone())
+        if !port.is_empty() { host = strip_port(host, port) }
+        return host_path(host, url[slash..].clone())
+    }
+    if find_at(url, ":", 0) is .Some(colon) && colon > 1 && !contains_any(url[..colon], "/\\") {
+        return host_path(after_last_at(url[..colon].clone()), url[colon + 1..].clone())
+    }
+    bare_path(url)
+}
+
+/// `host` without `:port`, leaving an unbracketed IPv6 address alone.
+fn strip_port(host: str, port: str) -> str {
+    let name = host.strip_suffix(":$port") catch { NotFound { .. } => return host.clone() }
+    if name.contains(":") && !(name.starts_with("[") && name.ends_with("]")) { host.clone() } else { name }
+}
+
+fn host_path(host: str, path: str) -> str { std.text.ascii_lower_str("$host/${bare_path(std.text.ascii_lower_str(path.trim_matches("/")))}") }
+
+fn bare_path(path: str) -> str { trim_end_slashes(path.strip_suffix(".git") ?? path) }
+

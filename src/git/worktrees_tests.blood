@@ -1,0 +1,80 @@
+namespace graft.git
+
+test "a worktree is added, locked, renamed and removed" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("worktree")?
+        defer TestRepo.close(move r)
+        let beside = std.r#test.TempDir.with_prefix("graft-trees-")?
+        defer std.r#test.TempDir.close_quiet(move beside)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        let first = r.git(["rev-parse", "HEAD"])?
+        r.commit("a.txt", "2\n", "two")?
+        let path = std.path.join(beside.path(), "tree one")
+        let made = create_worktree(mut g, r.path, path, "refs-heads/fix", true, .Some(first.clone()))?
+        assert made.name == "tree one" && made.branch == .Some("refs-heads/fix") && made.head_sha == first && !made.is_main && !made.missing
+        let trees = list_worktrees(mut g, r.path)?
+        assert trees.len() == 2 && trees[0].is_main && trees[0].branch == .Some("main")
+        assert (try create_worktree(mut g, r.path, std.path.join(beside.path(), "other"), "main", false, .None)) is .Err(.CommandFailed { .. })
+        assert (try create_worktree(mut g, r.path, "-x", "main", false, .None)) is .Err(.InvalidInput(_))
+
+        set_worktree_locked(mut g, r.path, path, true, .Some(" on a disk "))?
+        let locked = list_worktrees(mut g, r.path)?[1].clone()
+        assert locked.is_locked && locked.lock_reason == .Some("on a disk")
+        assert (try delete_worktree(mut g, r.path, path, false)) is .Err(.CommandFailed { .. })
+        assert (try set_worktree_locked(mut g, r.path, path, true, .Some("--force"))) is .Err(.InvalidInput(_))
+        set_worktree_locked(mut g, r.path, path, false, .None)?
+
+        let moved = rename_worktree(mut g, r.path, path, "tree two")?
+        assert std.path.file_name(moved)? == "tree two" && std.sys.Fs.exists(moved)? && !std.sys.Fs.exists(path)?
+        std.sys.write_text(std.path.join(moved, "loose.txt"), "unsaved")?
+        assert (try delete_worktree(mut g, r.path, moved, false)) is .Err(.CommandFailed { .. })
+        set_worktree_locked(mut g, r.path, moved, true, .None)?
+        delete_worktree(mut g, r.path, moved, true)?
+        assert !std.sys.Fs.exists(moved)? && list_worktrees(mut g, r.path)?.len() == 1
+    }
+}
+
+test "a worktree whose folder is gone can be removed or pruned" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("worktree-gone")?
+        defer TestRepo.close(move r)
+        let beside = std.r#test.TempDir.with_prefix("graft-trees-")?
+        defer std.r#test.TempDir.close_quiet(move beside)
+        let g = Session {}
+        r.commit("a.txt", "1\n", "one")?
+        assert prune_worktrees(mut g, r.path)? == "No prunable worktrees found."
+        for name in ["pruned", "removed", "locked"] {
+            let path = std.path.join(beside.path(), name)
+            let _ = create_worktree(mut g, r.path, path, name, true, .None)?
+            if name == "locked" { set_worktree_locked(mut g, r.path, path, true, .None)? }
+            std.sys.Fs.remove_tree(path)?
+            for tree in list_worktrees(mut g, r.path)? { if tree.name == name { assert tree.missing } }
+            if name == "pruned" {
+                assert prune_worktrees(mut g, r.path)?.contains("pruned")
+                assert (try delete_worktree(mut g, r.path, path, true)) is .Err(.InvalidInput(_))
+                continue
+            }
+            if name == "locked" { assert (try delete_worktree(mut g, r.path, path, false)) is .Err(.InvalidInput(_)) }
+            delete_worktree(mut g, r.path, path, name == "locked")?
+        }
+        assert list_worktrees(mut g, r.path)?.len() == 1
+    }
+}
+
+test "bad worktree names are refused" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("worktree-names")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        for name in ["", ".", "..", "a/b", "a\\b", "-bad"] { assert (try rename_worktree(mut g, r.path, "/nowhere/wt-old", name)) is .Err(.InvalidInput(_)) }
+    }
+}
+
+test "worktree listings are parsed" {
+    let trees = parse_worktrees("worktree /a/main repo\nHEAD 111\nbare\n\nworktree /b/x\nHEAD 222\ndetached\nlocked\nprunable gitdir file points to non-existent location\n\nworktree /c\nHEAD 333\nbranch refs/heads/refs/heads/odd\nlocked why not\n")
+    assert trees.len() == 3
+    assert trees[0] == WorktreeInfo { path: "/a/main repo", name: "main repo", head_sha: "111", is_main: true, is_bare: true }
+    assert trees[1] == WorktreeInfo { path: "/b/x", name: "x", head_sha: "222", is_detached: true, is_locked: true, is_prunable: true }
+    assert trees[2] == WorktreeInfo { path: "/c", name: "c", head_sha: "333", branch: .Some("refs/heads/odd"), is_locked: true, lock_reason: .Some("why not") }
+}

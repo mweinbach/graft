@@ -1,0 +1,218 @@
+/// The rows of the panels' lists and their right-click menus.
+namespace graft.foldouts
+
+fn row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, r: Row, at: bool, w: f32) {
+    match r {
+        .Header(label) => v.row("header", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: PAD, right: PAD, top: 4.0 } }) { mut v => graft.kit.line(mut v, "label", label, graft.theme.sm_semibold(), t.text_secondary) }
+        .Empty(message) => v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => graft.kit.line_w(mut v, "label", message, .Hug, graft.theme.ui_font(), t.text_muted) }
+        .Repo(i) => repo_row(s, t, mut v, s.store.repositories[i], at)
+        .Worktree(i) => worktree_row(s, t, mut v, s.worktrees[i], at, w)
+        .Branch(i) => branch_row(s, t, mut v, s.branches[i], at)
+        .Pull(i) => pull_row(s, t, mut v, s.pull_requests[i], at)
+    }
+}
+
+/// What right-clicking a row offers; nothing for headings and pull requests.
+fn row_menu(s: graft.AppState, r: Row) -> Vec<graft.ContextMenuItem> {
+    match r {
+        .Repo(i) => repo_menu(s, s.store.repositories[i])
+        .Worktree(i) => worktree_menu(s, s.worktrees[i])
+        .Branch(i) => branch_menu(s, s.branches[i])
+        _ => []
+    }
+}
+
+priv fn row_style(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, current: bool, at: bool) -> ui.StyleId {
+    let rest = if current { t.box_selected_bg } else if at { t.hover_overlay } else { ui.Color.clear() }
+    let hover = if current { t.box_selected_bg } else { t.hover_overlay }
+    v.style(ui.Style { bg: .Some(rest), hover_bg: .Some(hover), pressed_bg: .Some(hover) })
+}
+
+fn row_flags(current: bool) -> u8 { ui.SELECTABLE | (if current { ui.SELECTED } else { 0 }) }
+
+/// A one-line row: icon, name, and whatever `trailing` draws at the right.
+priv fn short_row(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, glyph: str, glyph_ink: ui.Color, name: str, ink: ui.Color, current: bool, at: bool, trailing: |mut ui.View<graft.Msg>| -> ()) {
+    let style = row_style(mut v, t, current, at)
+    v.row("row", ui.Box { style, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        graft.kit.icon(mut v, "icon", glyph, 16.0, glyph_ink)
+        graft.kit.line(mut v, "name", name, if current { graft.theme.ui_semibold() } else { graft.theme.ui_font() }, ink)
+        trailing(mut v)
+    }
+    v.describe(row_flags(current), name)
+}
+
+/// A rounded tag `h` points tall, as wide as `label`.
+fn tag(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, h: f32, pad: f32, label: str, font: ui.Font, ink: ui.Color) {
+    let style = tag_style(mut v, t, h)
+    v.row(key, ui.Box { style, w: .Hug, h: graft.kit.pt(h), align: .Center, pad: ui.Insets.xy(pad, 0.0) }) { mut v => graft.kit.line_w(mut v, "label", label, .Hug, font, ink) }
+}
+
+fn tag_style(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, h: f32) -> ui.StyleId {
+    v.style(ui.Style { radius: h * 0.5, bg: .Some(t.hover_overlay), border_w: 1.0, border: .Some(t.border_muted) })
+}
+
+fn chip(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str) { tag(mut v, t, key, 18.0, 6.0, label, graft.theme.sm_semibold(), t.text) }
+
+fn muted_tag(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str) { tag(mut v, t, key, 16.0, 5.0, label, graft.theme.sm(), t.text_muted) }
+
+fn ahead_behind(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, n: graft.git.AheadBehind) {
+    if n.ahead == 0 && n.behind == 0 { return }
+    let style = tag_style(mut v, t, 16.0)
+    v.row("counts", ui.Box { style, w: .Hug, h: graft.kit.pt(16.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0) }) { mut v => graft.toolbar.count_arrows(mut v, n, t.text, t.text_secondary) }
+}
+
+fn repo_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, r: graft.git.Repository, at: bool) {
+    let current = s.store.selected_repo_id is .Some(id) && id == r.id
+    let ink = if r.missing { t.text_muted } else { t.text }
+    short_row(mut v, t, graft.toolbar.repo_glyph(r), if r.missing { t.text_muted } else { t.text_secondary }, r.display_name(), ink, current, at) { mut v =>
+        if r.is_origin_inbound_mirror() { muted_tag(mut v, t, "mirror", "mirror") }
+        if r.missing {
+            graft.kit.icon(mut v, "missing", graft.icons.ALERT, 12.0, t.warning)
+        } else {
+            ahead_behind(mut v, t, graft.git.AheadBehind { ahead: r.cached_ahead, behind: r.cached_behind })
+            if r.cached_dirty {
+                let dot = graft.kit.fill(mut v, t.status_modified, 3.0)
+                v.rect("dirty", ui.Box { style: dot, w: graft.kit.pt(6.0), h: graft.kit.pt(6.0) })
+            }
+        }
+    }
+    v.on_click(.Foldouts(.Choose(.Repo(r.id.clone()))))
+}
+
+fn item(label: str, enabled: bool, move action: graft.ContextMenuAction) -> graft.ContextMenuItem { graft.kit.menu_item(label, "", enabled, move action) }
+
+fn danger(label: str, enabled: bool, move action: graft.ContextMenuAction) -> graft.ContextMenuItem { graft.kit.menu_item(label, "", enabled, move action, true) }
+
+fn repo_menu(s: graft.AppState, r: graft.git.Repository) -> Vec<graft.ContextMenuItem> {
+    let here = !r.missing
+    let editor = graft.toolbar.editor_name(s)
+    let shell = graft.toolbar.shell_name(s)
+    [
+        item(graft.toolbar.open_in(editor, "Open in editor"), here && editor is .Some(_), .OpenRepoInEditor(r.id.clone())),
+        item(graft.toolbar.open_in(shell, "Open in shell"), here && shell is .Some(_), .OpenRepoInShell(r.id.clone())),
+        item("Show in Finder", here, .RevealRepo(r.id.clone())),
+        .Separator,
+        item("Rename repository…", true, .RenameRepoAlias(r.id.clone())),
+        item("Repository Settings…", true, .OpenRepositorySettings(r.id.clone())),
+        item("New worktree…", here, .NewWorktreeForRepo(r.id.clone())),
+        .Separator,
+        danger("Remove repository…", true, .RemoveRepo(r.id.clone())),
+    ]
+}
+
+/// Whether the worktree's folder is gone, so all it can do is be deleted.
+fn is_stale(w: graft.git.WorktreeInfo) -> bool { w.missing || w.is_prunable }
+
+/// `body` as wide as it wants to be, up to `w`, giving way when its row is short of room.
+fn at_most(mut v: ui.View<graft.Msg>, key: str, w: f32, body: |mut ui.View<graft.Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Hug, max_w: std.f32.ceil(w), align: .Center }) { mut v => body(mut v) }
+}
+
+fn worktree_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: graft.git.WorktreeInfo, at: bool, panel_w: f32) {
+    let current = if s.active_worktree_path is .Some(path) { path == w.path } else { w.is_main }
+    let style = row_style(mut v, t, current, at)
+    v.stack("row", ui.Box { style, h: .Fill }) { mut v =>
+        v.row("mark", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: PAD, top: 9.0 } }) { mut v =>
+            graft.kit.icon(mut v, "icon", if current { graft.icons.CHECK } else { graft.icons.WORKTREE }, 14.0, if current { t.link } else { t.text_secondary })
+        }
+        v.col("text", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: PAD + 22.0, right: PAD, top: 8.0 } }) { mut v =>
+            v.row("title", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v => worktree_title(t, mut v, w, current) }
+            v.row("path", ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                let room = panel_w - PAD * 2.0 - 22.0 - (if w.missing { 16.0 } else { 0.0 })
+                let shown = graft.kit.fit_path(mut v, w.path, room, graft.theme.sm())
+                graft.kit.line(mut v, "path", shown, graft.theme.sm(), if w.missing { t.warning } else { t.text_secondary })
+                if w.missing { graft.kit.icon(mut v, "missing", graft.icons.ALERT, 12.0, t.warning) }
+            }
+        }
+    }
+    v.on_click(.Foldouts(.Choose(.Worktree(w.path.clone()))))
+    v.describe(row_flags(current), w.name)
+}
+
+fn worktree_title(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: graft.git.WorktreeInfo, current: bool) {
+    let font = if current { graft.theme.ui_semibold() } else { graft.theme.ui_medium() }
+    at_most(mut v, "name", v.measure_text(w.name, font)) { mut v => graft.kit.line(mut v, "name", w.name, font, t.text) }
+    if w.is_main { chip(mut v, t, "main", "Main") }
+    if w.branch is .Some(branch) {
+        let text_w = std.num.min(v.measure_text(branch, graft.theme.sm_semibold()), 150.0)
+        at_most(mut v, "branch", text_w + 25.0) { mut v =>
+            let style = tag_style(mut v, t, 18.0)
+            v.row("chip", ui.Box { style, h: graft.kit.pt(18.0), gap: 3.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                graft.kit.icon(mut v, "icon", graft.icons.GIT_BRANCH, 10.0, t.text_secondary)
+                graft.kit.line(mut v, "label", branch, graft.theme.sm_semibold(), t.text)
+            }
+        }
+    }
+    if w.is_locked { graft.kit.icon(mut v, "locked", graft.icons.LOCK, 12.0, t.text_muted) }
+}
+
+fn worktree_menu(s: graft.AppState, w: graft.git.WorktreeInfo) -> Vec<graft.ContextMenuItem> {
+    let here = !is_stale(w)
+    let editor = graft.toolbar.editor_name(s)
+    let shell = graft.toolbar.shell_name(s)
+    let linked = !w.is_main && s.progress is .None
+    [
+        item(graft.toolbar.open_in(editor, "Open in editor"), here && editor is .Some(_), .OpenWorktreeInEditor(w.path.clone())),
+        item(graft.toolbar.open_in(shell, "Open in shell"), here && shell is .Some(_), .OpenWorktreeInShell(w.path.clone())),
+        item("Show in Finder", here, .RevealWorktree(w.path.clone())),
+        .Separator,
+        item("Rename worktree…", linked && here && !w.is_locked, .RenameWorktree(w.path.clone(), w.name.clone())),
+        item(if w.is_locked { "Unlock worktree" } else { "Lock worktree" }, linked, .ToggleLockWorktree(w.path.clone(), !w.is_locked)),
+        .Separator,
+        danger("Delete worktree…", linked, .DeleteWorktree(w.path.clone(), w.name.clone())),
+    ]
+}
+
+fn branch_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, b: graft.git.Branch, at: bool) {
+    let is_remote = b.kind == .Remote
+    let glyph = if b.is_head { graft.icons.CHECK } else { graft.icons.GIT_BRANCH }
+    let name = if is_remote { b.name.clone() } else { b.short_name.clone() }
+    short_row(mut v, t, glyph, if b.is_head { t.link } else { t.text_secondary }, name, t.text, b.is_head, at) { mut v =>
+        if b.ahead_behind is .Some(n) { ahead_behind(mut v, t, n) }
+        graft.kit.line_w(mut v, "when", s.time_text(b.tip_timestamp, s.store.prefs.prefer_absolute_dates), .Hug, graft.theme.sm_medium(), t.text_muted)
+    }
+    if !b.is_head && can_mutate(s) { v.on_click(.Foldouts(.Choose(.Branch { name: b.name.clone(), is_remote }))) }
+}
+
+fn branch_menu(s: graft.AppState, b: graft.git.Branch) -> Vec<graft.ContextMenuItem> {
+    let is_remote = b.kind == .Remote
+    let ready = can_mutate(s)
+    let other = ready && !b.is_head
+    let joinable = other && !s.status.is_detached && !s.status.is_unborn
+    [
+        item("Switch to branch", other, .SwitchBranch(b.name.clone(), is_remote)),
+        item("Rename branch…", other && !is_remote, .RenameBranch(b.name.clone())),
+        danger("Delete branch…", other && !is_remote, .DeleteBranch(b.name.clone())),
+        .Separator,
+        item("Merge into current branch…", joinable, .MergeBranchIntoCurrent(b.name.clone())),
+        item("Rebase current branch onto…", joinable, .RebaseCurrentOnto(b.name.clone())),
+        .Separator,
+        item("Create worktree…", ready, .CreateWorktreeForBranch(b.name.clone())),
+    ]
+}
+
+/// When the pull request changed last; the raw text when it is not a timestamp.
+fn updated_text(s: graft.AppState, p: graft.git.PullRequest) -> str {
+    let at = std.time.parse_rfc3339(p.updated_at) catch { std.Malformed { .. } => return p.updated_at.clone() }
+    s.time_text(at.ns / 1000000000, s.store.prefs.prefer_absolute_dates)
+}
+
+fn pull_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, p: graft.git.PullRequest, at: bool) {
+    let current = is_current_pr(s, p)
+    let style = row_style(mut v, t, current, at)
+    v.col("row", ui.Box { style, h: .Fill, gap: 2.0, pad: ui.Insets { left: PAD, right: PAD, top: 8.0 } }) { mut v =>
+        v.row("title", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            graft.kit.icon(mut v, "icon", graft.icons.GIT_PULL_REQUEST, 16.0, if p.draft { t.text_muted } else { t.success })
+            graft.kit.line(mut v, "title", p.title, graft.theme.ui_medium(), t.text)
+            if p.draft { chip(mut v, t, "draft", "Draft") }
+            if p.ci_status is .Some(k) { graft.kit.icon(mut v, "checks", graft.theme.check_icon(k), 12.0, t.check_color(k)) }
+        }
+        v.row("meta", ui.Box { h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: 22.0 } }) { mut v =>
+            let by = "#${p.number} opened by ${p.author_login} · ${updated_text(s, p)}"
+            at_most(mut v, "by", v.measure_text(by, graft.theme.sm())) { mut v => graft.kit.line(mut v, "text", by, graft.theme.sm(), t.text_secondary) }
+            if p.stack_parent_number is .Some(parent) { muted_tag(mut v, t, "stacked", "↳ #$parent") }
+        }
+    }
+    if can_mutate(s) { v.on_click(.Foldouts(.Choose(.Pull(p.number)))) }
+    v.describe(row_flags(current), p.title)
+}

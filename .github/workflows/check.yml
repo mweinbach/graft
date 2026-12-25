@@ -13,7 +13,25 @@ permissions:
   contents: read
 
 jobs:
-  native:
+  app:
+    runs-on: macos-15
+    env:
+      # Matches `toolchain` in package.blood.
+      BLOOD_VERSION: 0.0.23
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: scripts/bundle-macos.sh
+
+  rust:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

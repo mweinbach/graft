@@ -1,0 +1,307 @@
+/// The command palette: a search field over everything the app can do or open.
+namespace graft.palette
+
+pub enum Msg {
+    Edit(ui.FieldChange)
+    Step { down: bool }
+    Pick(u64)
+    /// Return: choose the highlighted row, or close when nothing matches.
+    Choose
+    Scroll(f32)
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    pub scroll: f32 = 0.0
+}
+
+const WIDTH: f32 = 560.0
+/// Under the window's own title bar, which the first version drew itself.
+const TOP: f32 = 56.0
+const BAR_H: f32 = 46.0
+const LIST_MAX_H: f32 = 380.0
+const LIST_PAD: f32 = 6.0
+const ROW_H: f32 = 36.0
+const ROW_STEP: f32 = ROW_H + 1.0
+
+/// The search field's id, for the shared code that opens the palette to focus.
+pub fn field_id() -> ui.Id { ui.key("graft-root").child("palette").child("place").child("card").child("bar").child("query") }
+
+fn list_total(count: u64) -> f32 { count.to_f32() * ROW_STEP - 1.0 + 2.0 * LIST_PAD }
+
+fn list_height(count: u64) -> f32 { std.num.min(list_total(count), LIST_MAX_H) }
+
+/// The offset that centres row `index`, as far as the ends of the list allow.
+fn centred(index: u64, count: u64) -> f32 {
+    let top = LIST_PAD + index.to_f32() * ROW_STEP
+    graft.kit.clamp_scroll(top - (LIST_MAX_H - ROW_H) * 0.5, list_total(count), list_height(count))
+}
+
+fn chosen(s: graft.AppState, count: u64) -> u64 {
+    let index: u64 = if s.dialog is .CommandPalette { selected_index } { selected_index } else { 0 }
+    if index < count { index } else if count > 0 { count - 1 } else { 0 }
+}
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let found = results(s)
+    let selected = chosen(s, found.len())
+    let w = std.num.min(WIDTH, v.vp().w - 48.0)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.overlay_scrim) })
+    v.stack("palette", ui.Box { style: scrim, h: .Fill }) { mut v =>
+        v.key(.Escape, graft.kit.no_mods(), .Close)
+        v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Run(.CommandPalette))
+        v.key(.Up, graft.kit.no_mods(), .Palette(.Step { down: false }))
+        v.key(.Down, graft.kit.no_mods(), .Palette(.Step { down: true }))
+        v.key(.Enter, graft.kit.no_mods(), .Palette(.Choose))
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(.CloseDialog)
+        v.describe(0, "Close")
+        v.col("place", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: TOP } }) { mut v =>
+            let face = v.style(ui.Style { overlay: false, clip_children: true, ..graft.kit.overlay(t, 10.0) })
+            v.col("card", ui.Box { style: face, w: graft.kit.pt(w) }) { mut v =>
+                v.describe_dialog()
+                v.describe(0, "Command palette")
+                search_bar(s, t, mut v)
+                graft.kit.h_line(mut v, "line", t.border)
+                if found.is_empty() {
+                    v.col("empty", ui.Box { h: graft.kit.pt(120.0), align: .Center, justify: .Center }) { mut v =>
+                        graft.kit.text(mut v, "text", "No matching commands", graft.theme.ui_font(), t.text_muted)
+                    }
+                } else {
+                    list(s, t, mut v, found, selected, w)
+                }
+            }
+            v.on_input { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+        }
+    }
+}
+
+fn search_bar(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    v.row("bar", ui.Box { h: graft.kit.pt(BAR_H - 1.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        graft.kit.icon(mut v, "glass", graft.icons.SEARCH, 15.0, t.text_muted)
+        let style = graft.kit.field_ink(mut v, t, s.palette_query, BAR_H - 1.0)
+        v.text_field("query", "Type a command, branch, repository, or PR…", s.palette_query, ui.FieldSpec { w: .Fill, h: .Fill, style }, { move change => .Palette(.Edit(move change)) })
+        v.on_key(.Up, graft.kit.no_mods(), .Palette(.Step { down: false }))
+        v.on_key(.Down, graft.kit.no_mods(), .Palette(.Step { down: true }))
+        graft.kit.kbd(mut v, t, "esc", "Esc")
+    }
+}
+
+fn list(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, found: Vec<Entry>, selected: u64, w: f32) {
+    let count = found.len()
+    let height = list_height(count)
+    let total = list_total(count)
+    let y = graft.kit.clamp_scroll(s.palette_ui.scroll, total, height)
+    let first = std.f32.floor(std.num.max(y - LIST_PAD, 0.0) / ROW_STEP).to_u64()
+    let last = std.num.min(count, first + std.f32.ceil(height / ROW_STEP).to_u64() + 1)
+    v.stack("results", ui.Box { style: v.style(ui.Style { clip_children: true }), h: graft.kit.pt(height) }) { mut v =>
+        v.list("list", ui.Box { h: .Fill }, ui.ListAt { first, end: last, anchor: first, top: LIST_PAD + first.to_f32() * ROW_STEP - y, sticky: .None, count }) { mut v =>
+            for i in first..last {
+                v.col_ix(i, ui.Box { h: graft.kit.pt(ROW_STEP), pad: ui.Insets.xy(LIST_PAD, 0.0) }) { mut v => row(t, mut v, i, found[i], i == selected, w - 2.0 * LIST_PAD) }
+            }
+        }
+        if y > 0.0 { graft.kit.scroll_thumb(mut v, t, y, total, height) }
+    }
+    v.on_input { move e =>
+        if e.kind is .Wheel { dy, .. } {
+            let to = graft.kit.clamp_scroll(y + dy, total, height)
+            if to == y { .Pass } else { .Send(.Palette(.Scroll(to))) }
+        } else {
+            .Pass
+        }
+    }
+}
+
+/// How much of `room` a title and subtitle get: their own widths, or both cut in proportion.
+pub fn share(title: f32, subtitle: f32, room: f32) -> (f32, f32) {
+    let both = title + subtitle
+    if both <= room || both <= 0.0 { return (title, subtitle) }
+    let k = std.num.max(room, 0.0) / both
+    (title * k, subtitle * k)
+}
+
+fn chip_w(mut v: ui.View<graft.Msg>, text: str, font: ui.Font, pad: f32) -> f32 {
+    std.f32.ceil(v.measure_text(text, font)) + 2.0 * pad
+}
+
+fn chip(mut v: ui.View<graft.Msg>, key: str, text: str, w: f32, look: ui.Style) {
+    v.row(key, ui.Box { style: v.style(look), w: graft.kit.pt(w), h: graft.kit.pt(18.0), align: .Center, justify: .Center }) { mut v =>
+        let ink = v.style(ui.Style { font: look.font, color: look.color, text_align: .Some(.Center), text_trim: .Cap })
+        v.text_box("label", text, .Fill, .Fill, ink)
+    }
+}
+
+fn row(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, i: u64, e: Entry, selected: bool, w: f32) {
+    let on = t.text_on_accent
+    let style = v.style(ui.Style { radius: graft.theme.RADIUS, bg: .Some(if selected { t.accent } else { ui.Color.clear() }), hover_bg: .Some(if selected { t.accent } else { t.hover_overlay }) })
+    v.row("entry", ui.Box { style, h: graft.kit.pt(ROW_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Palette(.Pick(i)))
+        v.describe(ui.SELECTABLE | (if selected { ui.SELECTED } else { 0 }), e.title)
+        graft.kit.icon(mut v, "glyph", e.icon, 14.0, if selected { on } else { t.text_secondary })
+        let title_font = if selected { graft.theme.ui_medium() } else { graft.theme.ui_font() }
+        let cat_w = chip_w(mut v, e.category, graft.theme.xs(), 6.0)
+        let key_w = if e.shortcut.is_empty() { 0.0 } else { std.num.max(chip_w(mut v, e.shortcut, graft.theme.sm_medium(), if selected { 5.0 } else { 4.0 }), 18.0) }
+        let room = w - 20.0 - 14.0 - 8.0 - 8.0 - cat_w - (if key_w > 0.0 { key_w + 8.0 } else { 0.0 })
+        let (title_w, sub_w) = share(std.f32.ceil(v.measure_text(e.title, title_font)), std.f32.ceil(v.measure_text(e.subtitle, graft.theme.sm())), room - 8.0)
+        v.row("text", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            graft.kit.line_w(mut v, "title", e.title, graft.kit.pt(title_w), title_font, if selected { on } else { t.text })
+            graft.kit.line_w(mut v, "subtitle", e.subtitle, graft.kit.pt(sub_w), graft.theme.sm(), if selected { graft.theme.mix(t.accent, on, 0.78) } else { t.text_muted })
+        }
+        chip(mut v, "category", e.category, cat_w, ui.Style { font: graft.theme.xs(), color: .Some(if selected { on } else { t.text_secondary }), bg: .Some(if selected { graft.theme.mix(t.accent, on, 0.18) } else { t.box_alt_bg }), radius: graft.theme.RADIUS_SM })
+        if key_w > 0.0 {
+            chip(mut v, "keys", e.shortcut, key_w, ui.Style { font: graft.theme.sm_medium(), color: .Some(if selected { on } else { t.text_secondary }), bg: .Some(if selected { graft.theme.mix(t.accent, on, 0.16) } else { t.box_alt_bg }), border_w: 1.0, border: .Some(if selected { graft.theme.mix(t.accent, on, 0.4) } else { t.border }), radius: graft.theme.RADIUS_SM })
+        }
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut cmds: ui.Cmds<graft.Msg>) {
+    if !(s.dialog is .CommandPalette { .. }) { return }
+    match move m {
+        .Edit(change) => {
+            let before = s.palette_query.value.clone()
+            let _ = s.palette_query.apply_change(change)
+            if s.palette_query.value != before {
+                s.dialog = .CommandPalette { selected_index: 0 }
+                s.palette_ui.scroll = 0.0
+            }
+        }
+        .Step { down } => {
+            cmds.focus(field_id())
+            let count = results(s).len()
+            if count == 0 { return }
+            let at = chosen(s, count)
+            let next = if down { (at + 1) % count } else { (at + count - 1) % count }
+            s.dialog = .CommandPalette { selected_index: next }
+            s.palette_ui.scroll = centred(next, count)
+        }
+        .Choose => {
+            let count = results(s).len()
+            if count == 0 { s.dialog = .None } else { choose(mut s, chosen(s, count)) }
+        }
+        .Pick(i) => choose(mut s, i)
+        .Scroll(y) => s.palette_ui.scroll = y
+    }
+}
+
+/// Close the palette and carry out its `i`th result.
+fn choose(mut s: graft.AppState, i: u64) {
+    let found = results(s)
+    if i >= found.len() { return }
+    let action = found[i].action.clone()
+    s.dialog = .None
+    s.context_menu = .None
+    s.diff_options_open = false
+    s.foldout = .None
+    perform(mut s, move action)
+    if s.dialog != .None { s.diff_search_open = false }
+}
+
+fn perform(mut s: graft.AppState, move action: Action) {
+    match move action {
+        .Run(command) => { let _ = s.run_command(command) }
+        .Act(a) => s.execute_context_action(move a)
+        .Commit => s.trigger_commit()
+        .GenerateMessage => {
+            s.set_tab(.Changes)
+            s.trigger_generate_commit_message()
+        }
+        .ToggleAmend => {
+            s.set_tab(.Changes)
+            graft.changes.toggle_amend(mut s)
+        }
+        .ToggleFileTree => {
+            if s.active_tab == .Changes {
+                s.store.prefs.changes_tree_view = !s.store.prefs.changes_tree_view
+            } else {
+                s.store.prefs.history_tree_view = !s.store.prefs.history_tree_view
+            }
+            s.save_prefs()
+        }
+        .ToggleCommitGraph => {
+            s.store.prefs.show_commit_graph = !s.store.prefs.show_commit_graph
+            s.save_prefs()
+        }
+        .ToggleHideWhitespace => toggle_whitespace(mut s)
+        .FindInDiff => s.diff_search_open = true
+        .AiSettings => {
+            s.open_preferences(.Ai)
+            s.request_opencode_models()
+        }
+        .SetTheme(theme) => {
+            s.store.prefs.theme = theme
+            s.save_prefs()
+        }
+        .SignInOrigin => {
+            s.send_bg(.LoginOriginBrowser { hostname: .None })
+            s.push_toast("Opening Origin sign-in in your browser…", false)
+        }
+        .ImportOriginLogin => {
+            s.send_bg(.DiscoverOriginAccount)
+            s.push_toast("Looking for an Origin CLI login…", false)
+        }
+        .SelectRepository(id) => s.select_repository(id)
+        .SwitchWorktree(path) => s.switch_worktree(path)
+        .ViewStash(index) => view_stash(mut s, index)
+    }
+}
+
+/// Flip the open tab's whitespace setting and reload the diff it shows.
+fn toggle_whitespace(mut s: graft.AppState) {
+    if s.active_tab == .History {
+        s.store.prefs.hide_whitespace_history = !s.store.prefs.hide_whitespace_history
+        load_commit_diff(mut s)
+    } else {
+        s.store.prefs.hide_whitespace_changes = !s.store.prefs.hide_whitespace_changes
+        if s.viewing_stash {
+            load_stash_diff(mut s)
+        } else if s.active_change_path.clone() is .Some(path) && !s.fixture_mode {
+            s.load_working_diff(path)
+        }
+    }
+    s.save_prefs()
+}
+
+fn load_commit_diff(mut s: graft.AppState) {
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let .Some(path) = s.active_commit_file.clone() else { return }
+    let file: Option<graft.git.FileChange> = .None
+    if s.commit_details is .Some(d) { for f in d.files { if f.path == path { file = .Some(f.clone()) } } }
+    let .Some(file) = move file else { return }
+    s.send_bg(.LoadCommitFileDiff {
+        repo_path: move repo_path
+        commit_shas: s.selected_commit_shas.clone()
+        file: move file
+        hide_whitespace: s.store.prefs.hide_whitespace_history
+        context_lines: s.context_lines_for(path)
+        force_large: s.force_large_paths.contains(path)
+    })
+}
+
+/// Load the open stash file's diff again, leaving the old one up until it arrives.
+fn load_stash_diff(mut s: graft.AppState) {
+    if s.fixture_mode { return }
+    let .Some(repo_path) = s.active_repo_path() else { return }
+    let .Some(path) = s.active_stash_file.clone() else { return }
+    let found: Option<(str, graft.git.FileChange)> = .None
+    if s.viewed_stash() is .Some(st) { for f in st.files { if f.path == path { found = .Some((st.ref_name.clone(), f.clone())) } } }
+    let .Some((stash_ref, file)) = move found else { return }
+    s.send_bg(.LoadStashFileDiff { repo_path: move repo_path, stash_ref: move stash_ref, file: move file, hide_whitespace: s.store.prefs.hide_whitespace_changes })
+}
+
+/// Show the stash with Git index `index` in the Changes tab, on its first file.
+fn view_stash(mut s: graft.AppState, index: u64) {
+    let .Some(at) = s.status.stashes.find_index({ st => st.index == index }) else { return }
+    let stash = s.status.stashes[at].clone()
+    s.set_tab(.Changes)
+    s.viewing_stash = true
+    s.active_stash_index = at
+    s.active_stash_file = .None
+    s.active_diff = .None
+    s.diff_revision += 1
+    if stash.files_loaded {
+        if !stash.files.is_empty() { s.show_stash_file(stash.ref_name, stash.files[0]) }
+    } else if !s.fixture_mode && s.active_repo_path() is .Some(repo_path) {
+        s.send_bg(.LoadStashFiles { repo_path: repo_path.clone(), stash_ref: stash.ref_name.clone() })
+    }
+}

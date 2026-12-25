@@ -1,0 +1,11 @@
+/// Finds and loads the bundled fonts.
+namespace graft
+
+/// The folder with Graft's fonts: `$GRAFT_ASSETS/fonts`, the app bundle's, or the checkout's.
+pub fn font_dir() -> str needs { std.sys.Env, std.sys.Fs, Native } {
+    if std.sys.Env.var("GRAFT_ASSETS") is .Some(dir) { return std.path.join(dir, "fonts") }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = Native.resource_dir(mut buf)
+    let bundled = std.path.join(std.text.from_utf8_lossy(buf[0..n]), "fonts")
+    if n > 0 && (std.sys.Fs.exists(std.path.join(bundled, "GraftIcons.ttf")) ?? false) { bundled } else { "assets/fonts" }
+}

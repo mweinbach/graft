@@ -1,0 +1,142 @@
+/// Throws away working tree changes: whole files (untracked ones go to the Trash), chosen lines, or everything.
+namespace graft.git
+
+/// Puts `files` back as they are in HEAD. New files go to the Trash, or are deleted when
+/// `permanently` is set.
+pub fn discard_files(mut g: Session, repo: str, files: Vec<FileChange>, permanently: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let restore: Vec<str> = [LITERAL_PATHS, "checkout", "HEAD", "--"]
+    let fixed = restore.len()
+    for file in files {
+        match file.status {
+            .Untracked => remove_working_path(repo, file.path, permanently)?
+            .New | .Copied => {
+                unstage_path(mut g, repo, file.path)?
+                remove_working_path(repo, file.path, permanently)?
+            }
+            .Renamed if file.old_path is .Some(_) => {
+                unstage_path(mut g, repo, file.path)?
+                remove_working_path(repo, file.path, permanently)?
+                if file.old_path is .Some(old) { restore.push(old.clone()) }
+            }
+            _ => restore.push(file.path.clone())
+        }
+    }
+    if restore.len() > fixed { let _ = run_git(mut g, repo, restore, DEFAULT_TIMEOUT)? }
+}
+
+/// Takes only the selected lines of `file` out of the working tree.
+pub fn discard_selected_lines(mut g: Session, repo: str, file: FileChange, selection: LineSelection) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let diff = read_working_tree_diff(mut g, repo, file, false, 3, true)?
+    let .Some(patch) = build_partial_patch(diff, selection, true) else { return }
+    run_stdin_or_conflict(mut g, repo, ["apply", "--unidiff-zero", "--whitespace=nowarn", "-"], .Some(std.bytes.of_str(patch)), [])?
+}
+
+/// Discards every uncommitted change; untracked files go to the Trash.
+pub fn discard_all_changes(mut g: Session, repo: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !has_head(mut g, repo)? {
+        let saved = SavedIndex.read(mut g, repo)?
+        discard_unborn(mut g, repo, saved.bytes.is_some()) catch { e => {
+            saved.restore(mut g, repo)
+            fail e.clone()
+        } }
+        return
+    }
+    let untracked = read_status(mut g, repo)?.files.filter { file => file.status == .Untracked }
+    discard_files(mut g, repo, untracked, false)?
+    let _ = run_git(mut g, repo, ["reset", "--hard", "HEAD"], DEFAULT_TIMEOUT)?
+}
+
+/// Before the first commit there is nothing to reset to: with the index emptied, every file is
+/// untracked.
+fn discard_unborn(mut g: Session, repo: str, has_index: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if has_index { let _ = run_git(mut g, repo, ["read-tree", "--empty"], DEFAULT_TIMEOUT)? }
+    let status = read_status(mut g, repo)?
+    discard_files(mut g, repo, status.files, false)?
+}
+
+/// Adds `pattern` as a line of the repository's `.gitignore`, making the file if needed.
+pub fn ignore_pattern(repo: str, pattern: str) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(repo, ".gitignore")
+    try {
+        let line = "$pattern\n"
+        let current: Vec<u8> = []
+        try { current = std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, path: at } => if kind != .NotFound { fail std.sys.IoError { kind, path: at.clone() } } }
+        if !current.is_empty() && current[current.len() - 1] != '\n' { line = "\n$line" }
+        let file = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, line)?
+    } catch { e => fail .Io(io_text(e)) }
+}
+
+/// Moves `path` to the Trash, or deletes it when `permanently` is set. Refuses anything that would
+/// reach outside the repository; a link is removed itself, never what it points to.
+fn remove_working_path(repo: str, path: str, permanently: bool) needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let clean = validate_relative_path(path)?
+    remove_inside(repo, clean, permanently) catch {
+        std.sys.IoError { kind, path: at } => fail .Io(io_text(std.sys.IoError { kind, path: at.clone() }))
+        _ => ?
+    }
+}
+
+fn remove_inside(repo: str, rel: str, permanently: bool) needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_parent_is_inside(std.sys.Fs.resolve(repo)?, rel)?
+    let full = std.path.join(repo, rel)
+    if !std.sys.Fs.exists(full)? { return }
+    if !permanently && std.sys.home_dir() is .Some(home) {
+        move_to_trash(full, std.path.join(home, ".Trash"))?
+    } else {
+        std.sys.Fs.remove_tree(full)?
+    }
+}
+
+/// Checks that the nearest folder above `rel` that exists is really inside `real_repo`. The last
+/// part of `rel` isn't followed, so a link can be discarded.
+fn check_parent_is_inside(real_repo: str, rel: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = std.path.join(real_repo, rel)
+    loop {
+        dir = std.path.parent(dir) catch { NotFound { .. } => fail Error.InvalidInput("path escapes repository: $rel") }
+        let stat = try std.sys.Fs.lstat(dir)
+        match stat {
+            .Ok(found) => {
+                let real = std.sys.Fs.resolve(dir)?
+                if found.kind == .Symlink && !std.sys.Fs.exists(real)? { fail Error.InvalidInput("path traverses dangling symlink: $rel") }
+                if real != real_repo && !std.path.is_under_in(.Posix, real, real_repo) { fail Error.InvalidInput("path escapes repository: $rel") }
+                return
+            }
+            .Err(e) => if e.kind != .NotFound { fail e.clone() }
+        }
+    }
+}
+
+/// Moves `path` into `trash_dir`, numbering its name when that name is taken.
+fn move_to_trash(path: str, trash_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(trash_dir)?
+    let name = std.path.file_name(path) ?? path
+    let dot = name.rfind(".") ?? 0
+    // A leading dot starts a hidden file's name, not its extension.
+    if dot == 0 { dot = name.len() }
+    let target = std.path.join(trash_dir, name)
+    let n: u64 = 2
+    while std.sys.Fs.exists(target)? {
+        target = std.path.join(trash_dir, "${name[..dot]} $n${name[dot..]}")
+        n += 1
+    }
+    if (try std.sys.Fs.rename(path, target)).is_ok() { return }
+    // The Trash can be on another disk, where a rename can't reach.
+    copy_tree(path, target)?
+    std.sys.Fs.remove_tree(path)?
+}
+
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match std.sys.Fs.lstat(from)?.kind {
+        .Dir => {
+            let listing = std.sys.Fs.list_lossless(from)?
+            // The caller deletes the original next, so nothing may be left out quietly.
+            if !listing.invalid.is_empty() { fail std.sys.IoError { kind: .Invalid, path: from.clone() } }
+            std.sys.Fs.make_dir_all(to)?
+            for entry in listing.entries { copy_tree(std.path.join(from, entry.name), std.path.join(to, entry.name))? }
+        }
+        .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+        .File | .Other => { let _ = std.sys.Fs.copy_file(from, to)? }
+    }
+}

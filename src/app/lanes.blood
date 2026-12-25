@@ -1,0 +1,104 @@
+/// Which worker thread runs a request, and when it may start.
+namespace graft
+
+/// The worker's two threads. Slow network work has its own, so status and diffs never wait for it.
+@derive(Copy, Eq, Show)
+pub enum Lane {
+    Local
+    Net
+}
+
+/// Whether `cmd` talks to a git server, a forge or OpenCode.
+pub fn lane_for(cmd: BgCommand) -> Lane {
+    match cmd {
+        .Fetch { .. } | .Pull { .. } | .Push { .. } | .CloneRepo { .. } | .PublishRepo { .. } | .PushTag { .. } | .CheckoutPullRequest { .. } => .Net
+        .DiscoverGitHubAccount | .AuthenticateAccount { .. } | .FetchRemoteRepos { .. } | .FetchPullRequests { .. } | .FetchCheckRuns { .. } => .Net
+        .RerunWorkflow { .. } | .FetchAutocomplete { .. } | .CreatePullRequest { .. } => .Net
+        .DiscoverOriginAccount | .LoginOriginBrowser { .. } | .RerunCheckRun { .. } | .FetchOriginRepoMeta { .. } => .Net
+        .OriginSyncMirror { .. } | .OriginPushLocal { .. } | .OriginRepoDoctor { .. } | .OriginStackAction { .. } => .Net
+        .FetchOpenCodeModels { .. } | .GenerateCommitMessage { .. } => .Net
+        .DeleteBranch { delete_remote, .. } => if delete_remote { .Net } else { .Local }
+        .DeleteTag { delete_remote, .. } => if delete_remote { .Net } else { .Local }
+        _ => .Local
+    }
+}
+
+/// The repository `cmd` writes to: its refs, index, settings or working tree.
+pub fn mutated_repo(cmd: BgCommand) -> Option<str> {
+    match cmd {
+        .CreateCommit { repo_path, .. } | .UndoLastCommit { repo_path } | .RevertCommit { repo_path, .. } | .ResetToCommit { repo_path, .. }
+        | .CheckoutCommit { repo_path, .. } | .CherryPick { repo_path, .. } | .SquashCommits { repo_path, .. } | .ReorderCommits { repo_path, .. }
+        | .CreateBranch { repo_path, .. } | .SwitchBranch { repo_path, .. } | .RenameBranch { repo_path, .. } | .DeleteBranch { repo_path, .. }
+        | .MergeBranch { repo_path, .. } | .RebaseBranch { repo_path, .. } | .ContinueOp { repo_path, .. } | .AbortOp { repo_path, .. }
+        | .ResolveConflict { repo_path, .. } | .ResolveConflictWith { repo_path, .. } | .DiscardFiles { repo_path, .. }
+        | .DiscardSelectedLines { repo_path, .. } | .DiscardAll { repo_path } | .CheckoutPullRequest { repo_path, .. }
+        | .IgnorePattern { repo_path, .. } | .StashAll { repo_path, .. } | .RestoreStash { repo_path, .. } | .DropStash { repo_path, .. }
+        | .CreateTag { repo_path, .. } | .DeleteTag { repo_path, .. } | .PushTag { repo_path, .. } | .CreateWorktree { repo_path, .. }
+        | .RenameWorktree { repo_path, .. } | .DeleteWorktree { repo_path, .. } | .ToggleLockWorktree { repo_path, .. }
+        | .PruneWorktrees { repo_path } | .Fetch { repo_path } | .Pull { repo_path, .. } | .Push { repo_path, .. }
+        | .PublishRepo { repo_path, .. } | .SaveRepoSettings { repo_path, .. } | .RewordCommit { repo_path, .. } | .DropCommit { repo_path, .. }
+        | .FixupCommit { repo_path, .. } | .AddRemote { repo_path, .. } | .SetRemoteUrl { repo_path, .. } | .RemoveRemote { repo_path, .. }
+        | .OriginSyncMirror { repo_path, .. } | .OriginPushLocal { repo_path, .. } | .OriginRepoDoctor { repo_path, .. }
+        | .OriginStackAction { repo_path, .. } => .Some(repo_path.clone())
+        _ => .None
+    }
+}
+
+/// A request that writes to the repository `key` and is on its way through `lane`.
+struct Writer {
+    seq: u64
+    lane: Lane
+    key: str
+}
+
+struct Held {
+    key: str
+    lane: Lane
+    req: BgRequest
+}
+
+/// Keeps the two lanes from writing to one repository at the same time.
+pub struct Scheduler {
+    writers: Vec<Writer> = []
+    held: Vec<Held> = []
+}
+
+/// Take `req`, which writes to `key` if it writes at all. Returns it with its lane when it may start now;
+/// otherwise it is held until `finished` lets it go.
+pub fn Scheduler.submit(mut q: Scheduler, move req: BgRequest, key: Option<str>) -> Option<(Lane, BgRequest)> {
+    let lane = lane_for(req.cmd)
+    let .Some(key) = key else { return .Some((lane, move req)) }
+    if q.blocked(lane, key) || q.held.any({ h => h.key == key }) {
+        q.held.push(Held { key: key.clone(), lane, req: move req })
+        return .None
+    }
+    q.writers.push(Writer { seq: req.seq, lane, key: key.clone() })
+    .Some((lane, move req))
+}
+
+/// Request `seq` is done: returns the held ones that may start now, in order.
+pub fn Scheduler.finished(mut q: Scheduler, seq: u64) -> Vec<(Lane, BgRequest)> {
+    q.writers.retain { w => w.seq != seq }
+    let ready: Vec<(Lane, BgRequest)> = []
+    let waiting = std.mem.replace(mut q.held, [])
+    for h in move waiting {
+        if q.blocked(h.lane, h.key) || q.held.any({ o => o.key == h.key }) {
+            q.held.push(move h)
+        } else {
+            q.writers.push(Writer { seq: h.req.seq, lane: h.lane, key: h.key.clone() })
+            ready.push((h.lane, h.req))
+        }
+    }
+    ready
+}
+
+/// Whether the other lane is writing to `key`.
+fn Scheduler.blocked(q: Scheduler, lane: Lane, key: str) -> bool { q.writers.any { w => w.lane != lane && w.key == key } }
+
+/// One name for all worktrees of a repository: the main one's path when `path` is a known worktree.
+pub fn AppState.write_key(s: AppState, path: str) -> str {
+    if s.worktrees.any({ w => w.path == path }) {
+        for w in s.worktrees { if w.is_main { return w.path.clone() } }
+    }
+    path.clone()
+}

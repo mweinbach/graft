@@ -14,18 +14,17 @@ if [[ -n $profile && $identity == - ]]; then
   exit 2
 fi
 
-export MACOSX_DEPLOYMENT_TARGET=13.0
-target=${CARGO_TARGET_DIR:-target}
-cargo build --locked --release --bin graft --target-dir "$target"
-version=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract packages.0.version raw -o - -)
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
 bundle_id=$(sed -n 's/^identifier = "\(.*\)"$/\1/p' rune.toml)
 
 mkdir -p dist
 work=$(mktemp -d dist/.bundle.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 app="$work/image/Graft.app"
-mkdir -p "$app/Contents/MacOS"
-cp "$target/release/graft" "$app/Contents/MacOS/graft"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+blood build -o "$PWD/$app/Contents/MacOS/graft"
+min_macos=$(otool -l "$app/Contents/MacOS/graft" | awk '$1 == "minos" { print $2; exit }')
+cp -R assets/fonts "$app/Contents/Resources/fonts"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,7 +37,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>${version%%[-+]*}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+  <key>LSMinimumSystemVersion</key><string>$min_macos</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

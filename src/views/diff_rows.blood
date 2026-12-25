@@ -1,0 +1,338 @@
+/// Drawing a text diff: the visible rows, their gutters, code and hunk headers.
+namespace graft.diff_view
+
+const ROW_H: f32 = 20.0
+const SELECTION_W: f32 = 26.0
+const NUMBER_W: f32 = 42.0
+const HISTORY_EXPAND_W: f32 = 40.0
+const SIGN_W: f32 = 18.0
+
+/// What every row of one frame has in common.
+@derive(Copy)
+struct Look {
+    source: Source
+    split: bool
+    selectable: bool
+    check_marks: bool
+    can_discard: bool
+    w: f32
+    /// The gutter of a unified row, or of one half of a split row, without its hairline.
+    gutter: f32
+    half: f32
+    x: f32
+    y: f32
+    max_x: f32
+    max_y: f32
+}
+
+fn look_of(s: graft.AppState, l: Layout, source: Source, path: str, w: f32, h: f32) -> Look {
+    let picks = selectable(s, source)
+    let gutter = (if picks { SELECTION_W } else { 0.0 }) + (if l.split { NUMBER_W } else { 2.0 * NUMBER_W })
+    let half = if l.split { std.num.max((w - 1.0) * 0.5, 0.0) } else { w }
+    let code_w = SIGN_W + l.columns.to_f32() * graft.theme.MONO_ADVANCE + (if l.split { 8.0 } else { 32.0 })
+    let max_x = std.num.max(code_w - (half - gutter - 1.0), 0.0)
+    let max_y = std.num.max(l.rows.len().to_f32() * ROW_H - h, 0.0)
+    let (x, y) = scroll_of(s, source, path)
+    Look {
+        source
+        split: l.split
+        selectable: picks
+        check_marks: s.store.prefs.show_diff_checkmarks
+        can_discard: can_discard(s)
+        w
+        gutter
+        half
+        x: std.num.clamp(x, 0.0, max_x)
+        y: std.num.clamp(y, 0.0, max_y)
+        max_x
+        max_y
+    }
+}
+
+/// The row under `y` points from the top of the pane.
+fn Look.row_at(k: Look, l: Layout, y: f32) -> u64 {
+    std.num.min(std.f32.floor(std.num.max(y + k.y, 0.0) / ROW_H).to_u64(), l.rows.len() - 1)
+}
+
+fn Look.side_at(k: Look, x: f32) -> Side { if k.split && x > k.half { .New } else { .Old } }
+
+/// The place in the text of row `row` nearest to `x`.
+fn Look.caret_at(k: Look, d: graft.git.FileDiffData, l: Layout, row: u64, side: Side, x: f32) -> Caret {
+    let left = (if side == .New { k.half + 1.0 } else { 0.0 }) + k.gutter + 1.0 + SIGN_W - k.x
+    let byte: u64 = if line_at(d, l.rows[row], side) is .Some(line) { byte_at(line.text, (x - left) / graft.theme.MONO_ADVANCE) } else { 0 }
+    Caret { row, byte }
+}
+
+fn text_body(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.FileDiffData, l: Layout, found: Found, active: u64, source: Source, w: f32, h: f32) {
+    let k = look_of(s, l, source, d.path, w, h)
+    let first = std.f32.floor(k.y / ROW_H).to_u64()
+    let last = std.num.min(l.rows.len(), first + std.f32.ceil(h / ROW_H).to_u64() + 1)
+    let language = language_of(d.path)
+    let style = v.style(ui.Style { bg: .Some(t.diff_bg), clip_children: true })
+    v.stack("body", ui.Box { style, h: graft.kit.pt(h) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end: last, anchor: first, top: first.to_f32() * ROW_H - k.y, sticky: .None, count: l.rows.len() }) { mut v =>
+            for i in first..last {
+                let r = l.rows[i]
+                v.row_ix(i, ui.Box { h: graft.kit.pt(ROW_H) }) { mut v =>
+                    if r.is_header() {
+                        hunk_row(s, t, mut v, d, l, k, r.hunk.to_u64())
+                    } else {
+                        line_row(s, t, mut v, d, l, k, found, active, language, i)
+                    }
+                }
+            }
+        }
+        graft.kit.scroll_thumb(mut v, t, k.y, l.rows.len().to_f32() * ROW_H, h)
+        wide_thumb(mut v, t, k)
+    }
+    v.on_input { move e => body_input(s, d, l, k, move e) }
+}
+
+/// The horizontal twin of the kit's `scroll_thumb`.
+fn wide_thumb(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, k: Look) {
+    if k.max_x <= 0.5 { return }
+    let room = k.half - k.gutter - 1.0
+    let thumb = std.num.max(room * room / (room + k.max_x), 24.0)
+    let x = k.gutter + 1.0 + (room - thumb) * k.x / k.max_x
+    v.row("wide-thumb", ui.Box { h: .Fill }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: -3.0, w: thumb, h: 5.0 }, pin_y: .End, radius: 2.5, fill: t.wash(t.text, 0.22) })
+    }
+}
+
+fn body_input(s: graft.AppState, d: graft.git.FileDiffData, l: Layout, k: Look, move e: ui.InputEvent) -> ui.Reply<graft.Msg> {
+    match e.kind {
+        .Wheel { dx, dy, .. } => {
+            let x = std.num.clamp(k.x + dx, 0.0, k.max_x)
+            let y = std.num.clamp(k.y + dy, 0.0, k.max_y)
+            if x == k.x && y == k.y { .Pass } else { .Send(.Diff(.Scroll { x, y })) }
+        }
+        .Down { button: .Left, clicks } => {
+            let row = k.row_at(l, e.y)
+            if l.rows[row].is_header() || (row + 1).to_f32() * ROW_H < e.y + k.y { return .Pass }
+            let side = k.side_at(e.x)
+            let left = if side == .New { k.half + 1.0 } else { 0.0 }
+            if e.x < left + k.gutter + 1.0 { return .Pass }
+            .Send(.Diff(.PickFrom { at: k.caret_at(d, l, row, side, e.x), side, clicks }))
+        }
+        .Down { button: .Right, .. } => {
+            if !k.selectable { return .Pass }
+            let row = k.row_at(l, e.y)
+            let line = line_at(d, l.rows[row], k.side_at(e.x))
+            .Send(.OpenMenu(graft.ContextMenuState { x: e.rect.x + e.x, y: e.rect.y + e.y, items: line_menu(s, d.path, line) }))
+        }
+        .Move => {
+            if !s.diff_ui.picking { return .Pass }
+            let .Some(p) = s.diff_ui.picked else { return .Pass }
+            .Send(.Diff(.PickTo(k.caret_at(d, l, k.row_at(l, e.y), p.side, e.x))))
+        }
+        .Up { .. } | .Cancel => if s.diff_ui.picking { .Send(.Diff(.PickDone)) } else { .Pass }
+        .Key { key: .Char { ch: 'c' }, .. } => if e.mods.cmd && s.diff_ui.picked.is_some() { .Send(.Diff(.CopyPicked)) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// The right-click menu of a row; `line` is none on hunk headers and empty halves.
+fn line_menu(s: graft.AppState, path: str, line: Option<view graft.git.DiffLine>) -> Vec<graft.ContextMenuItem> {
+    let items: Vec<graft.ContextMenuItem> = []
+    let changed = false
+    if line is .Some(text) {
+        changed = is_change(text.kind)
+        items.push(graft.kit.menu_item("Copy Line", "", true, .CopyText(text.text.clone(), "Copied line")))
+    }
+    items.push(graft.kit.menu_item("Copy Relative Path", "", true, .CopyRelativePath(path.clone())))
+    items.push(.Separator)
+    let any = s.change_index(path) is .Some(i) && !s.status.files[i].selection.is_none()
+    items.push(graft.kit.menu_item("Discard Selected Lines", "", changed && any, .DiscardSelectedLines, true))
+    items
+}
+
+fn line_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.FileDiffData, l: Layout, k: Look, found: Found, active: u64, language: str, i: u64) {
+    let base = lower_bound(found.rows, i)
+    let old = line_at(d, l.rows[i], .Old)
+    half_row(s, t, mut v, k, "old", old, .Old, found, base, active, language, i)
+    if !k.split { return }
+    let before: u64 = if old is .Some(line) { find_all(line.text, found.query).len() } else { 0 }
+    graft.kit.v_line(mut v, "middle", t.border)
+    half_row(s, t, mut v, k, "new", line_at(d, l.rows[i], .New), .New, found, base + before, active, language, i)
+}
+
+fn line_fill(t: graft.theme.Theme, line: Option<view graft.git.DiffLine>) -> (ui.Color, ui.Color) {
+    let .Some(shown) = line else { return (t.diff_empty_bg, t.diff_empty_bg) }
+    match shown.kind {
+        .Added => (t.diff_add_bg, t.diff_add_gutter_bg)
+        .Removed => (t.diff_del_bg, t.diff_del_gutter_bg)
+        .HunkHeader => (t.diff_hunk_bg, t.diff_hunk_gutter_bg)
+        .Context => (t.diff_bg, t.diff_gutter_bg)
+    }
+}
+
+/// One unified line, or one side of a split row. `base` numbers its first search match.
+fn half_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, k: Look, key: str, line: Option<view graft.git.DiffLine>, side: Side, found: Found, base: u64, active: u64, language: str, i: u64) {
+    let (code_bg, gutter_bg) = line_fill(t, line)
+    let style = graft.kit.fill(mut v, code_bg)
+    v.row(key, ui.Box { style, w: graft.kit.pt(k.half), h: .Fill }) { mut v =>
+        let strip = graft.kit.fill(mut v, gutter_bg)
+        v.stack("gutter", ui.Box { style: strip, w: graft.kit.pt(k.gutter + 1.0), h: .Fill }) { mut v =>
+            paint_hairline(mut v, t, k.gutter)
+            if line is .Some(shown) {
+                let ink = number_ink(t, shown.kind)
+                let left = if k.selectable { SELECTION_W } else { 0.0 }
+                if k.split {
+                    paint_number(mut v, if side == .Old { shown.old_line } else { shown.new_line }, left, ink)
+                } else {
+                    paint_number(mut v, shown.old_line, left, ink)
+                    paint_number(mut v, shown.new_line, left + NUMBER_W, ink)
+                }
+                if k.selectable && is_change(shown.kind) { selection_cell(s, t, mut v, k, shown, side, i) }
+            }
+        }
+        if line is .Some(shown) {
+            let clip = v.style(ui.Style { clip_children: true })
+            v.stack("code", ui.Box { style: clip, h: .Fill }) { mut v =>
+                paint_line(s, t, mut v, k, shown, side, found, base, active, language, i, code_bg)
+            }
+        }
+    }
+}
+
+fn paint_hairline(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, x: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 0.0, w: 1.0, h: ROW_H }, fill: t.diff_border })
+}
+
+fn number_ink(t: graft.theme.Theme, kind: graft.git.DiffLineKind) -> ui.Color {
+    match kind {
+        .Added => graft.theme.mix(t.diff_line_num, t.diff_add_text, 0.45)
+        .Removed => graft.theme.mix(t.diff_line_num, t.diff_del_text, 0.45)
+        _ => t.diff_line_num
+    }
+}
+
+/// Paints a line number against the right of the number column that starts at `left`.
+fn paint_number(mut v: ui.View<graft.Msg>, number: Option<u32>, left: f32, ink: ui.Color) {
+    let .Some(n) = number else { return }
+    let label = "$n"
+    let w = label.len().to_f32() * 6.6
+    paint_text(mut v, label, left + NUMBER_W - 8.0 - w, w + 1.0, graft.theme.diff_num(), ink)
+}
+
+/// The bar and check mark that say whether a changed line goes into the commit.
+fn selection_cell(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, k: Look, line: graft.git.DiffLine, side: Side, i: u64) {
+    let on = shown_file(s, .Changes) is .Some(f) && f.selection.is_line_selected(line.flat_index)
+    let flat = line.flat_index
+    let style = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.hover_overlay) })
+    v.stack("pick", ui.Box { style, w: graft.kit.pt(SELECTION_W), h: .Fill }) { mut v =>
+        v.on_drag { e =>
+            match e.kind {
+                .Start => .Some(.Diff(.GutterDown(flat)))
+                .Move => .Some(.Diff(.GutterTo { from: i, to: row_offset(i, e.y - e.rect.y), side }))
+                .End => .Some(.Diff(.GutterUp))
+                .Cancel => .Some(.Diff(.GutterCancel))
+            }
+        }
+        v.describe(if on { ui.CHECKED } else { 0 }, "Include line")
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: 3.0, h: ROW_H }, fill: if on { t.diff_selected_bar } else { t.diff_unselected_bar } })
+        if on && k.check_marks { paint_icon(mut v, graft.icons.CHECK, 9.5, 5.0, 10.0, t.diff_selected_bar) }
+    }
+}
+
+fn paint_icon(mut v: ui.View<graft.Msg>, glyph: str, x: f32, y: f32, size: f32, color: ui.Color) {
+    let font = ui.Font { align: .Center, ..graft.theme.face(graft.theme.FACE_ICONS, size, size) }
+    let _ = v.paint_text(glyph, ui.PaintText { at: ui.Rect { x, y, w: size, h: size }, font, color })
+}
+
+/// The row `dy` points below the top of row `i`.
+fn row_offset(i: u64, dy: f32) -> u64 {
+    let to = i.to_f32() + std.f32.floor(dy / ROW_H)
+    if to < 0.0 { 0 } else { to.to_u64() }
+}
+
+fn paint_line(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, k: Look, line: graft.git.DiffLine, side: Side, found: Found, base: u64, active: u64, language: str, i: u64, bg: ui.Color) {
+    let x0 = SIGN_W - k.x
+    if is_change(line.kind) {
+        let word = if line.kind == .Added { t.diff_add_word_bg } else { t.diff_del_word_bg }
+        for r in line.word_highlights { paint_mark(mut v, line.text, r, x0, word) }
+        let ink = if line.kind == .Added { t.diff_add_text } else { t.diff_del_text }
+        paint_text(mut v, if line.kind == .Added { "+" } else { "-" }, x0 - SIGN_W + 5.4, 8.0, graft.theme.diff(), ink)
+    }
+    if !found.query.is_empty() {
+        let marks = find_all(line.text, found.query)
+        for m in 0..marks.len() {
+            let strength: f32 = if base + m == active { if t.dark { 0.62 } else { 0.68 } } else if t.dark { 0.28 } else { 0.30 }
+            paint_mark(mut v, line.text, marks[m], x0, graft.theme.wash(t.warning, strength, bg))
+        }
+    }
+    if s.diff_ui.picked is .Some(p) && p.side == side {
+        let r = p.in_line(i, line.text)
+        paint_mark(mut v, line.text, r, x0, graft.theme.wash(t.accent, 0.35, bg))
+    }
+    let spans: Vec<syntax.Span> = []
+    if line.text.len() <= MAX_LEXED {
+        let lexer = syntax.start(language)
+        syntax.lex_line(mut lexer, line.text, mut spans)
+    }
+    paint_code(mut v, t, line.text, spans, x0, k.half - k.gutter - 1.0)
+}
+
+fn hunk_row(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, d: graft.git.FileDiffData, l: Layout, k: Look, h: u64) {
+    let .Some(hunk) = hunk_at(d, h) else { return }
+    let style = graft.kit.fill(mut v, t.diff_hunk_bg)
+    v.row("hunk", ui.Box { style, h: .Fill }) { mut v =>
+        let strip = graft.kit.fill(mut v, t.diff_hunk_gutter_bg)
+        v.row("gutter", ui.Box { style: strip, w: graft.kit.pt(k.gutter + 1.0), h: .Fill, justify: if k.selectable { .Start } else { .Center } }) { mut v =>
+            paint_hairline(mut v, t, k.gutter)
+            if k.selectable && shown_file(s, .Changes) is .Some(f) { hunk_check(t, mut v, h, l.hunks[h].check(f.selection)) }
+            if k.source != .Stash {
+                expand_button(t, mut v, if k.selectable { k.gutter - SELECTION_W } else { HISTORY_EXPAND_W }, hunk.can_expand_up || hunk.can_expand_down)
+            }
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("label", ui.Box { style: clip, h: .Fill }) { mut v =>
+            if k.selectable { v.on_click(.Diff(.ToggleHunk(h))) }
+            let x = SIGN_W - (if k.split { 0.0 } else { k.x })
+            paint_text(mut v, hunk.header, x, columns_of(hunk.header).to_f32() * graft.theme.MONO_ADVANCE + 8.0, graft.theme.diff(), t.diff_hunk_text)
+        }
+        v.row("actions", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 10.0 } }) { mut v =>
+            hunk_button(t, mut v, "copy", "Copy", false, true, .CopyHunk(h))
+            if k.selectable { hunk_button(t, mut v, "discard", "Discard", true, k.can_discard, .DiscardHunk(h)) }
+        }
+    }
+}
+
+/// The 12-point box that stages or unstages a whole hunk.
+fn hunk_check(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, h: u64, state: graft.kit.Check) {
+    v.stack("check", ui.Box { w: graft.kit.pt(SELECTION_W), h: .Fill }) { mut v =>
+        v.on_click(.Diff(.ToggleHunk(h)))
+        v.describe(if state == .On { ui.CHECKED } else { 0 }, "Stage hunk ${h + 1}")
+        let on = state != .Off
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 7.0, y: 4.0, w: 12.0, h: 12.0 }, radius: 3.0, fill: if on { t.accent } else { t.raised_bg }, border_w: 1.0, border_color: if on { t.accent } else { t.border_contrast } })
+        match state {
+            .Off => ()
+            .On => paint_icon(mut v, graft.icons.CHECK, 8.5, 5.5, 9.0, t.text_on_accent)
+            .Mixed => { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 10.0, y: 9.0, w: 6.0, h: 2.0 }, radius: 1.0, fill: t.text_on_accent }) }
+        }
+    }
+}
+
+fn expand_button(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, w: f32, enabled: bool) {
+    let look = ui.Style { bg: .Some(ui.Color.clear()), opacity: if enabled { 1.0 } else { 0.4 } }
+    if enabled { look.hover_bg = .Some(t.hover_overlay) }
+    let style = v.style(look)
+    v.row("expand", ui.Box { style, w: graft.kit.pt(w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if enabled { v.on_click(.Diff(.ExpandHunks)) }
+        v.describe(if enabled { 0 } else { ui.DISABLED }, "Expand context lines")
+        graft.kit.icon(mut v, "glyph", graft.icons.UNFOLD, 12.0, t.diff_hunk_text)
+    }
+}
+
+fn hunk_button(t: graft.theme.Theme, mut v: ui.View<graft.Msg>, key: str, label: str, danger: bool, enabled: bool, move msg: Msg) {
+    let rest = graft.theme.mix(t.diff_hunk_bg, t.raised_bg, 0.6)
+    let look = ui.Style { radius: graft.theme.RADIUS_SM, bg: .Some(rest), border_w: 1.0, border: .Some(if danger { t.danger_border } else { t.border }), opacity: if enabled { 1.0 } else { 0.5 } }
+    if enabled { look.hover_bg = .Some(if danger { t.danger_bg } else { t.hover_overlay }) }
+    let style = v.style(look)
+    v.row(key, ui.Box { style, w: .Hug, h: graft.kit.pt(16.0), align: .Center, justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        if enabled { v.on_click(.Diff(move msg)) }
+        v.describe(if enabled { 0 } else { ui.DISABLED }, label)
+        let st = graft.kit.ink(mut v, graft.theme.xs(), if danger { t.danger } else { t.text_secondary })
+        v.text("label", label, st)
+    }
+}

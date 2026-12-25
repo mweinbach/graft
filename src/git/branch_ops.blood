@@ -1,0 +1,241 @@
+/// Lists, creates, switches, renames, deletes, merges and rebases branches.
+namespace graft.git
+
+const BRANCH_FORMAT: str = "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(committerdate:unix)%1f%(authorname)%1f%(upstream:short)%1f%(HEAD)%1f%(upstream:track)%1f%(symref)"
+
+/// Every local and remote branch, the most recently committed first.
+pub fn list_branches(mut g: Session, repo: str, default_branch: str) -> Vec<Branch> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git(mut g, repo, ["for-each-ref", "--sort=-committerdate", BRANCH_FORMAT, "refs/heads", "refs/remotes"], DEFAULT_TIMEOUT)?
+    let branches: Vec<Branch> = []
+    for line in output.text().lines() {
+        let fields = line.split("\u{1f}")
+        if fields.len() < 9 { continue }
+        let kind: BranchKind = if fields[0].starts_with("refs/heads/") { .Local } else if fields[0].starts_with("refs/remotes/") { .Remote } else { continue }
+        // `origin/HEAD` only points at the remote's default branch.
+        if kind == .Remote && fields[0].ends_with("/HEAD") && !fields[8].trim().is_empty() { continue }
+        let name = fields[1].clone()
+        let short_name = if kind == .Local { name.clone() } else { split_first_slash(name).1 }
+        let upstream = fields[5].trim()
+        branches.push(Branch {
+            is_default: kind == .Local && short_name == default_branch
+            name
+            short_name
+            kind
+            upstream: if upstream.is_empty() { .None } else { .Some(upstream) }
+            tip_sha: fields[2].trim()
+            tip_timestamp: parse_epoch(fields[3]) ?? 0
+            tip_author: fields[4].clone()
+            is_head: fields[6].trim() == "*"
+            ahead_behind: parse_upstream_track(fields[7])
+        })
+    }
+    branches
+}
+
+/// `origin/feat/x` as `origin` and `feat/x`; a name with no slash has no remote.
+fn split_first_slash(name: str) -> (Option<str>, str) {
+    let .Some(at) = find_at(name, "/", 0) else { return (.None, name.clone()) }
+    (.Some(name[..at].clone()), name[at + 1..].clone())
+}
+
+/// Reads `[ahead 2, behind 1]`; a branch level with its upstream, or without one, has no counts.
+fn parse_upstream_track(text: str) -> Option<AheadBehind> {
+    let inner = (text.trim().strip_prefix("[") ?? "").strip_suffix("]") ?? ""
+    let counts = AheadBehind {}
+    let found = false
+    for part in inner.split(",") {
+        let words = part.split_whitespace()
+        if words.len() != 2 || (words[0] != "ahead" && words[0] != "behind") { continue }
+        let n = std.num.parse_u64(words[1]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if words[0] == "ahead" { counts.ahead = n.to_u32() } else { counts.behind = n.to_u32() }
+        found = true
+    }
+    if found { .Some(counts) } else { .None }
+}
+
+/// Makes a branch at `start_point` (HEAD without one) and checks it out.
+pub fn create_branch(mut g: Session, repo: str, name: str, start_point: Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let clean = sanitize_branch_name(name)
+    if clean.is_empty() { fail .InvalidInput("branch name cannot be empty") }
+    validate_ref_name(clean)?
+    let args: Vec<str> = ["checkout", "-b", clean]
+    if start_point is .Some(start) {
+        validate_ref_name(start)?
+        args.push(start.clone())
+    }
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT)?
+}
+
+/// Turns what the user typed into a name git takes: spaces become hyphens, forbidden characters go.
+pub fn sanitize_branch_name(input: str) -> str {
+    let name = std.bytes.Bytes.new()
+    let text = input.trim()
+    let after_dot = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' || (b == '.' && after_dot) { continue }
+        after_dot = b == '.'
+        name.push_byte(if b == ' ' || b == '\t' { '-' } else { b })
+    }
+    let clean = name.to_str() catch { std.Malformed { .. } => return "" }
+    clean.trim_matches("/.-")
+}
+
+/// Checks out a branch; a remote one gets a local branch that tracks it. With `stash_first` the
+/// current changes are stashed for the branch being left, and come back if the checkout fails.
+pub fn switch_branch(mut g: Session, repo: str, branch_name: str, is_remote: bool, stash_first: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(branch_name)?
+    let args: Vec<str> = if is_remote { remote_checkout_args(mut g, repo, branch_name)? } else { ["checkout", branch_name.clone()] }
+    let stash_before: Option<str> = .None
+    if stash_first {
+        stash_before = tip_of_ref(mut g, repo, "stash@{0}")?
+        let leaving = current_branch_name(mut g, repo) ?? "HEAD"
+        stash_all_changes(mut g, repo, leaving)?
+    }
+    let _ = run_git(mut g, repo, args, DEFAULT_TIMEOUT) catch { e => {
+        if stash_first && (tip_of_ref(mut g, repo, "stash@{0}") ?? stash_before.clone()) != stash_before { let _ = try restore_stash(mut g, repo, 0, true) }
+        fail e.clone()
+    } }
+}
+
+/// How to check out the remote branch `name`: its local branch when there is one, else a new one.
+fn remote_checkout_args(mut g: Session, repo: str, name: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let (remote, local) = split_remote_branch(mut g, repo, name)?
+    validate_ref_name(local)?
+    let existing = run_git_allow_fail(mut g, repo, ["show-ref", "--verify", "--quiet", "refs/heads/$local"], DEFAULT_TIMEOUT)?
+    if existing.exit_code != 0 { return ["checkout", "-b", local, "--track", name.clone()] }
+    if remote is .Some(expected) && get_config(mut g, .Some(repo.clone()), "branch.$local.remote") is .Some(tracked) && !tracked.is_empty() && tracked != expected {
+        fail .InvalidInput("local branch '$local' tracks remote '$tracked', not '$expected'")
+    }
+    ["checkout", local]
+}
+
+/// Splits a remote branch into its remote and branch. A remote's own name can hold a slash, so the
+/// longest configured remote that fits wins.
+fn split_remote_branch(mut g: Session, repo: str, name: str) -> (Option<str>, str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let best = ""
+    for line in run_git(mut g, repo, ["remote"], DEFAULT_TIMEOUT)?.text().lines() {
+        let remote = line.trim()
+        if remote.len() > best.len() && name.starts_with("$remote/") && name.len() > remote.len() + 1 { best = remote }
+    }
+    if best.is_empty() { return split_first_slash(name) }
+    let local = name[best.len() + 1..].clone()
+    (.Some(best), local)
+}
+
+/// The full SHA a ref points at, if it exists.
+fn tip_of_ref(mut g: Session, repo: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, ["rev-parse", "--verify", "--quiet", name.clone()], DEFAULT_TIMEOUT)?
+    let sha = output.text().trim()
+    if output.exit_code != 0 || sha.is_empty() { .None } else { .Some(sha) }
+}
+
+/// The checked-out branch, or `HEAD` when there is none.
+fn current_branch_name(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    run_git(mut g, repo, ["rev-parse", "--abbrev-ref", "HEAD"], DEFAULT_TIMEOUT)?.text().trim()
+}
+
+fn is_checked_out(mut g: Session, repo: str, branch: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let head = run_git_allow_fail(mut g, repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], DEFAULT_TIMEOUT)?
+    head.exit_code == 0 && head.text().trim() == branch
+}
+
+pub fn rename_branch(mut g: Session, repo: str, old_name: str, new_name: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(old_name)?
+    validate_ref_name(new_name)?
+    let _ = run_git(mut g, repo, ["branch", "-m", old_name.clone(), new_name.clone()], DEFAULT_TIMEOUT)?
+}
+
+/// Deletes a local branch, and with `delete_remote` the remote branch it tracks. The remote goes
+/// first, so when the network fails the local branch and its settings are still there.
+pub fn delete_branch(mut g: Session, repo: str, branch_name: str, force: bool, delete_remote: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(branch_name)?
+    if delete_remote { delete_tracked_branch(mut g, repo, branch_name, force)? }
+    let _ = run_git(mut g, repo, ["branch", if force { "-D" } else { "-d" }, "--", branch_name.clone()], DEFAULT_TIMEOUT)?
+}
+
+/// Deletes the remote branch `branch_name` tracks, once everything that would stop git deleting the
+/// local one is ruled out.
+fn delete_tracked_branch(mut g: Session, repo: str, branch_name: str, force: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let remote = get_config(mut g, .Some(repo.clone()), "branch.$branch_name.remote") ?? ""
+    let merge = get_config(mut g, .Some(repo.clone()), "branch.$branch_name.merge") ?? ""
+    let remote_branch = merge.strip_prefix("refs/heads/") ?? ""
+    if remote.is_empty() || remote == "." || remote_branch.is_empty() { fail .InvalidInput("branch '$branch_name' does not track a remote branch") }
+    validate_ref_name(remote)?
+    validate_ref_name(remote_branch)?
+    if is_checked_out(mut g, repo, branch_name)? { fail .InvalidInput("cannot delete the currently checked-out branch") }
+    for tree in list_worktrees(mut g, repo)? {
+        if tree.branch is .Some(branch) && branch == branch_name { fail .InvalidInput("cannot delete branch '$branch_name' because it is checked out in worktree '${tree.path}'") }
+    }
+    if !force && !is_merged_into(mut g, repo, branch_name, "HEAD")? && !is_merged_into(mut g, repo, branch_name, "refs/remotes/$remote/$remote_branch")? {
+        fail .InvalidInput("branch '$branch_name' is not fully merged; force delete to proceed")
+    }
+    let _ = run_git(mut g, repo, ["push", remote, "--delete", "--", remote_branch], NETWORK_TIMEOUT)?
+}
+
+fn is_merged_into(mut g: Session, repo: str, branch: str, target: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    run_git_allow_fail(mut g, repo, ["merge-base", "--is-ancestor", "refs/heads/$branch", target.clone()], DEFAULT_TIMEOUT)?.exit_code == 0
+}
+
+/// What merging `source_branch` into the current branch would bring in, and which files would conflict.
+pub fn preview_merge(mut g: Session, repo: str, source_branch: str) -> MergeTreePreview needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(source_branch)?
+    preview(mut g, repo, source_branch, "HEAD", source_branch)?
+}
+
+/// What rebasing the current branch onto `base_branch` would replay, and which files would conflict.
+pub fn preview_rebase(mut g: Session, repo: str, base_branch: str) -> MergeTreePreview needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    validate_ref_name(base_branch)?
+    preview(mut g, repo, base_branch, base_branch, "HEAD")?
+}
+
+/// Tries merging `theirs` into `ours` without touching the working tree.
+fn preview(mut g: Session, repo: str, other: str, ours: str, theirs: str) -> MergeTreePreview needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let target_branch = current_branch_name(mut g, repo)?
+    let count = run_git(mut g, repo, ["rev-list", "--count", "$ours..$theirs"], DEFAULT_TIMEOUT)?.text().trim()
+    let commits = std.num.parse_u64(count) catch {
+        std.Malformed { .. } => fail .InvalidInput("unexpected git rev-list --count output: $count")
+        std.Overflow { .. } => fail .InvalidInput("unexpected git rev-list --count output: $count")
+    }
+    MergeTreePreview {
+        target_branch
+        source_branch: other.clone()
+        commits_to_merge: commits.to_u32()
+        conflicting_files: if commits == 0 { [] } else { merge_tree_conflicts(mut g, repo, ours, theirs)? }
+        is_already_up_to_date: commits == 0
+    }
+}
+
+fn merge_tree_conflicts(mut g: Session, repo: str, ours: str, theirs: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, ["merge-tree", "--write-tree", "--name-only", ours.clone(), theirs.clone()], DEFAULT_TIMEOUT)?
+    let files: Vec<str> = []
+    if output.exit_code == 0 { return files }
+    if output.exit_code != 1 { fail .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) } }
+    // With conflicts git prints the tree it wrote, the conflicting paths, a blank line, then messages.
+    let lines = output.text().lines()
+    for i in 1..std.num.max(lines.len(), 1) {
+        let path = lines[i].trim()
+        if path.is_empty() { break }
+        files.push(path)
+    }
+    files
+}
+
+/// Merges `source_branch` into the current branch, as one squashed commit when `squash` is set.
+pub fn merge_branch(mut g: Session, repo: str, source_branch: str, squash: bool) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(source_branch)?
+    if !squash {
+        run_or_conflict(mut g, repo, ["merge", source_branch.clone()])?
+        return
+    }
+    run_or_conflict(mut g, repo, ["merge", "--squash", source_branch.clone()])?
+    // A squash only stages the changes, and stages nothing when the branch is already merged.
+    let staged = run_git_allow_fail(mut g, repo, ["diff", "--cached", "--quiet"], DEFAULT_TIMEOUT)?
+    if staged.exit_code != 0 { let _ = run_git_stdin(mut g, repo, ["commit", "--no-edit"], .None, ["GIT_EDITOR=true"], DEFAULT_TIMEOUT)? }
+}
+
+/// Rebases the current branch onto `base_branch`.
+pub fn rebase_branch(mut g: Session, repo: str, base_branch: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    validate_ref_name(base_branch)?
+    run_or_conflict(mut g, repo, ["rebase", base_branch.clone()])?
+}

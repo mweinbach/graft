@@ -1,0 +1,130 @@
+namespace graft.git
+
+fn patch_of(raw: str, path: str, status: FileStatusKind, selection: LineSelection, invert: bool = false) -> str {
+    build_partial_patch(parse_unified_diff(raw, path, .None, status), selection, invert) ?? ""
+}
+
+const ADDED_TWO: str = """
+    diff --git a/f.txt b/f.txt
+    --- a/f.txt
+    +++ b/f.txt
+    @@ -1,2 +1,4 @@
+     keep
+    +first
+    +second
+     end
+
+    """
+
+test "a patch holds only the selected lines" {
+    let patch = patch_of(ADDED_TWO, "f.txt", .Modified, .Partial([1]))
+    assert patch == "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n keep\n+first\n end\n"
+    assert patch_of(ADDED_TWO, "f.txt", .Modified, .None) == ""
+    assert patch_of(ADDED_TWO, "f.txt", .Modified, .Partial([0, 3])) == ""
+}
+
+test "unusual paths are quoted" {
+    let quoted = patch_of(ADDED_TWO, "dir/my \"quoted\" file.txt", .Modified, .All)
+    assert quoted.contains("--- \"a/dir/my \\\"quoted\\\" file.txt\"\n+++ \"b/dir/my \\\"quoted\\\" file.txt\"\n")
+    let control = patch_of(ADDED_TWO, "dir/bell\x07bs\x08ctrl\x01.txt", .Modified, .All)
+    assert control.starts_with("diff --git \"a/dir/bell\\abs\\bctrl\\001.txt\" \"b/dir/bell\\abs\\bctrl\\001.txt\"\n")
+    assert quote_patch_path("a", "naïve\\.txt") == "\"a/naïve\\\\.txt\""
+    assert quote_patch_path("a", "plain/file.txt") == "a/plain/file.txt"
+}
+
+test "whole-file changes keep the file's mode" {
+    let gone = """
+        diff --git a/gone.sh b/gone.sh
+        deleted file mode 100755
+        --- a/gone.sh
+        +++ /dev/null
+        @@ -1,2 +0,0 @@
+        -#!/bin/sh
+        -echo bye
+
+        """
+    let deleted = patch_of(gone, "gone.sh", .Deleted, .All)
+    assert deleted == "diff --git a/gone.sh b/gone.sh\ndeleted file mode 100755\n--- a/gone.sh\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-#!/bin/sh\n-echo bye\n"
+    let restored = patch_of(gone, "gone.sh", .Deleted, .All, true)
+    assert restored == "diff --git a/gone.sh b/gone.sh\nnew file mode 100755\n--- /dev/null\n+++ b/gone.sh\n@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo bye\n"
+    let run = "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo hi\n"
+    assert patch_of(run, "run.sh", .New, .All) == run
+}
+
+test "a copied file is patched under its new name" {
+    let raw = "diff --git a/src.txt b/dst.txt\nsimilarity index 90%\ncopy from src.txt\ncopy to dst.txt\n--- a/src.txt\n+++ b/dst.txt\n@@ -1,2 +1,3 @@\n same\n+extra\n end\n"
+    let diff = parse_unified_diff(raw, "dst.txt", .Some("src.txt"), .Copied)
+    for invert in [false, true] {
+        let patch = build_partial_patch(diff, .All, invert) ?? ""
+        assert patch.starts_with("diff --git a/dst.txt b/dst.txt\n--- a/dst.txt\n+++ b/dst.txt\n")
+        assert !patch.contains("src.txt")
+    }
+}
+
+test "an unselected last line without a newline still gains one before added lines" {
+    let raw = "diff --git a/eof.txt b/eof.txt\n--- a/eof.txt\n+++ b/eof.txt\n@@ -1,1 +1,1 @@\n-old\n\\ No newline at end of file\n+new\n"
+    let patch = patch_of(raw, "eof.txt", .Modified, .Partial([1]))
+    assert patch.ends_with("@@ -1,1 +1,2 @@\n-old\n\\ No newline at end of file\n+old\n+new\n")
+}
+
+test "a diff of several files or without text gives no patch" {
+    let raw = "diff --git a/one.txt b/one.txt\n--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/two.txt b/two.txt\n--- a/two.txt\n+++ b/two.txt\n@@ -1 +1 @@\n-c\n+d\n"
+    assert patch_of(raw, "one.txt", .Modified, .All) == ""
+    assert patch_of("Binary files a/x and b/x differ\n", "x", .Modified, .All) == ""
+}
+
+/// What a file holds once the selected lines of `hunks`, which cover all of it, are staged, or discarded with `invert`.
+fn selected_text(hunks: Vec<DiffHunk>, selection: LineSelection, invert: bool) -> str {
+    let out = ""
+    for hunk in hunks {
+        for line in hunk.lines {
+            let selected = selection.is_line_selected(line.flat_index)
+            let keep = match line.kind {
+                .Added => selected != invert
+                .Removed => selected == invert
+                _ => true
+            }
+            if keep {
+                out.push(line.text)
+                if !line.no_newline { out.push("\n") }
+            }
+        }
+    }
+    out
+}
+
+test "git applies the patch of every selection" {
+    provide { std.sys.Host } {
+        let r = TestRepo.open("patches")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        r.commit("f.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n", "base")?
+        let changed = "top\na\nB\nc\nd\ne\nf\ng\nh\nj\nk\nL\n"
+        r.write("f.txt", changed)?
+        let file = FileChange { path: "f.txt" }
+        let small = read_working_tree_diff(mut g, r.path, file, false, 0, false)?
+        let whole = read_working_tree_diff(mut g, r.path, file, false, 100, false)?
+        let .Text { hunks, .. } = whole.kind else { assert false; return }
+        let near = read_working_tree_diff(mut g, r.path, file, false, 1, false)?
+        let lines = near.diffable_lines()
+        assert lines.len() == 6 && small.diffable_lines().len() == 6
+        for bits in 1u64..64 {
+            let picked: Vec<u64> = []
+            let expected: Vec<u64> = []
+            for i in 0..6 {
+                if (bits >> i) & 1 == 0 { continue }
+                picked.push(lines[i])
+                expected.push(whole.diffable_lines()[i])
+            }
+            let .Some(stage) = build_partial_patch(near, .Partial(picked.clone()), false) else { assert false; return }
+            let _ = r.git(["read-tree", "HEAD"])?
+            let _ = run_git_stdin(mut g, r.path, ["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"], .Some(std.bytes.of_str(stage)), [], DEFAULT_TIMEOUT)?
+            assert run_git(mut g, r.path, ["show", ":f.txt"], DEFAULT_TIMEOUT)?.text() == selected_text(hunks, .Partial(expected.clone()), false)
+
+            let .Some(undo) = build_partial_patch(near, .Partial(picked), true) else { assert false; return }
+            let _ = run_git_stdin(mut g, r.path, ["apply", "--unidiff-zero", "--whitespace=nowarn", "-"], .Some(std.bytes.of_str(undo)), [], DEFAULT_TIMEOUT)?
+            assert r.read("f.txt")? == selected_text(hunks, .Partial(expected), true)
+            r.write("f.txt", changed)?
+        }
+    }
+}

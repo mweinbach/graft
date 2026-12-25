@@ -1,0 +1,393 @@
+/// What each context menu entry does.
+namespace graft
+
+pub fn AppState.execute_context_action(mut s: AppState, move action: ContextMenuAction) {
+    s.context_menu = .None
+    match move action {
+        .DiscardFile(path) => s.dialog = .DiscardChanges { paths: [move path], discard_all: false }
+        .DiscardFiles(paths) => if !paths.is_empty() { s.dialog = .DiscardChanges { paths: move paths, discard_all: false } }
+        .DiscardAllChanges => s.dialog = .DiscardChanges { paths: [], discard_all: true }
+        .DiscardSelectedLines => s.discard_selected_lines()
+        .StashAllChanges => s.stash_all()
+        .IgnoreFile(path) => s.ignore_pattern(move path)
+        .IgnoreExtension(ext) => s.ignore_pattern("*.$ext")
+        .IncludeAllFiles => s.select_all_files(.All)
+        .ExcludeAllFiles => s.select_all_files(.None)
+        .ResolveConflictWith { path, mode } => {
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.ResolveConflictWith { repo_path: move repo_path, path: move path, mode }) }
+        }
+
+        .OpenFileInEditor(path) => if s.present_repo_path() is .Some(root) { s.open_path_in_editor(std.path.join(root, path)) }
+        .RevealFile(path) => if s.present_repo_path() is .Some(root) { s.effects.push(.Reveal(std.path.join(root, path))) }
+        .CopyFilePath(path) => if s.present_repo_path() is .Some(root) { s.copy_text(std.path.join(root, path), "Copied full path") }
+        .CopyRelativePath(path) => s.copy_text(path, "Copied relative path")
+        .CopyText(text, toast) => s.copy_text(text, toast)
+        .ViewFileHistory(path) => {
+            s.file_history_commits.clear()
+            if s.present_repo_path() is .Some(repo_path) { s.send_bg(.LoadFileHistory { repo_path: move repo_path, path: path.clone() }) }
+            s.dialog = .FileHistory { path: move path }
+        }
+
+        .AmendCommit => s.start_amend()
+        .UndoCommit => {
+            if s.undo_in_flight { return }
+            if s.idle_repo_path() is .Some(repo_path) && s.try_send_bg(.UndoLastCommit { repo_path: move repo_path }) is .Some(_) { s.undo_in_flight = true }
+        }
+        .RevertCommit(sha) => if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.RevertCommit { repo_path: move repo_path, sha: move sha }) }
+        .ResetCommit(sha, mode) => {
+            if s.commit_index(sha) is .Some(i) {
+                let c = s.commits[i].clone()
+                s.dialog = .ResetConfirm { sha: c.sha, short_sha: c.short_sha, summary: c.summary, mode }
+            }
+        }
+        .CheckoutCommit(sha) => {
+            if s.clean_repo_path() is .Some(repo_path) { s.send_bg(.CheckoutCommit { repo_path: move repo_path, sha: move sha }) }
+        }
+        .CherryPickCommits(shas) => s.dialog = .CherryPick { shas: move shas, target_branch: .None }
+        .SquashSelectedCommits => s.open_squash_dialog()
+        .RewordCommit(sha) => {
+            if s.commit_index(sha) is .Some(i) {
+                let c = s.commits[i].clone()
+                s.modal_field_1.set(c.summary)
+                s.modal_textarea.set(c.body)
+                s.dialog = .RewordCommit { sha: c.sha, short_sha: c.short_sha }
+            }
+        }
+        .DropCommit(sha) => {
+            if s.commit_index(sha) is .Some(i) {
+                let c = s.commits[i].clone()
+                s.dialog = .DropCommitConfirm { sha: c.sha, short_sha: c.short_sha, summary: c.summary }
+            }
+        }
+        .FixupCommit { source_sha, target_sha } => {
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.FixupCommit { repo_path: move repo_path, source_sha: move source_sha, target_sha: move target_sha }) }
+        }
+        .CreateBranchFromCommit(sha) => {
+            s.modal_field_1.set("")
+            s.dialog = .CreateBranch { from_commit: .Some(move sha), use_default_branch: false }
+        }
+        .CreateTagOnCommit(sha) => {
+            s.clear_modal_fields()
+            s.dialog = .CreateTag { target_sha: move sha, push_to_remote: false }
+        }
+        .CopyCommitSha(sha) => s.copy_text(sha, "Copied commit SHA")
+        .ViewCommitOnGitHub(sha) => {
+            let url: Option<str> = if s.selected_repo() is .Some(r) { graft.git.web_commit_url_for_host(r.host, sha) } else { .None }
+            if move url is .Some(u) { s.open_url(u) }
+        }
+        .OpenReflog => {
+            s.foldout = .None
+            s.reflog_entries.clear()
+            if s.present_repo_path() is .Some(repo_path) { s.send_bg(.LoadReflog { repo_path: move repo_path }) }
+            s.dialog = .Reflog
+        }
+
+        .SwitchBranch(name, is_remote) => {
+            if !s.status.files.is_empty() {
+                s.dialog = .SwitchBranchDirty { target_branch: move name, is_remote, leave_on_current: true }
+            } else if s.idle_repo_path() is .Some(repo_path) {
+                s.foldout = .None
+                s.send_bg(.SwitchBranch { repo_path: move repo_path, name: move name, is_remote, stash_first: false })
+            }
+        }
+        .RenameBranch(old_name) => {
+            s.modal_field_1.set(old_name)
+            s.dialog = .RenameBranch { old_name: move old_name }
+        }
+        .DeleteBranch(branch_name) => s.dialog = .DeleteBranch { branch_name: move branch_name, delete_remote: false, force: false }
+        .MergeBranchIntoCurrent(branch) => {
+            s.preview_merge(.Merge, branch)
+            if s.present_repo_path() is .Some(repo_path) { s.send_bg(.PreviewMerge { repo_path: move repo_path, source_branch: move branch }) }
+        }
+        .RebaseCurrentOnto(branch) => {
+            s.preview_merge(.Rebase, branch)
+            if s.present_repo_path() is .Some(repo_path) { s.send_bg(.PreviewRebase { repo_path: move repo_path, base_branch: move branch }) }
+        }
+        .CheckoutPullRequest { number, head_ref, head_sha, head_repo_clone_url } => {
+            if s.clean_repo_path() is .Some(repo_path) {
+                s.foldout = .None
+                s.send_bg(.CheckoutPullRequest { repo_path: move repo_path, number, head_ref: move head_ref, head_sha: move head_sha, head_repo_clone_url: move head_repo_clone_url })
+            }
+        }
+
+        .FetchOrigin => if s.idle_repo_path() is .Some(repo_path) { s.send_with_progress(.Fetch { repo_path: move repo_path }, "Fetching origin…") }
+        .PullOrigin => if s.idle_repo_path() is .Some(repo_path) { s.send_with_progress(.Pull { repo_path: move repo_path, rebase: false }, "Pulling origin…") }
+        .PullRebaseOrigin => if s.idle_repo_path() is .Some(repo_path) { s.send_with_progress(.Pull { repo_path: move repo_path, rebase: true }, "Pulling (rebase)…") }
+        .ForcePushOrigin => s.confirm_force_push()
+        .ViewRepoOnGitHub => {
+            let url: Option<str> = if s.selected_repo() is .Some(r) { graft.git.web_repo_url_for_host(r.host) } else { .None }
+            if move url is .Some(u) { s.open_url(u) }
+        }
+        .CreateIssueOnGitHub => {
+            let url: Option<str> = if s.selected_repo() is .Some(r) { graft.git.web_new_issue_url_for_host(r.host) } else { .None }
+            if move url is .Some(u) {
+                s.open_url(u)
+            } else if s.selected_repo() is .Some(r) && r.is_origin() {
+                s.push_toast("Origin repositories do not have an issue tracker.", false)
+            }
+        }
+        .OpenCreatePrDialog => s.open_create_pr_dialog()
+
+        .CreateWorktreeForBranch(branch) => {
+            s.clear_modal_fields()
+            s.modal_field_2.set(branch)
+            s.modal_field_3.set(branch.replace("/", "-"))
+            s.dialog = .CreateWorktree { repo_id: s.store.selected_repo_id.clone(), create_new_branch: false }
+        }
+        .NewWorktreeForRepo(id) => {
+            s.clear_modal_fields()
+            s.dialog = .CreateWorktree { repo_id: .Some(move id), create_new_branch: true }
+        }
+        .OpenWorktreeInEditor(path) => s.open_path_in_editor(path)
+        .OpenWorktreeInShell(path) => s.open_path_in_shell(path)
+        .RevealWorktree(path) => s.effects.push(.Reveal(move path))
+        .RenameWorktree(old_path, old_name) => {
+            s.modal_field_1.set(old_name)
+            s.dialog = .RenameWorktree { old_path: move old_path, old_name: move old_name }
+        }
+        .ToggleLockWorktree(path, lock) => {
+            if s.present_repo_path() is .Some(repo_path) { s.send_bg(.ToggleLockWorktree { repo_path: move repo_path, path: move path, lock }) }
+        }
+        .DeleteWorktree(path, name) => s.dialog = .DeleteWorktree { path: move path, name: move name, force: false }
+        .PruneWorktrees => if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.PruneWorktrees { repo_path: move repo_path }) }
+
+        .OpenRepoInEditor(id) => if s.present_path_of(id) is .Some(path) { s.open_path_in_editor(path) }
+        .OpenRepoInShell(id) => if s.present_path_of(id) is .Some(path) { s.open_path_in_shell(path) }
+        .RevealRepo(id) => if s.present_path_of(id) is .Some(path) { s.effects.push(.Reveal(move path)) }
+        .RenameRepoAlias(id) => {
+            let name = if s.repo_index(id) is .Some(i) { s.store.repositories[i].display_name() } else { "" }
+            s.modal_field_1.set(name)
+            s.dialog = .RepoAlias { repo_id: move id }
+        }
+        .OpenRepositorySettings(id) => s.open_repository_settings(id)
+        .RemoveRepo(id) => s.remove_repo(id)
+        .OpenCloneDialog => {
+            s.foldout = .None
+            s.modal_field_1.set("")
+            s.modal_field_2.set(s.store.prefs.clone_base_dir)
+            s.clone_filter.set("")
+            s.remote_repos.clear()
+            s.dialog = .CloneRepository { tab: .GitHubCom, selected_url: .None }
+            for account in s.store.accounts.clone() { s.send_bg(.FetchRemoteRepos { account: account.clone() }) }
+        }
+        .OpenCreateRepoDialog => {
+            s.foldout = .None
+            s.modal_field_1.set("")
+            s.modal_field_2.set("")
+            s.modal_field_3.set(s.store.prefs.clone_base_dir)
+            s.dialog = .CreateRepository { init_readme: true, gitignore_idx: 0, license_idx: 0 }
+        }
+        .OpenAddLocalDialog => {
+            s.foldout = .None
+            s.modal_field_1.set("")
+            s.dialog = .AddLocalRepository
+        }
+        .OpenCommandLog => {
+            s.foldout = .None
+            s.diff_options_open = false
+            s.dialog = .CommandLog
+        }
+
+        .OriginSyncMirror => {
+            let account = s.repo_account()
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.OriginSyncMirror { account: move account, repo_path: move repo_path }) }
+        }
+        .OriginPushLocal => {
+            let account = s.repo_account()
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.OriginPushLocal { account: move account, repo_path: move repo_path }) }
+        }
+        .OriginRepoDoctor => {
+            let account = s.repo_account()
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.OriginRepoDoctor { account: move account, repo_path: move repo_path }) }
+        }
+        .OriginStackAction(subcmd) => {
+            let account = s.repo_account()
+            if s.idle_repo_path() is .Some(repo_path) { s.send_bg(.OriginStackAction { account: move account, repo_path: move repo_path, subcmd: move subcmd }) }
+        }
+    }
+}
+
+/// `present_repo_path`, unless a network operation is running.
+priv fn AppState.idle_repo_path(s: AppState) -> Option<str> { if s.progress is .Some(_) { .None } else { s.present_repo_path() } }
+
+/// `idle_repo_path` for a checkout, which needs a clean working tree; says so when it isn't.
+priv fn AppState.clean_repo_path(mut s: AppState) -> Option<str> {
+    if s.progress is .None && !s.status.files.is_empty() {
+        s.push_toast("Commit or stash your changes before checking out.", true)
+        return .None
+    }
+    s.idle_repo_path()
+}
+
+priv fn AppState.repo_index(s: AppState, id: str) -> Option<u64> { s.store.repositories.find_index { r => r.id == id } }
+
+/// The folder of repository `id`, when it is there.
+priv fn AppState.present_path_of(s: AppState, id: str) -> Option<str> {
+    let .Some(i) = s.repo_index(id) else { return .None }
+    let r = s.store.repositories[i]
+    if r.missing { .None } else { .Some(r.path.clone()) }
+}
+
+priv fn AppState.repo_account(s: AppState) -> Option<graft.git.GitAccount> {
+    if s.account_for_selected_repo() is .Some(a) { .Some(a.to_owned()) } else { .None }
+}
+
+priv fn AppState.send_with_progress(mut s: AppState, move cmd: BgCommand, title: str) {
+    if s.try_send_bg(move cmd) is .Some(_) { s.progress = .Some(graft.git.GitProgress { title: title.clone() }) }
+}
+
+priv fn AppState.ignore_pattern(mut s: AppState, move pattern: str) {
+    if s.present_repo_path() is .Some(repo_path) { s.send_bg(.IgnorePattern { repo_path: move repo_path, pattern: move pattern }) }
+}
+
+priv fn AppState.stash_all(mut s: AppState) {
+    if s.stash_in_flight { return }
+    let .Some(repo_path) = s.idle_repo_path() else { return }
+    let branch_name = s.current_branch_name()
+    if s.try_send_bg(.StashAll { repo_path: move repo_path, branch_name: move branch_name }) is .Some(_) { s.stash_in_flight = true }
+}
+
+priv fn AppState.select_all_files(mut s: AppState, selection: graft.git.LineSelection) {
+    for f in mut s.status.files { f.selection = selection.clone() }
+    s.status_revision += 1
+}
+
+/// Put the last commit's message back in the commit box, to be replaced by the next commit.
+priv fn AppState.start_amend(mut s: AppState) {
+    if s.commit_in_flight || s.progress is .Some(_) { return }
+    let .Some(head) = s.status.head_sha.clone() else { return }
+    let message: Option<(str, str)> = .None
+    if s.commit_index(head) is .Some(i) {
+        message = .Some((s.commits[i].summary.clone(), s.commits[i].body.clone()))
+    } else if s.undo_commit is .Some(u) && u.sha == head {
+        message = .Some((u.summary.clone(), u.body.clone()))
+    }
+    let .Some((summary, body)) = move message else { return }
+    s.viewing_stash = false
+    s.active_stash_file = .None
+    s.set_tab(.Changes)
+    s.amend_mode = true
+    s.commit_error = .None
+    s.commit_summary.set(summary)
+    s.commit_description.set(body)
+}
+
+/// Squash the selected commits into the oldest of them.
+priv fn AppState.open_squash_dialog(mut s: AppState) {
+    let source_shas: Vec<str> = []
+    let summary = ""
+    for c in s.commits {
+        if s.selected_commit_shas.contains(c.sha) {
+            source_shas.push(c.sha.clone())
+            summary = c.summary.clone()
+        }
+    }
+    if source_shas.len() < 2 { return }
+    let target_sha = source_shas.pop() catch { NotFound { .. } => return }
+    s.modal_field_1.set(summary)
+    s.modal_textarea.clear()
+    s.dialog = .SquashCommits { target_sha: move target_sha, source_shas: move source_shas }
+}
+
+/// Ask before discarding the selected lines of the shown file, or do it when asking is off.
+priv fn AppState.discard_selected_lines(mut s: AppState) {
+    if s.viewing_stash { return }
+    let .Some(repo_path) = s.present_repo_path() else { return }
+    let .Some(path) = s.active_change_path.clone() else { return }
+    let .Some(i) = s.change_index(path) else { return }
+    let file = s.status.files[i].clone()
+    let selection = file.selection.clone()
+    let line_count: u64 = match selection {
+        .None => return
+        .Partial(lines) => lines.len()
+        .All => if s.active_diff is .Some(d) && d.path == path { d.diffable_lines().len() } else { 1 }
+    }
+    if s.store.prefs.confirm_discard_changes {
+        s.pending_discard_selection = .Some((move file, move selection))
+        s.dialog = .DiscardSelectedLines { path: move path, line_count }
+    } else {
+        s.send_bg(.DiscardSelectedLines { repo_path: move repo_path, file: move file, selection: move selection })
+    }
+}
+
+priv fn AppState.preview_merge(mut s: AppState, mode: MergeDialogMode, branch: str) {
+    s.merge_preview = .None
+    s.merge_filter.set("")
+    s.dialog = .MergeOrRebase { mode, selected_branch: .Some(branch.clone()) }
+}
+
+priv fn AppState.confirm_force_push(mut s: AppState) {
+    if s.progress is .Some(_) { return }
+    if s.status.is_unborn {
+        s.push_toast("Cannot force push an unborn branch.", true)
+        return
+    }
+    let branch: Option<str> = if s.status.is_detached { .None } else { s.status.current_branch.clone() }
+    if move branch is .Some(b) {
+        s.dialog = .ForcePushConfirm { branch: move b }
+    } else {
+        s.push_toast("Cannot force push from a detached HEAD.", true)
+    }
+}
+
+/// Start a pull request from the unpushed commits.
+priv fn AppState.open_create_pr_dialog(mut s: AppState) {
+    s.foldout = .None
+    let base_branch = if s.selected_repo() is .Some(r) { r.default_branch.clone() } else { "main" }
+    let unpushed: Vec<str> = []
+    for c in s.commits { if c.is_unpushed { unpushed.push(c.summary.clone()) } }
+    let title = if !unpushed.is_empty() {
+        unpushed[0].clone()
+    } else if !s.commits.is_empty() {
+        s.commits[0].summary.clone()
+    } else {
+        s.current_branch_name().replace("/", " ").replace("-", " ").replace("_", " ")
+    }
+    unpushed.truncate(10)
+    let body = ""
+    for i in 0..unpushed.len() {
+        if i > 0 { body.push("\n") }
+        body.push("- ${unpushed[i]}")
+    }
+    let account_id = if s.account_for_selected_repo() is .Some(a) { a.id.clone() } else { "" }
+    let account_idx = s.store.accounts.find_index { a => a.id == account_id } ?? 0
+    s.modal_field_1.set(title)
+    s.modal_textarea.set(body)
+    s.dialog = .CreatePullRequest { draft: false, base_branch: move base_branch, account_idx, stack_on: .None }
+}
+
+priv fn AppState.open_repository_settings(mut s: AppState, id: str) {
+    let .Some(i) = s.repo_index(id) else { return }
+    if s.store.selected_repo_id != .Some(id.clone()) { s.select_repository(id) }
+    let remote_url = s.store.repositories[i].remote_url.clone() ?? ""
+    s.modal_field_1.set(remote_url)
+    s.modal_field_2.set(s.repo_user_name_cache)
+    s.modal_field_3.set(s.repo_user_email_cache)
+    s.modal_textarea.set(s.repo_gitignore_cache)
+    s.remote_name_input.set("")
+    s.remote_url_input.set("")
+    s.foldout = .None
+    if s.present_repo_path() is .Some(repo_path) { s.send_bg(.ListRemotes { repo_path: move repo_path }) }
+    s.dialog = .RepositorySettings { tab: .Remote, draft_fork_behavior: s.store.repositories[i].fork_behavior }
+}
+
+/// Take repository `id` off the list, asking first unless its folder is gone anyway.
+priv fn AppState.remove_repo(mut s: AppState, id: str) {
+    let .Some(i) = s.repo_index(id) else { return }
+    if s.store.prefs.confirm_repo_removal && !s.store.repositories[i].missing {
+        s.dialog = .ConfirmRemoveRepo { repo_id: id.clone(), name: s.store.repositories[i].display_name() }
+        return
+    }
+    s.store.repositories.retain { r => r.id != id }
+    let was_selected = s.store.selected_repo_id == .Some(id.clone())
+    if was_selected {
+        s.store.selected_repo_id = if s.store.repositories.is_empty() { .None } else { .Some(s.store.repositories[0].id.clone()) }
+        s.active_worktree_path = .None
+        s.reset_repo_scoped_state()
+    }
+    s.save_prefs()
+    if was_selected {
+        s.request_refresh()
+        s.request_github_metadata()
+    }
+}

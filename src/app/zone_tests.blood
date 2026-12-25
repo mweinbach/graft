@@ -1,0 +1,31 @@
+namespace graft
+
+test "times are relative to the clock and local in full" {
+    let epoch: i64 = 1796140800
+    let s = AppState { zone: ZoneTable.fixed(3600), clock_secs: (epoch + 7200).to_f64() }
+    assert s.time_text(epoch, false) == "2 hours ago"
+    assert s.time_text(epoch, true) == "Dec 1, 2026 17:00"
+}
+
+test "a table without shifts reads as UTC" { assert ZoneTable {}.offset_at(1796140800) == 0 }
+
+/// New York's two shifts of 2026.
+layer NewYork: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let at = t.ns / 1000000000
+        if at >= 1772953200 && at < 1793512800 { 0 - 14400 } else { 0 - 18000 }
+    }
+}
+
+test "daylight saving is found to the second" {
+    provide { NewYork } {
+        let z = ZoneTable.read(1796140800)
+        assert z.shifts.len() == 3
+        assert z.offset_at(1772953199) == 0 - 18000 && z.offset_at(1772953200) == 0 - 14400
+        assert z.offset_at(1793512799) == 0 - 14400 && z.offset_at(1793512800) == 0 - 18000
+        assert z.offset_at(0) == 0 - 18000
+    }
+}

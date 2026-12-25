@@ -1,0 +1,414 @@
+/// Runs `git` as a child process: a time limit, capped output, live progress, and a log of what ran.
+namespace graft.git
+
+/// Seconds a local git command may take.
+pub const DEFAULT_TIMEOUT: u64 = 30
+/// Seconds a command that talks to a remote may take.
+pub const NETWORK_TIMEOUT: u64 = 300
+
+const MAX_STDOUT_BYTES: u64 = 67108864
+const MAX_STDERR_BYTES: u64 = 4194304
+const MAX_PROGRESS_LINE_BYTES: u64 = 65536
+const MAX_COMMAND_LOGS: u64 = 200
+const MAX_LOG_STDERR_CHARS: u64 = 2000
+const MAX_LOG_STDOUT_CHARS: u64 = 400
+const SECOND_NS: u64 = 1000000000
+/// How long a read waits before checking whether git has exited while something it started (such as
+/// a credential daemon) still holds the pipe.
+const READ_SLICE_NS: u64 = 250000000
+
+/// One lane's record of the commands it ran; the window drains it into the command log.
+pub struct Session {
+    pub logs: Vec<GitCommandLog> = []
+}
+
+/// The commands recorded since the last call, oldest first.
+pub fn Session.take_logs(mut g: Session) -> Vec<GitCommandLog> { std.mem.replace(mut g.logs, []) }
+
+/// What one git command printed and how it ended; `exit_code` is -1 when a signal ended it.
+pub struct GitOutput {
+    pub stdout: Vec<u8> = []
+    pub stderr: str = ""
+    pub exit_code: i32 = 0
+}
+
+/// Stdout as text, with anything that isn't UTF-8 replaced.
+pub fn GitOutput.text(o: GitOutput) -> str { std.text.from_utf8_lossy(o.stdout) }
+
+/// Runs git in `repo` and fails unless it exits with zero.
+pub fn run_git(mut g: Session, repo: str, args: Vec<str>, timeout_secs: u64) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_allow_fail(mut g, repo, args, timeout_secs)?
+    if output.exit_code != 0 { fail classify_failure(args, output) }
+    output
+}
+
+/// Runs git in `repo` and returns its output whatever the exit code.
+pub fn run_git_allow_fail(mut g: Session, repo: str, args: Vec<str>, timeout_secs: u64) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let run = capture(repo, args, timeout_secs, MAX_STDOUT_BYTES)?
+    g.record(repo, args, run.output, run.elapsed_ms)
+    let Captured { output, .. } = move run
+    output
+}
+
+/// A capped run: `truncated` when git printed more than was asked for and was stopped.
+pub struct BoundedOutput {
+    pub output: GitOutput
+    pub truncated: bool
+}
+
+/// Like `run_git_allow_fail`, stopping git once it has printed `max_stdout` bytes.
+pub fn run_git_bounded(mut g: Session, repo: str, args: Vec<str>, timeout_secs: u64, max_stdout: u64) -> BoundedOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let run = capture(repo, args, timeout_secs, max_stdout)?
+    if !run.truncated { g.record(repo, args, run.output, run.elapsed_ms) }
+    let Captured { output, truncated, .. } = move run
+    BoundedOutput { output, truncated }
+}
+
+struct Captured {
+    output: GitOutput
+    truncated: bool
+    elapsed_ms: u64
+}
+
+fn capture(repo: str, args: Vec<str>, timeout_secs: u64, max_stdout: u64) -> Captured needs { std.sys.Process, std.sys.Env } fails { Error } {
+    let cmd = git_command(.Some(repo.clone()), args, [], timeout_secs)
+    let out = std.sys.run_bytes(cmd, max_stdout) catch { e => fail run_error(e, args, timeout_secs) }
+    if out.timed_out { fail .Timeout { cmd: command_label(args), secs: timeout_secs } }
+    if out.spawn is .Some(e) { fail .Io(io_text(e)) }
+    Captured {
+        output: GitOutput {
+            exit_code: if out.truncated { 0 } else { exit_code(out.status) }
+            stderr: std.text.from_utf8_lossy(out.stderr)
+            stdout: out.stdout.clone()
+        }
+        truncated: out.truncated
+        elapsed_ms: out.elapsed_ms
+    }
+}
+
+/// Runs git with `stdin` piped in and `env` (`KEY=VALUE`) added, whatever the exit code.
+pub fn run_git_stdin_allow_fail(mut g: Session, repo: str, args: Vec<str>, stdin: Option<Vec<u8>>, env: Vec<str>, timeout_secs: u64) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let started = std.sys.Clock.now()
+    let output = stream(.Some(repo.clone()), args, stdin, env, timeout_secs) { _ => {} }?
+    g.record(repo, args, output, elapsed_ms(started))
+    output
+}
+
+/// Like `run_git_stdin_allow_fail`, failing unless git exits with zero.
+pub fn run_git_stdin(mut g: Session, repo: str, args: Vec<str>, stdin: Option<Vec<u8>>, env: Vec<str>, timeout_secs: u64) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git_stdin_allow_fail(mut g, repo, args, stdin, env, timeout_secs)?
+    if output.exit_code != 0 { fail .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) } }
+    output
+}
+
+/// Runs a network command, reporting each progress line git prints as it arrives.
+pub fn run_git_with_progress(mut g: Session, repo: Option<str>, args: Vec<str>, env: Vec<str>, timeout_secs: u64, on_progress: |GitProgress| -> ()) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let started = std.sys.Clock.now()
+    let output = stream(repo, args, .None, env, timeout_secs) { line =>
+        if parse_git_progress_line(line) is .Some(p) { on_progress(p) }
+    }?
+    let place = if repo is .Some(path) { path.clone() } else { "" }
+    g.record(place, args, output, elapsed_ms(started))
+    if output.exit_code != 0 { fail classify_failure(args, output) }
+    output
+}
+
+/// Runs git with pipes the caller watches, passing each finished stderr line to `on_line`.
+fn stream(repo: Option<str>, args: Vec<str>, stdin: Option<Vec<u8>>, env: Vec<str>, timeout_secs: u64, on_line: |str| -> ()) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let options = std.sys.SpawnOptions { stdin: if stdin is .Some(_) { .Pipe } else { .Null }, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(git_command(repo, args, env, timeout_secs), options) catch { e => fail run_error(e, args, timeout_secs) }
+    let output = try pump(mut child, stdin, timeout_secs * SECOND_NS, { line => on_line(line) })
+    match move output {
+        .Ok(done) => {
+            // Already reaped, so this only closes the pipes and leaves any helper git started alone.
+            let _ = std.sys.IoChild.wait(move child) catch { e => fail run_error(e, args, timeout_secs) }
+            done
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail run_error(e, args, timeout_secs)
+        }
+    }
+}
+
+fn pump(mut child: std.sys.IoChild, stdin: Option<Vec<u8>>, timeout_ns: u64, on_line: |str| -> ()) -> GitOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    if stdin is .Some(bytes) {
+        // Git may exit before reading everything; its exit code is the real answer.
+        try { child.write_all(bytes)? } catch { std.sys.IoError { kind, path } => if kind != .BrokenPipe { fail std.sys.IoError { kind, path: path.clone() } } }
+    }
+    child.close_stdin()
+    let lines = LineReader {}
+    let chunk = std.bytes.Bytes.new()
+    let stdout: Vec<u8> = []
+    let exited: Option<std.sys.Exit> = .None
+    let reading_stderr = true
+    loop {
+        chunk.clear()
+        let read = try { if reading_stderr { child.read_stderr_within(mut chunk, READ_SLICE_NS)? } else { child.read_stdout_within(mut chunk, READ_SLICE_NS)? } }
+        match read {
+            .Ok(0) => {
+                if !reading_stderr { break }
+                reading_stderr = false
+            }
+            .Ok(_) => {
+                if reading_stderr {
+                    lines.feed(chunk.view_of(), { line => on_line(line) })
+                } else if stdout.len() < MAX_STDOUT_BYTES {
+                    stdout.push_bytes(chunk.view_of())
+                }
+            }
+            .Err(e) => {
+                if e.kind != .TimedOut || std.sys.Clock.now() - started >= timeout_ns { fail e.clone() }
+                // Exited, yet the pipe is still open: a process git left behind holds it.
+                if exited is .Some(_) {
+                    if !reading_stderr { break }
+                    reading_stderr = false
+                }
+            }
+        }
+        if exited is .None { exited = child.try_wait()? }
+    }
+    lines.finish({ line => on_line(line) })
+    while exited is .None {
+        if std.sys.Clock.now() - started >= timeout_ns { fail std.sys.IoError { kind: .TimedOut, path: "git" } }
+        exited = child.wait_within(READ_SLICE_NS)?
+    }
+    let status: std.sys.Exit = if exited is .Some(x) { x } else { .Unknown }
+    GitOutput { stdout, stderr: move lines.text, exit_code: exit_code(status) }
+}
+
+/// Collects stderr, handing over each line as git ends it with a newline or carriage return.
+struct LineReader {
+    text: str = ""
+    line: Vec<u8> = []
+    overflowed: bool = false
+}
+
+fn LineReader.feed(mut r: LineReader, bytes: [u8], on_line: |str| -> ()) {
+    for b in bytes {
+        if b == '\r' || b == '\n' {
+            r.finish({ line => on_line(line) })
+        } else if r.line.len() < MAX_PROGRESS_LINE_BYTES {
+            r.line.push(b)
+        } else {
+            r.overflowed = true
+        }
+    }
+}
+
+/// Ends the line being read. A line too long to be progress or a message is dropped.
+fn LineReader.finish(mut r: LineReader, on_line: |str| -> ()) {
+    let line = std.text.from_utf8_lossy(r.line).trim_end()
+    r.line.clear()
+    let overflowed = r.overflowed
+    r.overflowed = false
+    if overflowed || line.is_empty() { return }
+    on_line(line)
+    if r.text.len() + line.len() < MAX_STDERR_BYTES {
+        r.text.push(line)
+        r.text.push("\n")
+    }
+}
+
+/// Reads one stderr line such as `Receiving objects:  45% (12/27)`. Counts with no percentage give
+/// progress with no fraction; anything else is `.None`.
+pub fn parse_git_progress_line(text: str) -> Option<GitProgress> {
+    let trimmed = text.trim()
+    let line = (trimmed.strip_prefix("remote: ") ?? trimmed).trim()
+    let colon = line.find(":") catch { std.NotFound { .. } => return .None }
+    let title = line[0..colon].trim()
+    let detail = line[colon + 1..line.len()].trim()
+    if title.is_empty() || detail.is_empty() { return .None }
+    if parse_percentage(detail) is .Some(fraction) {
+        return .Some(GitProgress { title, description: trimmed, fraction: .Some(fraction) })
+    }
+    if !std.text.is_ascii_digit(detail.byte(0)) { return .None }
+    .Some(GitProgress { title: line, description: trimmed, fraction: .None })
+}
+
+fn parse_percentage(detail: str) -> Option<f32> {
+    let percent = detail.find("%") catch { std.NotFound { .. } => return .None }
+    let before = detail[0..percent].trim_end()
+    let start = before.rskip_bytes(before.len()) { b => std.text.is_ascii_digit(b) || b == '.' }
+    if start == before.len() || (start > 0 && before.byte(start - 1) == '-') { return .None }
+    let value = std.num.parse_f32(before[start..before.len()]) catch { std.Malformed { .. } => return .None }
+    if value < 0.0 || value > 100.0 { return .None }
+    .Some(value / 100.0)
+}
+
+fn git_command(repo: Option<str>, args: Vec<str>, env: Vec<str>, timeout_secs: u64) -> std.sys.Command needs { std.sys.Env } {
+    let full: Vec<str> = ["-c", "core.quotepath=false"]
+    for arg in args { full.push(arg.clone()) }
+    let settings: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    for entry in env { settings.push(entry.clone()) }
+    std.sys.Command {
+        args: full
+        cwd: if repo is .Some(path) { path.clone() } else { "" }
+        env: .Some(child_env(settings))
+        timeout_ns: timeout_secs * SECOND_NS
+        ..std.sys.command("git")
+    }
+}
+
+/// This process's environment with `settings` (`KEY=VALUE`) replacing or added to it.
+pub fn child_env(settings: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(entry.key) catch { std.Malformed { .. } => continue }
+        let value = std.text.from_utf8_slice(entry.value) catch { std.Malformed { .. } => continue }
+        if settings.find_index({ s => s.starts_with("$key=") }) is .Some(_) { continue }
+        out.push("$key=$value")
+    }
+    for setting in settings { out.push(setting.clone()) }
+    out
+}
+
+fn run_error(e: std.sys.IoError, args: Vec<str>, timeout_secs: u64) -> Error {
+    if e.kind == .TimedOut { .Timeout { cmd: command_label(args), secs: timeout_secs } } else { .Io(io_text(e)) }
+}
+
+/// A file or process failure in words.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let why = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a folder"
+        .IsDir => "is a folder"
+        .NotEmpty => "folder is not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "the program closed its input"
+        .Invalid | .UnexpectedEof | .WouldBlock => "could not be read or written"
+        .Other { code } => "system error $code"
+    }
+    if e.path.is_empty() { why } else { "$why: ${e.path}" }
+}
+
+fn exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { .. } | .Unknown => -1
+    }
+}
+
+fn elapsed_ms(started: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - started) / 1000000 }
+
+/// The error a failed git command stands for: a login problem, a push that needs a pull first, or
+/// the command's own message.
+pub fn classify_failure(args: Vec<str>, output: GitOutput) -> Error {
+    let lower = std.text.ascii_lower_str(output.stderr)
+    if lower.contains("authentication failed") || lower.contains("could not read username") {
+        return .AuthRequired { host: auth_host(output.stderr) }
+    }
+    if !args.is_empty() && args[0] == "push" {
+        for sign in ["non-fast-forward", "fetch first", "rejected", "stale info"] {
+            if lower.contains(sign) { return .PushRejectedNeedsPull { stderr: redact_text(output.stderr) } }
+        }
+    }
+    .CommandFailed { code: output.exit_code, stderr: redact_text(output.stderr) }
+}
+
+fn Session.record(mut g: Session, repo: str, args: Vec<str>, output: GitOutput, duration_ms: u64) needs { std.sys.Clock } {
+    if output.exit_code == 0 && !args.is_empty() {
+        if args[0] == "rev-parse" || (args[0] == "config" && args.contains("--get")) { return }
+    }
+    // Cut the preview at a word end, so a secret split by the cut is still recognised.
+    let end = std.num.min(output.stdout.len(), MAX_LOG_STDOUT_CHARS * 4)
+    let limit = std.num.min(output.stdout.len(), end + 1024)
+    while end < limit && !ends_word(output.stdout[end]) { end += 1 }
+    let preview = std.text.from_utf8_lossy(output.stdout[0..end])
+    g.push_log(GitCommandLog {
+        command: command_label(args)
+        repo_name: std.path.file_name(repo) ?? ""
+        exit_code: output.exit_code
+        duration_ms
+        stderr: take_chars(redact_text(output.stderr), MAX_LOG_STDERR_CHARS)
+        stdout_preview: take_chars(redact_text(preview), MAX_LOG_STDOUT_CHARS)
+        timestamp_epoch: now_epoch()
+    })
+}
+
+/// Adds a command another tool ran (such as the Origin CLI) to the log.
+pub fn Session.record_external(mut g: Session, repo_name: str, command: str, exit_code: i32, duration_ms: u64, stdout: str, stderr: str) needs { std.sys.Clock } {
+    g.push_log(GitCommandLog {
+        command: redact_text(command)
+        repo_name: repo_name.clone()
+        exit_code
+        duration_ms
+        stderr: take_chars(redact_text(stderr), MAX_LOG_STDERR_CHARS)
+        stdout_preview: take_chars(redact_text(stdout), MAX_LOG_STDOUT_CHARS)
+        timestamp_epoch: now_epoch()
+    })
+}
+
+fn Session.push_log(mut g: Session, move entry: GitCommandLog) {
+    if g.logs.len() >= MAX_COMMAND_LOGS { let _ = try g.logs.remove(0) }
+    g.logs.push(move entry)
+}
+
+/// Wall-clock seconds since 1970.
+pub fn now_epoch() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
+
+fn ends_word(b: u8) -> bool { std.text.is_ascii_space(b) || b == '\'' || b == '"' || b == 0 }
+
+fn take_chars(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let at: u64 = 0
+    for _ in 0..limit {
+        if at >= text.len() { break }
+        at = text.next_grapheme(at)
+    }
+    text[0..at].clone()
+}
+
+/// The value of git config `key` in `repo`, or in the user's global config without one.
+pub fn get_config(mut g: Session, repo: Option<str>, key: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let args = config_args(repo, ["--get", "--", key.clone()])
+    let .Ok(output) = try run_git_allow_fail(mut g, config_dir(repo), args, DEFAULT_TIMEOUT) else { return .None }
+    if output.exit_code != 0 { return .None }
+    .Some(output.text().trim())
+}
+
+pub fn set_config(mut g: Session, repo: Option<str>, key: str, value: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let _ = run_git(mut g, config_dir(repo), config_args(repo, ["--", key.clone(), value.clone()]), DEFAULT_TIMEOUT)?
+}
+
+/// Removes every value of `key`; a key that isn't set is no error.
+pub fn unset_config(mut g: Session, repo: Option<str>, key: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let args = config_args(repo, ["--unset-all", "--", key.clone()])
+    let output = run_git_allow_fail(mut g, config_dir(repo), args, DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 && output.exit_code != 5 { fail classify_failure(args, output) }
+}
+
+fn config_args(repo: Option<str>, rest: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["config"]
+    if repo is .None { args.push("--global") }
+    for arg in rest { args.push(arg.clone()) }
+    args
+}
+
+fn config_dir(repo: Option<str>) -> str { if repo is .Some(path) { path.clone() } else { "." } }
+
+/// The `.git` folder a working tree uses; a linked worktree has its own.
+pub fn resolve_git_dir(mut g: Session, repo: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Error } {
+    let output = run_git(mut g, repo, ["rev-parse", "--git-dir"], DEFAULT_TIMEOUT)?
+    let path = git_path(output, repo)?
+    if path.starts_with("/") { path } else { std.path.join(repo, path) }
+}
+
+/// The top folder of the repository that holds `path`.
+pub fn resolve_toplevel(mut g: Session, path: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail .MissingRepository(path.clone()) }
+    let output = run_git_allow_fail(mut g, path, ["rev-parse", "--show-toplevel"], DEFAULT_TIMEOUT)?
+    if output.exit_code != 0 { fail .NotARepository(path.clone()) }
+    git_path(output, path)?
+}
+
+/// The one path git printed, without its line ending.
+fn git_path(output: GitOutput, repo: str) -> str fails { Error } {
+    let text = std.text.from_utf8_slice(output.stdout) catch { std.Malformed { .. } => fail .InvalidInput("git returned a non-UTF-8 path") }
+    let line = text.strip_suffix("\n") ?? text
+    if line.is_empty() { fail .NotARepository(repo.clone()) }
+    line
+}

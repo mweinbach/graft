@@ -1,0 +1,55 @@
+namespace graft.diff_view
+
+priv fn spans(found: Vec<graft.git.Span>) -> str {
+    let out: Vec<str> = []
+    for f in found { out.push("${f.start}-${f.end}") }
+    std.text.join(out, " ")
+}
+
+test "tabs stop every four columns and wide characters take two" {
+    assert columns_of("\tab") == 6 && columns_of("ab\tc") == 5
+    assert columns_of("日本x") == 5
+    assert column_at("ab\tc", 3) == 4
+    assert columns_of("") == 0
+}
+
+test "a place in a line is the nearest character edge" {
+    assert byte_at("abc", -3.0) == 0
+    assert byte_at("abc", 0.4) == 0 && byte_at("abc", 0.6) == 1
+    assert byte_at("a\tb", 1.5) == 1 && byte_at("a\tb", 3.0) == 2
+    assert byte_at("日本", 1.6) == 3
+    assert byte_at("abc", 50.0) == 3
+}
+
+test "searching ignores case and finds matches that do not overlap" {
+    assert spans(find_all("Foo foo FOOfoo", "foo")) == "0-3 4-7 8-11 11-14"
+    assert spans(find_all("aaaa", "aa")) == "0-2 2-4"
+    assert spans(find_all("abc", "")) == "" && spans(find_all("ab", "abc")) == ""
+    assert spans(find_all("Été, été", "é")) == "0-2 3-5 7-9 10-12"
+}
+
+test "languages follow the file name" {
+    assert language_of("src/main.rs") == "rs" && language_of("a/B.PY") == "py"
+    assert language_of("x/Makefile") == "sh"
+    assert language_of("README.md") == "" && language_of("notes.txt") == "" && language_of("LICENSE") == "" && language_of(".gitignore") == ""
+    assert language_of("a.zig") == "generic"
+}
+
+test "sizes read like a file manager's" {
+    assert format_bytes(0) == "0 B" && format_bytes(1023) == "1023 B"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(3 * 1024 * 1024) == "3.0 MB"
+}
+
+test "a picture difference is grey where pixels changed" {
+    let old = image.Image { w: 2, h: 1, pixels: [10, 20, 30, 255, 0, 0, 0, 255] }
+    let new = image.Image { w: 2, h: 1, pixels: [10, 20, 30, 255, 0, 200, 50, 255] }
+    let .Some(d) = difference(old, new) else { assert false; return }
+    assert d.w == 2 && d.h == 1
+    assert d.pixels == [0, 0, 0, 255, 200, 200, 200, 255]
+}
+
+test "pictures that cannot be read are left out" {
+    assert decode(.None).is_none()
+    assert decode(.Some(graft.git.ImageBlob { bytes: [1, 2, 3] })).is_none()
+}

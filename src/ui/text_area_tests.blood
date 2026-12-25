@@ -1,0 +1,42 @@
+namespace graft.kit
+
+fn ten(_s: view str) -> f32 { 10.0 }
+
+fn wrapped(s: str, w: f32) -> str {
+    let out: Vec<str> = []
+    let lines = wrap(s, w) { x => ten(x) }
+    for l in lines { out.push(s[l.start..l.end].clone()) }
+    std.text.join(out, "|")
+}
+
+test "wrapping breaks after spaces, inside long words and at newlines" {
+    assert(wrapped("one two three", 80.0) == "one two |three")
+    assert(wrapped("abcdefghij", 40.0) == "abcd|efgh|ij")
+    assert(wrapped("a\n\nb", 40.0) == "a||b")
+    assert(wrapped("", 40.0) == "")
+}
+
+test "typing groups into one undo step, and a newline starts another" {
+    let a = TextArea {}
+    a.apply(.Type { text: "h", ns: 1 })
+    a.apply(.Type { text: "i", ns: 2 })
+    a.apply(.Type { text: "\n", ns: 3 })
+    a.apply(.Type { text: "x", ns: 4 })
+    assert(a.text == "hi\nx" && a.caret == 4)
+    a.apply(.Undo)
+    a.apply(.Undo)
+    assert(a.text == "")
+    a.apply(.Redo)
+    assert(a.text.starts_with("hi"))
+}
+
+test "selection is replaced, cut and moved over by whole lines" {
+    let a = TextArea.of("one\ntwo")
+    a.apply(.Move { unit: .Line, right: false, extend: true })
+    assert(a.selected() == "two")
+    a.apply(.Paste("2\r\n3"))
+    assert(a.text == "one\n2\n3")
+    a.apply(.SelectAll)
+    a.apply(.Cut)
+    assert(a.text.is_empty())
+}

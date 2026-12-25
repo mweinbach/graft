@@ -1,0 +1,140 @@
+/// The dialogs that report on something: conflicts, pull request checks, keyboard shortcuts and About.
+namespace graft.dialogs.info
+
+pub enum Msg {
+    ScrollConflicts(f32)
+    PreviewConflict(str)
+    AbortOperation
+    ContinueOperation
+    ScrollChecks { pr: u64, y: f32 }
+    RefreshChecks { pr: u64 }
+    /// Run every check of a pull request again, or only those that failed.
+    RerunChecks { pr: u64, failed_only: bool }
+    /// Run one Origin check again, by its Origin id.
+    RerunCheck(str)
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    pub conflicts_scroll: f32 = 0.0
+    /// Applies while the checks of `checks_pr` are shown.
+    pub checks_scroll: f32 = 0.0
+    pub checks_pr: u64 = 0
+}
+
+const VERSION: str = "0.1.0"
+const BRAND: u32 = 0xfc533a
+
+struct Shortcut { label: str, keys: str }
+
+const SHORTCUTS: [Shortcut; 34] = [
+    Shortcut { label: "Command palette", keys: "⌘K" }
+    Shortcut { label: "Changes tab", keys: "⌘1" }
+    Shortcut { label: "History tab", keys: "⌘2" }
+    Shortcut { label: "Repositories", keys: "⌘T" }
+    Shortcut { label: "Branches", keys: "⌘B" }
+    Shortcut { label: "Worktrees", keys: "⌘⇧W" }
+    Shortcut { label: "New branch", keys: "⌘⇧N" }
+    Shortcut { label: "New repository", keys: "⌘N" }
+    Shortcut { label: "Clone repository", keys: "⌘⇧O" }
+    Shortcut { label: "Add local repository", keys: "⌘O" }
+    Shortcut { label: "Create pull request", keys: "⌘R" }
+    Shortcut { label: "Fetch origin", keys: "⌘⇧F" }
+    Shortcut { label: "Refresh repository", keys: "⌘⇧R" }
+    Shortcut { label: "Pull origin", keys: "⌘⇧P" }
+    Shortcut { label: "Push origin", keys: "⌘P" }
+    Shortcut { label: "Filter changes", keys: "⌘F" }
+    Shortcut { label: "Find in diff", keys: "/" }
+    Shortcut { label: "Toggle split diff", keys: "⌘\\" }
+    Shortcut { label: "Toggle all branches", keys: "⌘⇧B" }
+    Shortcut { label: "Next / Previous hunk", keys: "] / [" }
+    Shortcut { label: "Next / Previous item", keys: "↓ / ↑" }
+    Shortcut { label: "Merge branch", keys: "⌘⇧M" }
+    Shortcut { label: "Stash all changes", keys: "⌘⇧S" }
+    Shortcut { label: "Reflog / Recovery", keys: "⌘L" }
+    Shortcut { label: "Git command log", keys: "⌘⇧L" }
+    Shortcut { label: "Open in editor", keys: "⌘⇧A" }
+    Shortcut { label: "View on GitHub", keys: "⌘⇧G" }
+    Shortcut { label: "Preferences", keys: "⌘," }
+    Shortcut { label: "Keyboard shortcuts", keys: "⌘/" }
+    Shortcut { label: "Undo last commit", keys: "⌘Z" }
+    Shortcut { label: "Commit changes", keys: "⌘Enter" }
+    Shortcut { label: "Generate commit message", keys: "⌘⇧I" }
+    Shortcut { label: "Open in shell", keys: "⌃`" }
+    Shortcut { label: "Close dialog", keys: "Esc" }
+]
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    match s.dialog {
+        .MergeConflicts => conflicts(s, t, mut v)
+        .PrChecks { pr_number } => pr_checks(s, t, mut v, pr_number)
+        .KeyboardShortcuts => shortcuts(t, mut v)
+        .About => about(t, mut v)
+        _ => v.space()
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .ScrollConflicts(y) => s.info_dialogs_ui.conflicts_scroll = y
+        .PreviewConflict(path) => preview_conflict(mut s, move path)
+        .AbortOperation => abort_operation(mut s)
+        .ContinueOperation => continue_operation(mut s)
+        .ScrollChecks { pr, y } => {
+            s.info_dialogs_ui.checks_pr = pr
+            s.info_dialogs_ui.checks_scroll = y
+        }
+        .RefreshChecks { pr } => refresh_checks(mut s, pr)
+        .RerunChecks { pr, failed_only } => rerun_checks(mut s, pr, failed_only)
+        .RerunCheck(id) => rerun_origin_checks(mut s, [id])
+    }
+}
+
+/// Whether the selected repository is there and nothing else is running on it.
+fn can_mutate(s: graft.AppState) -> bool { s.has_present_repo() && s.progress is .None }
+
+fn close(mut v: ui.View<graft.Msg>, t: graft.theme.Theme) {
+    graft.kit.button(mut v, t, "done", "Close", .Secondary, true, .CloseDialog)
+}
+
+/// "1 file", "2 files".
+fn counted(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+fn shortcuts(t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let half = (SHORTCUTS.len() + 1) / 2
+    graft.shell.dialog(mut v, t, "Keyboard shortcuts", 560.0, { mut v =>
+        v.row("columns", ui.Box { h: .Hug, gap: 32.0 }) { mut v =>
+            shortcut_column(mut v, t, "left", 0, half)
+            shortcut_column(mut v, t, "right", half, SHORTCUTS.len())
+        }
+    }, { mut v => close(mut v, t) })
+}
+
+fn shortcut_column(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, from: u64, to: u64) {
+    v.col(key, ui.Box { h: .Hug }) { mut v =>
+        for i in from..to {
+            v.row_ix(i, ui.Box { h: graft.kit.pt(26.0), gap: 12.0, align: .Center }) { mut v =>
+                graft.kit.line(mut v, "label", SHORTCUTS[i].label, graft.theme.ui_font(), t.text)
+                graft.kit.kbd(mut v, t, "keys", SHORTCUTS[i].keys)
+            }
+        }
+    }
+}
+
+fn about(t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    graft.shell.modal(mut v, t, "About Graft", 480.0) { mut v =>
+        graft.shell.dialog_header(mut v, t, "About Graft")
+        v.col("body", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.all(28.0) }) { mut v =>
+            let tile = v.style(ui.Style { radius: 16.0, bg: .Some(t.box_alt_bg), border_w: 1.0, border: .Some(t.border_muted) })
+            v.row("mark", ui.Box { style: tile, w: graft.kit.pt(64.0), h: graft.kit.pt(64.0), align: .Center, justify: .Center }) { mut v =>
+                graft.kit.icon(mut v, "glyph", graft.icons.GIT_BRANCH, 30.0, ui.Color.from_rgb(BRAND, 1.0))
+            }
+            graft.kit.gap_h(mut v, "space", 0.0)
+            graft.kit.line_w(mut v, "name", "Graft", .Hug, graft.theme.lg(), t.text)
+            graft.kit.line_w(mut v, "version", "Version $VERSION", .Hug, graft.theme.sm(), t.text_muted)
+            graft.kit.line_w(mut v, "about", "Native, GPU-rendered Git client built in Blood.", .Hug, graft.theme.ui_font(), t.text_secondary)
+        }
+        graft.shell.dialog_footer(mut v, t) { mut v => close(mut v, t) }
+    }
+}

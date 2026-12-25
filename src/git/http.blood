@@ -1,0 +1,184 @@
+/// HTTP requests, sent by the system `curl`. The whole request, credentials included, goes to its
+/// stdin, so nothing secret shows in a process list or on disk.
+namespace graft.git
+
+const CURL: str = "/usr/bin/curl"
+const USER_AGENT: str = "graft/0.1"
+const MAX_BODY_BYTES: u64 = 10485760
+const MAX_REDIRECTS: u64 = 10
+const MILLISECOND_NS: u64 = 1000000
+
+pub struct HttpRequest {
+    pub url: str
+    /// `Name: value` lines.
+    pub headers: Vec<str> = []
+    /// JSON to POST; without it the request is a GET.
+    pub json: Option<str> = .None
+    pub timeout_ms: u64
+}
+
+pub fn HttpRequest.method(r: HttpRequest) -> str { if r.json is .Some(_) { "POST" } else { "GET" } }
+
+/// An answer from the server, whatever its status.
+pub struct HttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+pub fn HttpResponse.ok(r: HttpResponse) -> bool { r.status >= 200 && r.status < 300 }
+
+/// Why no answer came back.
+@derive(Eq)
+pub struct HttpError {
+    pub message: str
+}
+
+pub shareable service Http default Http.Live {
+    /// Sends `request`. A GET follows redirects, dropping the credentials when the host changes; a
+    /// POST never does.
+    fn send(request: HttpRequest) -> HttpResponse fails { HttpError };
+}
+
+pub layer Http.Live: Http needs { std.sys.Process, std.sys.Clock } {
+    fn send(request: HttpRequest) -> HttpResponse fails { HttpError } {
+        let config = curl_config(request)?
+        let cmd = std.sys.Command {
+            // `--disable` has to come first: it keeps the user's own ~/.curlrc out.
+            args: ["--disable", "--config", "-"]
+            timeout_ns: (request.timeout_ms + 2000) * MILLISECOND_NS
+            ..std.sys.command(CURL)
+        }
+        let output = run_tool(cmd, .Some(std.bytes.of_str(config))) catch { e => fail HttpError { message: io_text(e) } }
+        read_curl_output(output)?
+    }
+}
+
+/// The curl config file for `request`; see "CONFIG FILE" in curl's manual.
+fn curl_config(request: HttpRequest) -> str fails { HttpError } {
+    if strip_http_scheme(request.url) is .None || has_control(request.url) {
+        fail HttpError { message: "not an http or https address" }
+    }
+    let out = "silent\nshow-error\ngloboff\npath-as-is\nproto = \"=http,https\"\n"
+    out.push("max-filesize = $MAX_BODY_BYTES\n")
+    out.push("max-time = ${request.timeout_ms.to_f64() / 1000.0}\n")
+    push_setting(mut out, "write-out", "\n%{http_code}")
+    push_setting(mut out, "user-agent", USER_AGENT)
+    push_setting(mut out, "url", request.url)
+    for header in request.headers {
+        if has_control(header) { fail HttpError { message: "a request header holds a control character" } }
+        push_setting(mut out, "header", header)
+    }
+    if request.json is .Some(body) {
+        push_setting(mut out, "header", "Content-Type: application/json; charset=utf-8")
+        push_setting(mut out, "header", "Expect:")
+        push_setting(mut out, "data-raw", body)
+    } else {
+        out.push("location\nproto-redir = \"=http,https\"\nmax-redirs = $MAX_REDIRECTS\n")
+    }
+    out
+}
+
+fn push_setting(mut out: str, name: str, value: str) {
+    let quoted = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    out.push("$name = \"$quoted\"\n")
+}
+
+fn has_control(text: str) -> bool {
+    for i in 0..text.len() { if is_control(text.byte(i)) { return true } }
+    false
+}
+
+/// Splits what curl printed into the body and the status it wrote on a line after it.
+fn read_curl_output(output: ToolOutput) -> HttpResponse fails { HttpError } {
+    let size = output.stdout.len()
+    if output.exit_code != 0 || size < 4 { fail HttpError { message: curl_failure(output) } }
+    let status = std.num.parse_u64(std.text.from_utf8_lossy(output.stdout[size - 3..size])) ?? 0
+    if status == 0 { fail HttpError { message: curl_failure(output) } }
+    HttpResponse { status: status.to_u16(), body: std.text.from_utf8_lossy(output.stdout[0..size - 4]) }
+}
+
+/// curl's own words, without the `curl: (7) ` in front.
+fn curl_failure(output: ToolOutput) -> str {
+    let text = output.stderr.trim()
+    if text.starts_with("curl: (") && find_at(text, ") ", 0) is .Some(at) { text = text[at + 2..].clone() }
+    if text.is_empty() { "curl gave no answer (exit ${output.exit_code})" } else { text }
+}
+
+/// What a helper program printed and how it ended; `exit_code` is -1 when a signal ended it.
+pub struct ToolOutput {
+    pub stdout: Vec<u8> = []
+    pub stderr: str = ""
+    pub exit_code: i32 = 0
+}
+
+/// Runs `cmd` with `stdin` piped in, killing it when its time limit passes (`IoKind.TimedOut`).
+fn run_tool(cmd: std.sys.Command, stdin: Option<Vec<u8>>) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions { stdin: if stdin is .Some(_) { .Pipe } else { .Null }, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, options)?
+    let output = try collect(mut child, stdin, cmd.timeout_ns)
+    match move output {
+        .Ok(done) => {
+            // Already reaped, so this only closes the pipes and leaves anything it started alone.
+            let _ = std.sys.IoChild.wait(move child)?
+            done
+        }
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail e.clone()
+        }
+    }
+}
+
+fn collect(mut child: std.sys.IoChild, stdin: Option<Vec<u8>>, timeout_ns: u64) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    if stdin is .Some(bytes) {
+        // The program may exit before reading everything; its exit code is the real answer.
+        try { child.write_all(bytes)? } catch { std.sys.IoError { kind, path } => if kind != .BrokenPipe { fail std.sys.IoError { kind, path: path.clone() } } }
+    }
+    child.close_stdin()
+    let stderr: Vec<u8> = []
+    let stdout: Vec<u8> = []
+    let exited: Option<std.sys.Exit> = .None
+    let chunk = std.bytes.Bytes.new()
+    for reading_stderr in [true, false] {
+        loop {
+            chunk.clear()
+            let read = try { if reading_stderr { child.read_stderr_within(mut chunk, READ_SLICE_NS)? } else { child.read_stdout_within(mut chunk, READ_SLICE_NS)? } }
+            match read {
+                .Ok(0) => break
+                .Ok(_) => {
+                    if reading_stderr {
+                        if stderr.len() < MAX_STDERR_BYTES { stderr.push_bytes(chunk.view_of()) }
+                    } else if stdout.len() < MAX_STDOUT_BYTES {
+                        stdout.push_bytes(chunk.view_of())
+                    }
+                }
+                .Err(e) => {
+                    if e.kind != .TimedOut || std.sys.Clock.now() - started >= timeout_ns { fail e.clone() }
+                    // Exited, yet the pipe is still open: something it started holds it.
+                    if exited is .Some(_) { break }
+                }
+            }
+            if exited is .None { exited = child.try_wait()? }
+        }
+    }
+    while exited is .None { exited = child.wait_within(READ_SLICE_NS)? }
+    let status: std.sys.Exit = if exited is .Some(x) { x } else { .Unknown }
+    ToolOutput { stdout, stderr: std.text.from_utf8_lossy(stderr), exit_code: exit_code(status) }
+}
+
+/// The first executable called `name` in `PATH` or, failing that, among the full paths `others`.
+fn find_program(name: str, others: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !dir.starts_with("/") { continue }
+        let path = std.path.join(dir, name)
+        if is_program(path) { return .Some(path) }
+    }
+    for path in others { if is_program(path) { return .Some(path.clone()) } }
+    .None
+}
+
+fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File && stat.mode & 0o111 != 0
+}

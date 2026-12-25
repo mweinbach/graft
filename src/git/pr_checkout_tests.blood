@@ -1,0 +1,97 @@
+namespace graft.git
+
+/// A repository with `main` and `feat/x` pushed from it, cloned as `origin` of `r`.
+fn publish_branch(remote: TestRepo, r: TestRepo) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    remote.commit("a.txt", "1\n", "one")?
+    let _ = r.git(["remote", "add", "origin", remote.path.clone()])?
+    let _ = r.git(["fetch", "origin"])?
+    let _ = r.git(["reset", "--hard", "origin/main"])?
+    let _ = remote.git(["checkout", "-b", "feat/x"])?
+    remote.commit("b.txt", "2\n", "two")?
+    remote.git(["rev-parse", "HEAD"])?
+}
+
+test "a pull request from this repository tracks its branch" {
+    provide { std.sys.Host } {
+        let remote = TestRepo.open("pr-origin")?
+        defer TestRepo.close(move remote)
+        let r = TestRepo.open("pr-own")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let sha = publish_branch(remote, r)?
+        for _ in 0..2 {
+            checkout_pull_request(mut g, r.path, 7, "feat/x", sha, .Some("${remote.path}/"))?
+            assert r.git(["symbolic-ref", "--short", "HEAD"])? == "feat/x" && r.git(["rev-parse", "HEAD"])? == sha
+            assert r.git(["rev-parse", "--abbrev-ref", "@{upstream}"])? == "origin/feat/x"
+            let _ = r.git(["checkout", "main"])?
+        }
+        assert (try checkout_pull_request(mut g, r.path, 7, "--force", sha, .None)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a fork's pull request lands in its own branch and moves with it" {
+    provide { std.sys.Host } {
+        let fork = TestRepo.open("pr-fork")?
+        defer TestRepo.close(move fork)
+        let r = TestRepo.open("pr-from-fork")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let first = publish_branch(fork, r)?
+        let _ = r.git(["remote", "set-url", "origin", "https://github.example/acme/widget.git"])?
+        // Git reads this address from the local fork, so nothing leaves the machine.
+        let _ = r.git(["config", "url.${fork.path}.insteadOf", "https://github.example/ann/widget.git"])?
+        let url: Option<str> = .Some("https://github.example/ann/widget.git")
+        checkout_pull_request(mut g, r.path, 12, "feat/x", first, url)?
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "pr/12" && r.git(["rev-parse", "HEAD"])? == first
+
+        fork.commit("b.txt", "3\n", "three")?
+        let _ = fork.git(["commit", "--amend", "-m", "three again"])?
+        let second = fork.git(["rev-parse", "HEAD"])?
+        r.write("a.txt", "uncommitted\n")?
+        checkout_pull_request(mut g, r.path, 12, "feat/x", second, url)?
+        assert r.git(["rev-parse", "HEAD"])? == second && r.read("a.txt")? == "uncommitted\n"
+
+        // A change the new tip would overwrite stops the move.
+        fork.commit("a.txt", "theirs\n", "four")?
+        let third = fork.git(["rev-parse", "HEAD"])?
+        assert (try checkout_pull_request(mut g, r.path, 12, "feat/x", third, url)).is_err()
+        assert r.git(["rev-parse", "HEAD"])? == second && r.read("a.txt")? == "uncommitted\n"
+
+        let _ = r.git(["checkout", "--", "a.txt"])?
+        let _ = r.git(["checkout", "main"])?
+        checkout_pull_request(mut g, r.path, 12, "feat/x", third, url)?
+        assert r.git(["rev-parse", "HEAD"])? == third
+        assert (try checkout_pull_request(mut g, r.path, 13, "feat/x", first, .Some("ext::sh -c x"))) is .Err(.InvalidInput(_))
+    }
+}
+
+test "a deleted fork's pull request comes from the pull ref" {
+    provide { std.sys.Host } {
+        let remote = TestRepo.open("pr-pull")?
+        defer TestRepo.close(move remote)
+        let r = TestRepo.open("pr-deleted-fork")?
+        defer TestRepo.close(move r)
+        let g = Session {}
+        let sha = publish_branch(remote, r)?
+        let _ = remote.git(["update-ref", "refs/pull/9/head", sha.clone()])?
+        checkout_pull_request(mut g, r.path, 9, "feat/x", sha, .None)?
+        assert r.git(["symbolic-ref", "--short", "HEAD"])? == "pr/9" && r.git(["rev-parse", "HEAD"])? == sha
+    }
+}
+
+test "fork addresses that could run a command are refused" {
+    for good in ["https://github.com/a/b.git", "HTTP://host/a", "ssh://git@host/a", "git://host/a", "git@github.com:a/b.git"] { assert (try validate_fork_remote_url(" $good ")) is .Ok(url) && url == good }
+    for bad in ["", "  ", "--upload-pack=x", "ext::sh -c x", "file:///etc", "https://", "/local/path", "../up", "host:path", "git@-oProxy:x", "git@host::x", "a b@host:x", "git@host:", "https://a\nb", "@host:x"] {
+        assert (try validate_fork_remote_url(bad)) is .Err(.InvalidInput(_))
+    }
+}
+
+test "every way of writing a repository's address matches" {
+    let key = "github.com/acme/widget"
+    for url in ["https://github.com/Acme/Widget.git", "https://user:token@github.com:443/acme/widget/", "http://github.com:80/acme/widget", "ssh://git@github.com:22/acme/widget.git", "git@GitHub.com:acme/widget.git", "github.com:/acme/widget"] {
+        assert remote_key(url) == key
+    }
+    assert remote_key("https://github.com:8443/acme/widget") != key
+    assert remote_key("https://github.com/acme/widget2") != key
+    assert remote_key("/srv/Repo.git/") == "/srv/Repo"
+}

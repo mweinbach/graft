@@ -1,0 +1,733 @@
+namespace graft
+
+const DIFF_VIEW: str = "apps/desktop/src/diff_view.rs"
+
+/// Deliver `event` as the answer to request `seq` of the shown repository.
+priv fn deliver(mut s: AppState, seq: u64, move event: BgEvent) {
+    s.outbox.clear()
+    s.effects.clear()
+    s.toasts.clear()
+    s.apply_reply(BgReply { generation: s.repo_generation, seq, event: move event })
+}
+
+/// Deliver `event` as the answer to a request sent before another repository was opened.
+priv fn deliver_late(mut s: AppState, seq: u64, move event: BgEvent) {
+    s.outbox.clear()
+    s.toasts.clear()
+    s.apply_reply(BgReply { generation: s.repo_generation + 1, seq, event: move event })
+}
+
+/// What a refresh finds when nothing changed on disk.
+priv fn unchanged(s: AppState) -> BgEvent {
+    .RepoRefreshed {
+        repo_path: s.active_repo_path() ?? ""
+        status: s.status.clone()
+        branches: s.branches.clone()
+        worktrees: s.worktrees.clone()
+        commits: s.commits.clone()
+        tags: []
+        remotes: s.remotes.clone()
+        gitignore: "target/"
+        repo_user_name: "Repo Name"
+        repo_user_email: "repo@example.com"
+        last_fetched_epoch: .Some(77)
+    }
+}
+
+/// The same with another status.
+priv fn with_status(s: AppState, move status: graft.git.WorkingTreeStatus) -> BgEvent {
+    let probe = AppState { status: move status, commits: s.commits.clone(), worktrees: s.worktrees.clone(), store: s.store.clone() }
+    unchanged(probe)
+}
+
+priv fn diff_of(path: str) -> graft.git.FileDiffData { graft.git.FileDiffData { path: path.clone(), additions: 99 } }
+
+priv fn toasted(s: AppState, text: str, is_error: bool) -> bool {
+    s.toasts.len() == 1 && s.toasts[0].message == text && s.toasts[0].is_error == is_error
+}
+
+test "bootstrap takes the stored state and looks for missing accounts" {
+    let s = AppState { worker_up: true }
+    s.store.repositories = [graft.git.Repository { id: "early", path: "/early" }, graft.git.Repository { id: "both", path: "/old" }]
+    s.store.selected_repo_id = .Some("early")
+    let store = graft.git.PersistedStore { repositories: [graft.git.Repository { id: "both", path: "/both" }] }
+    store.prefs.sidebar_width = 9000
+    store.prefs.commit_files_width = 10
+    deliver(mut s, 1, .AppBootstrapped { store: move store, editors: [graft.git.ExternalEditor {}], shells: [graft.git.ExternalShell {}], warning: .Some("Store was reset") })
+    assert s.bootstrapped && s.editors.len() == 1 && s.shells.len() == 1 && toasted(s, "Store was reset", true)
+    assert s.store.repositories.len() == 2 && s.store.repositories[0].path == "/both" && s.store.repositories[1].id == "early"
+    assert s.store.selected_repo_id == .Some("early") && s.effects.len() == 1 && s.effects[0] is .SaveStore
+    assert s.sidebar_width == 520.0 && s.commit_files_width == 180.0
+    assert s.outbox[0].cmd is .DiscoverGitHubAccount
+    assert s.outbox[1].cmd is .DiscoverOriginAccount
+    assert s.outbox[2].cmd is .RefreshRepo { repo_path, .. } && repo_path == "/early"
+    assert s.outbox[3].cmd is .WatchRepo { .. }
+
+    deliver(mut s, 2, .AppBootstrapped { store: graft.git.PersistedStore {}, editors: [], shells: [], warning: .None })
+    assert s.store.repositories.len() == 2 && s.editors.is_empty() && s.effects.is_empty() && s.toasts.is_empty()
+}
+
+test "bootstrap with accounts asks for the selected repository's metadata" {
+    let full = live_state()
+    let s = AppState { worker_up: true }
+    deliver(mut s, 1, .AppBootstrapped { store: full.store.clone(), editors: [], shells: [], warning: .None })
+    assert s.effects.is_empty() && s.outbox.len() == 4
+    assert s.outbox[2].cmd is .FetchPullRequests { owner, repo, .. } && owner == "R44VC0RP" && repo == "graft"
+    assert s.outbox[3].cmd is .FetchAutocomplete { .. }
+}
+
+test "a refresh keeps line selections and loaded stash files" {
+    let s = live_state()
+    s.selected_change_paths.insert("gone.rs")
+    s.pending_refresh_seq = 5
+    s.history_loading = true
+    let status = s.status.clone()
+    for f in mut status.files { f.selection = .All }
+    status.stashes[0].files = []
+    status.stashes[0].files_loaded = false
+    status.stashes[0].index = 4
+    let revisions = (s.diff_revision, s.status_revision, s.history_revision)
+    let event = with_status(s, move status)
+    deliver(mut s, 5, move event)
+    assert s.pending_refresh_seq == 0 && !s.history_loading && !s.has_more_commits
+    assert s.status.files[0].selection == .Partial([2, 3, 4]) && s.status.files[4].selection.is_none()
+    assert s.status.stashes[0].files_loaded && s.status.stashes[0].files.len() == 1
+    assert s.diff_revision > revisions.0 && s.status_revision > revisions.1 && s.history_revision > revisions.2
+    assert s.commit_graph.len() == s.commits.len()
+    assert s.selected_change_paths.len() == 1 && s.active_change_path == .Some(DIFF_VIEW.clone())
+    assert s.outbox.len() == 1 && s.outbox[0].cmd is .LoadWorkingDiff { file, .. } && file.path == DIFF_VIEW && file.selection == .Partial([2, 3, 4])
+    assert s.repo_gitignore_cache == "target/" && s.repo_user_name_cache == "Repo Name" && s.repo_settings_loaded
+    assert s.store.repositories[0].last_fetched_epoch == .Some(77) && s.undo_commit is .Some(_)
+}
+
+test "a refresh caches what the repository list shows" {
+    let s = live_state()
+    let status = s.status.clone()
+    status.files.clear()
+    status.current_branch = .Some("main")
+    status.ahead_behind = graft.git.AheadBehind { ahead: 3, behind: 4 }
+    let event = with_status(s, move status)
+    deliver(mut s, 1, move event)
+    let r = s.store.repositories[0].clone()
+    assert !r.cached_dirty && r.cached_branch == "main" && r.cached_ahead == 3 && r.cached_behind == 4
+    assert s.active_change_path is .None && s.active_diff is .None && s.outbox.is_empty()
+}
+
+test "a refresh of another folder or generation changes nothing" {
+    let s = live_state()
+    let event = unchanged(s)
+    s.active_worktree_path = .Some("/workspace/graft-hotfix")
+    deliver(mut s, 1, move event)
+    assert s.repo_gitignore_cache.is_empty()
+    s.active_worktree_path = .None
+    let late = unchanged(s)
+    deliver_late(mut s, 1, move late)
+    assert s.repo_gitignore_cache.is_empty()
+}
+
+test "a refresh moves off a file and a commit that are gone" {
+    let s = live_state()
+    let status = s.status.clone()
+    let _ = status.files.remove(0)?
+    s.commits = s.commits.slice(1, 5)
+    s.undo_commit = .Some(graft.git.UndoCommitInfo { sha: "other" })
+    let event = with_status(s, move status)
+    deliver(mut s, 1, move event)
+    assert s.active_change_path == .Some("crates/git-core/src/diff.rs") && s.selected_change_paths.contains("crates/git-core/src/diff.rs")
+    assert s.selected_commit_shas.len() == 1 && s.selected_commit_shas[0] == s.commits[0].sha
+    assert s.commit_details is .None && s.commit_file_diff is .None && s.undo_commit is .None
+    assert s.outbox[0].cmd is .LoadWorkingDiff { .. }
+    assert s.outbox[1].cmd is .LoadCommitDetails { commits, .. } && commits.len() == 1
+}
+
+test "losing part of a commit selection reloads the rest" {
+    let s = live_state()
+    s.selected_commit_shas = [s.commits[1].sha.clone(), "gone"]
+    let event = unchanged(s)
+    deliver(mut s, 1, move event)
+    assert s.selected_commit_shas.len() == 1 && s.commit_details is .None
+    assert s.outbox[1].cmd is .LoadCommitDetails { commits, .. } && commits[0].sha == s.commits[1].sha
+}
+
+test "a refresh leaves search results alone" {
+    let s = live_state()
+    let event = unchanged(s)
+    s.history_search_active = .Some("x")
+    s.history_loading = true
+    s.commits.truncate(1)
+    deliver(mut s, 1, move event)
+    assert s.commits.len() == 1 && s.history_loading
+}
+
+test "a full page of commits means there may be more" {
+    let s = live_state()
+    s.commits = [graft.git.Commit { sha: "${i}" } for i in 0u64..100]
+    let event = unchanged(s)
+    deliver(mut s, 1, move event)
+    assert s.has_more_commits
+}
+
+test "requests still out keep their busy flags through a refresh" {
+    let s = live_state()
+    s.undo_in_flight = true
+    s.stash_in_flight = true
+    s.loading_more_commits = true
+    s.pending_undo_seq = 8
+    s.pending_stash_seq = 9
+    s.pending_more_commits_seq = 10
+    let event = unchanged(s)
+    deliver(mut s, 1, move event)
+    assert s.undo_in_flight && s.stash_in_flight && s.loading_more_commits
+    s.pending_undo_seq = 0
+    s.pending_stash_seq = 0
+    s.pending_more_commits_seq = 0
+    let again = unchanged(s)
+    deliver(mut s, 2, move again)
+    assert !s.undo_in_flight && !s.stash_in_flight && !s.loading_more_commits
+}
+
+test "a viewed stash closes when it is gone" {
+    let s = live_state()
+    s.viewing_stash = true
+    s.active_stash_file = .Some("apps/desktop/src/theme.rs")
+    let same = unchanged(s)
+    deliver(mut s, 1, move same)
+    assert s.viewing_stash && s.active_stash_file is .Some(_) && s.active_diff is .Some(_) && s.outbox.is_empty()
+
+    let shifted = s.status.clone()
+    let _ = shifted.stashes.remove(0)?
+    let event = with_status(s, move shifted)
+    deliver(mut s, 2, move event)
+    assert s.viewing_stash && s.active_stash_file is .None && s.active_diff is .None
+
+    s.active_stash_index = 6
+    s.active_diff = .Some(diff_of("x"))
+    let clamped = unchanged(s)
+    deliver(mut s, 3, move clamped)
+    assert s.active_stash_index == 0 && s.active_diff is .None
+
+    let none = s.status.clone()
+    none.stashes.clear()
+    let empty = with_status(s, move none)
+    deliver(mut s, 4, move empty)
+    assert !s.viewing_stash && s.active_change_path is .Some(_)
+}
+
+test "a removed worktree falls back to the repository" {
+    let s = live_state()
+    s.active_worktree_path = .Some("/workspace/gone")
+    let generation = s.repo_generation
+    let event = unchanged(s)
+    deliver(mut s, 1, move event)
+    assert s.active_worktree_path is .None && s.repo_generation == generation + 1 && s.commits.is_empty()
+    assert s.outbox[0].cmd is .RefreshRepo { repo_path, .. } && repo_path == GRAFT
+}
+
+test "the worktree list closes when there is nothing to choose" {
+    let s = live_state()
+    s.foldout = .Worktrees
+    let same = unchanged(s)
+    deliver(mut s, 1, move same)
+    assert s.foldout == .Worktrees
+    s.worktrees.truncate(1)
+    let event = unchanged(s)
+    deliver(mut s, 2, move event)
+    assert s.foldout == .None
+}
+
+test "repository settings fill in once, when the first refresh arrives" {
+    let s = live_state()
+    s.repo_settings_loaded = false
+    s.dialog = .RepositorySettings { tab: .GitConfig, draft_fork_behavior: .ContributeToParent }
+    let first = unchanged(s)
+    deliver(mut s, 1, move first)
+    assert s.modal_field_2.value == "Repo Name" && s.modal_field_3.value == "repo@example.com" && s.modal_textarea.text == "target/"
+    s.modal_field_2.set("typing")
+    let second = unchanged(s)
+    deliver(mut s, 2, move second)
+    assert s.modal_field_2.value == "typing"
+}
+
+test "the banner follows the operation in progress" {
+    let s = live_state()
+    let conflict = graft.git.ConflictFile { path: "a" }
+    let cases: Vec<(graft.git.RepoOperationState, Banner)> = [
+        (.Merging { source_branch: .None, conflicts: [conflict.clone(), conflict.clone()] }, .OperationInProgress { title: "Merge in progress", subtitle: "Resolve 2 conflicted files before committing the merge.", conflict_count: 2 }),
+        (.Rebasing { onto_branch: .None, current_step: 1, total_steps: 2, conflicts: [conflict.clone()] }, .OperationInProgress { title: "Rebase in progress", subtitle: "Resolve 1 conflicted file before continuing the rebase.", conflict_count: 1 }),
+        (.CherryPicking { commits_remaining: 1, conflicts: [] }, .OperationInProgress { title: "Cherry-pick in progress", subtitle: "No conflicted files.", conflict_count: 0 }),
+        (.Reverting { conflicts: [conflict.clone()] }, .OperationInProgress { title: "Revert in progress", subtitle: "Resolve 1 conflicted file before continuing the revert.", conflict_count: 1 }),
+        (.Bisecting, .None),
+    ]
+    for c in cases {
+        s.status.operation = c.0.clone()
+        let event = unchanged(s)
+        deliver(mut s, 1, move event)
+        assert s.banner == c.1
+    }
+    s.banner = .PushRejected { branch: "feat/virtual-diff-gutter" }
+    let same = unchanged(s)
+    deliver(mut s, 1, move same)
+    assert s.banner is .PushRejected { .. }
+    s.banner = .PushRejected { branch: "main" }
+    let other = unchanged(s)
+    deliver(mut s, 1, move other)
+    assert s.banner == .None
+    s.banner = .Error { message: "x" }
+    let kept = unchanged(s)
+    deliver(mut s, 1, move kept)
+    assert s.banner is .Error { .. }
+}
+
+test "diffs land only where they are still shown" {
+    let s = live_state()
+    let revision = s.diff_revision
+    deliver(mut s, 1, .WorkingDiffLoaded { path: "other.rs", diff: diff_of("other.rs") })
+    assert s.diff_revision == revision
+    deliver(mut s, 1, .WorkingDiffLoaded { path: DIFF_VIEW, diff: diff_of(DIFF_VIEW) })
+    assert s.active_diff is .Some(d) && d.additions == 99 && s.diff_revision == revision + 1
+    deliver(mut s, 1, .StashFileDiffLoaded { path: DIFF_VIEW, diff: diff_of("stash") })
+    assert s.active_diff is .Some(d) && d.path == DIFF_VIEW
+    s.viewing_stash = true
+    s.active_stash_file = .Some("theme.rs")
+    deliver(mut s, 1, .WorkingDiffLoaded { path: DIFF_VIEW, diff: diff_of("late") })
+    assert s.active_diff is .Some(d) && d.path == DIFF_VIEW
+    deliver(mut s, 1, .StashFileDiffLoaded { path: "theme.rs", diff: diff_of("theme.rs") })
+    assert s.active_diff is .Some(d) && d.path == "theme.rs"
+    deliver(mut s, 1, .CommitFileDiffLoaded { path: "other.rs", diff: diff_of("other.rs") })
+    assert s.commit_file_diff is .Some(d) && d.additions != 99
+    deliver(mut s, 1, .CommitFileDiffLoaded { path: DIFF_VIEW, diff: diff_of(DIFF_VIEW) })
+    assert s.commit_file_diff is .Some(d) && d.additions == 99
+}
+
+test "answers to older requests are dropped" {
+    let s = live_state()
+    s.dialog = .FileHistory { path: "a" }
+    s.compare_mode = true
+    s.history_search_active = .Some("x")
+    s.generating_commit_message = true
+    s.pending_working_diff_seq = 5
+    s.pending_commit_diff_seq = 5
+    s.pending_stash_diff_seq = 5
+    s.pending_conflict_preview_seq = 5
+    s.pending_search_seq = 5
+    s.pending_more_commits_seq = 5
+    s.pending_compare_seq = 5
+    s.pending_merge_preview_seq = 5
+    s.pending_commit_details_seq = 5
+    s.pending_commit_msg_seq = 5
+    s.pending_stash_files_seq = 5
+    s.pending_reflog_seq = 5
+    s.pending_file_history_seq = 5
+    s.pending_remotes_seq = 5
+    deliver(mut s, 4, .WorkingDiffLoaded { path: DIFF_VIEW, diff: diff_of(DIFF_VIEW) })
+    deliver(mut s, 4, .CommitFileDiffLoaded { path: DIFF_VIEW, diff: diff_of(DIFF_VIEW) })
+    deliver(mut s, 4, .ConflictPreviewLoaded { path: "a", preview: "x" })
+    deliver(mut s, 4, .SearchCommitsLoaded { commits: [] })
+    deliver(mut s, 4, .MoreCommitsLoaded { commits: [], has_more: true })
+    deliver(mut s, 4, .BranchCompareLoaded { compare: graft.git.BranchCompare {} })
+    deliver(mut s, 4, .MergePreviewLoaded { preview: graft.git.MergeTreePreview {} })
+    deliver(mut s, 4, .CommitDetailsLoaded { details: graft.git.CommitDetails { commits: [s.commits[0].clone()] } })
+    deliver(mut s, 4, .CommitMessageGenerated(graft.git.GeneratedCommitMessage { summary: "late" }))
+    deliver(mut s, 4, .CommitMessageFailed("late"))
+    deliver(mut s, 4, .StashFilesLoaded { stash_ref: "stash@{0}", files: [] })
+    deliver(mut s, 4, .ReflogLoaded([]))
+    deliver(mut s, 4, .FileHistoryLoaded { path: "a", commits: [graft.git.Commit {}] })
+    deliver(mut s, 4, .RemotesLoaded([]))
+    assert s.active_diff is .Some(d) && d.additions != 99
+    assert s.commit_file_diff is .Some(d) && d.additions != 99
+    assert s.conflict_preview_text.is_empty() && s.commits.len() == 5 && !s.has_more_commits && s.compare_data is .None && s.merge_preview is .None
+    assert s.commit_details is .Some(d) && !d.files.is_empty()
+    assert s.generating_commit_message && s.commit_error is .None && s.toasts.is_empty()
+    assert s.status.stashes[0].files.len() == 1 && s.reflog_entries.len() == 3 && s.file_history_commits.is_empty() && s.remotes.len() == 1
+    s.viewing_stash = true
+    s.active_stash_file = .Some("t")
+    deliver(mut s, 4, .StashFileDiffLoaded { path: "t", diff: diff_of("t") })
+    assert s.active_diff is .Some(d) && d.path != "t"
+    // Untagged answers and answers to the newest request do land.
+    deliver(mut s, 0, .StashFileDiffLoaded { path: "t", diff: diff_of("t") })
+    assert s.active_diff is .Some(d) && d.path == "t"
+    deliver(mut s, 5, .MergePreviewLoaded { preview: graft.git.MergeTreePreview { commits_to_merge: 3 } })
+    assert s.merge_preview is .Some(_)
+}
+
+test "events about another repository are dropped, the rest are not" {
+    let s = live_state()
+    let pr = graft.git.PullRequest { number: 9 }
+    let commits = s.commits.len()
+    deliver_late(mut s, 1, .PullRequestsLoaded([pr.clone()]))
+    deliver_late(mut s, 1, .PullRequestCreated(pr.clone()))
+    deliver_late(mut s, 1, .AutocompleteLoaded([graft.git.AutocompleteItem {}]))
+    deliver_late(mut s, 1, .CheckRunsLoaded { sha: s.pull_requests[0].head_sha.clone(), runs: [] })
+    deliver_late(mut s, 1, .CommitCreated { undo: graft.git.UndoCommitInfo { sha: "z" } })
+    deliver_late(mut s, 1, .Progress(.Some(graft.git.GitProgress { title: "x" })))
+    deliver_late(mut s, 1, .FsChanged { repo_path: GRAFT })
+    deliver_late(mut s, 1, .MoreCommitsLoaded { commits: [graft.git.Commit { sha: "new" }], has_more: true })
+    deliver_late(mut s, 1, .ActionFailed { message: "rejected", push_rejected: true })
+    assert s.pull_requests.len() == 2 && s.pull_requests[0].checks.len() == 2 && s.autocomplete_items.is_empty() && s.progress is .None
+    assert s.undo_commit is .Some(u) && u.sha != "z"
+    assert s.commits.len() == commits && s.banner == .None && s.outbox.is_empty() && s.toasts.is_empty()
+
+    s.commit_in_flight = true
+    s.pending_commit_seq = 1
+    deliver_late(mut s, 1, .ActionFailed { message: "Commit failed: x", push_rejected: false })
+    assert toasted(s, "Commit failed: x", true) && s.commit_in_flight && s.commit_error is .None
+    deliver_late(mut s, 1, .ActionSucceeded { message: "Pushed to origin", refresh: true })
+    assert toasted(s, "Pushed to origin", false) && s.outbox.is_empty()
+    deliver_late(mut s, 1, .RemoteReposLoaded([]))
+    deliver_late(mut s, 1, .OpenCodeModelsFailed("down"))
+    assert s.opencode_models_error == .Some("down")
+    s.apply_reply(BgReply { event: .AutocompleteLoaded([graft.git.AutocompleteItem {}]) })
+    assert s.autocomplete_items.len() == 1
+}
+
+test "commit details show the kept file, or the first one" {
+    let s = live_state()
+    let files = s.status.files.slice(0, 2)
+    let details = graft.git.CommitDetails { commits: [s.commits[0].clone()], files: files.clone() }
+    s.diff_context_by_file.insert(DIFF_VIEW.clone(), 9)
+    deliver(mut s, 1, .CommitDetailsLoaded { details: details.clone() })
+    assert s.active_commit_file == .Some(DIFF_VIEW.clone()) && s.commit_file_diff is .Some(_)
+    assert s.outbox[0].cmd is .LoadCommitFileDiff { commit_shas, file, context_lines, force_large, .. } && commit_shas.len() == 1 && file.path == DIFF_VIEW && context_lines == 9 && !force_large
+    s.active_commit_file = .Some("gone.rs")
+    deliver(mut s, 2, .CommitDetailsLoaded { details: graft.git.CommitDetails { files: [files[1].clone()], ..details.clone() } })
+    assert s.active_commit_file == .Some("crates/git-core/src/diff.rs") && s.commit_file_diff is .None && s.outbox.len() == 1
+    deliver(mut s, 3, .CommitDetailsLoaded { details: graft.git.CommitDetails { files: [], ..details.clone() } })
+    assert s.active_commit_file is .None && s.outbox.is_empty()
+    s.selected_commit_shas = [s.commits[1].sha.clone()]
+    deliver(mut s, 4, .CommitDetailsLoaded { details: move details })
+    assert s.commit_details is .Some(d) && d.files.is_empty()
+}
+
+test "more commits are appended once" {
+    let s = live_state()
+    s.loading_more_commits = true
+    s.pending_more_commits_seq = 3
+    deliver(mut s, 3, .MoreCommitsLoaded { commits: [s.commits[4].clone(), graft.git.Commit { sha: "new" }], has_more: true })
+    assert s.commits.len() == 6 && s.commit_graph.len() == 6 && s.has_more_commits && !s.loading_more_commits && s.pending_more_commits_seq == 0
+}
+
+test "search results replace the history while the search is open" {
+    let s = live_state()
+    s.history_loading = true
+    deliver(mut s, 3, .SearchCommitsLoaded { commits: [] })
+    assert s.commits.len() == 5 && !s.history_loading
+    s.history_search_active = .Some("merge")
+    s.has_more_commits = true
+    s.pending_search_seq = 4
+    deliver(mut s, 4, .SearchCommitsLoaded { commits: [s.commits[1].clone()] })
+    assert s.commits.len() == 1 && s.commit_graph.len() == 1 && !s.has_more_commits && s.pending_search_seq == 0
+    assert s.selected_commit_shas[0] == s.commits[0].sha && s.outbox[0].cmd is .LoadCommitDetails { .. }
+    deliver(mut s, 5, .SearchCommitsLoaded { commits: [] })
+    assert s.selected_commit_shas.is_empty() && s.commit_details is .None && s.outbox.is_empty()
+}
+
+test "a comparison lands only while comparing" {
+    let s = live_state()
+    deliver(mut s, 1, .BranchCompareLoaded { compare: graft.git.BranchCompare {} })
+    assert s.compare_data is .None
+    s.compare_mode = true
+    deliver(mut s, 1, .BranchCompareLoaded { compare: graft.git.BranchCompare { base_branch: "main" } })
+    assert s.compare_data is .Some(_)
+}
+
+test "a commit empties the commit box and can be undone" {
+    let s = live_state()
+    s.trigger_commit()
+    assert s.commit_in_flight && s.pending_commit_seq != 0
+    s.amend_mode = true
+    s.generating_commit_message = true
+    s.commit_description.set("body")
+    s.co_authors = [graft.git.CoAuthor { name: "Sam" }]
+    let seq = s.pending_commit_seq
+    deliver(mut s, seq, .CommitCreated { undo: graft.git.UndoCommitInfo { sha: "new", summary: "Sum", body: "Body", co_authors: [graft.git.CoAuthor { name: "Sam" }] } })
+    assert !s.commit_in_flight && s.pending_commit_seq == 0 && !s.generating_commit_message && !s.amend_mode
+    assert s.commit_summary.value.is_empty() && s.commit_description.text.is_empty() && s.co_authors.is_empty()
+    assert s.undo_commit is .Some(u) && u.sha == "new"
+
+    s.execute_context_action(.UndoCommit)
+    let undo = s.pending_undo_seq
+    deliver(mut s, undo + 1, .ActionSucceeded { message: "", refresh: false })
+    assert s.undo_in_flight && s.toasts.is_empty()
+    deliver(mut s, undo, .ActionSucceeded { message: "Undid commit", refresh: true })
+    assert !s.undo_in_flight && s.undo_commit is .None && s.commit_summary.value == "Sum" && s.commit_description.text == "Body" && s.co_authors.len() == 1
+    assert toasted(s, "Undid commit", false) && s.outbox[0].cmd is .RefreshRepo { .. }
+}
+
+test "undo keeps a summary that is already being typed" {
+    let s = live_state()
+    s.pending_undo_seq = 6
+    s.undo_in_flight = true
+    s.commit_summary.set("Mine")
+    deliver(mut s, 6, .ActionSucceeded { message: "", refresh: false })
+    assert s.commit_summary.value == "Mine" && s.undo_commit is .None
+}
+
+test "a push or pull that lands clears the rejected banner" {
+    let s = live_state()
+    s.banner = .PushRejected { branch: "x" }
+    deliver(mut s, 1, .ActionSucceeded { message: "Created tag", refresh: false })
+    assert s.banner != .None
+    deliver(mut s, 1, .ActionSucceeded { message: "Pushed to origin", refresh: false })
+    assert s.banner == .None
+    s.banner = .PushRejected { branch: "x" }
+    deliver(mut s, 1, .ActionSucceeded { message: "Pulled from origin", refresh: false })
+    assert s.banner == .None
+    s.stash_in_flight = true
+    s.pending_stash_seq = 7
+    deliver(mut s, 7, .ActionSucceeded { message: "Stashed", refresh: false })
+    assert !s.stash_in_flight && s.pending_stash_seq == 0
+}
+
+test "a failure ends exactly the request that failed" {
+    let s = live_state()
+    s.commit_in_flight = true
+    s.undo_in_flight = true
+    s.stash_in_flight = true
+    s.history_loading = true
+    s.loading_more_commits = true
+    s.conflict_preview_loading = true
+    s.pending_commit_seq = 11
+    s.pending_undo_seq = 12
+    s.pending_stash_seq = 13
+    s.pending_search_seq = 14
+    s.pending_more_commits_seq = 15
+    s.pending_conflict_preview_seq = 16
+    s.pending_refresh_seq = 17
+    s.pending_stash_files_seq = 18
+    s.pending_reflog_seq = 19
+    s.pending_file_history_seq = 20
+    s.pending_remotes_seq = 21
+    deliver(mut s, 10, .ActionFailed { message: "nope", push_rejected: false })
+    assert toasted(s, "nope", true) && s.commit_in_flight && s.undo_in_flight && s.stash_in_flight
+    deliver(mut s, 11, .ActionFailed { message: "Commit failed: hook", push_rejected: false })
+    assert !s.commit_in_flight && s.commit_error == .Some("Commit failed: hook")
+    deliver(mut s, 12, .ActionFailed { message: "nope", push_rejected: false })
+    assert !s.undo_in_flight && s.stash_in_flight && s.undo_commit is .Some(_)
+    deliver(mut s, 13, .ActionFailed { message: "nope", push_rejected: false })
+    assert !s.stash_in_flight
+    deliver(mut s, 17, .ActionFailed { message: "nope", push_rejected: false })
+    assert s.pending_refresh_seq == 0 && s.history_loading
+    deliver(mut s, 14, .ActionFailed { message: "nope", push_rejected: false })
+    assert !s.history_loading && s.pending_search_seq == 0
+    deliver(mut s, 15, .ActionFailed { message: "nope", push_rejected: false })
+    assert !s.loading_more_commits
+    deliver(mut s, 16, .ActionFailed { message: "nope", push_rejected: false })
+    assert !s.conflict_preview_loading
+    for seq in 18u64..22 { deliver(mut s, seq, .ActionFailed { message: "nope", push_rejected: false }) }
+    assert s.pending_stash_files_seq + s.pending_reflog_seq + s.pending_file_history_seq + s.pending_remotes_seq == 0
+}
+
+test "a rejected push raises a banner instead of a toast" {
+    let s = live_state()
+    deliver(mut s, 1, .ActionFailed { message: "fetch first", push_rejected: true })
+    assert s.banner == .PushRejected { branch: "feat/virtual-diff-gutter" } && s.toasts.is_empty()
+}
+
+test "progress and changes on disk" {
+    let s = live_state()
+    deliver(mut s, 1, .Progress(.Some(graft.git.GitProgress { title: "Cloning", fraction: .Some(0.5) })))
+    assert s.progress is .Some(p) && p.title == "Cloning"
+    deliver(mut s, 1, .Progress(.None))
+    assert s.progress is .None
+    deliver(mut s, 0, .FsChanged { repo_path: "/elsewhere" })
+    assert s.outbox.is_empty()
+    deliver(mut s, 0, .FsChanged { repo_path: GRAFT })
+    assert s.outbox.len() == 2 && s.outbox[0].cmd is .RefreshRepo { .. }
+}
+
+test "a new repository opens, a known one keeps what the user set" {
+    let s = live_state()
+    s.store.repositories[1].alias = .Some("Runes")
+    s.store.repositories[1].fork_behavior = .ForMyOwnPurposes
+    s.store.repositories[1].origin_mirror_status = .Some("inbound")
+    deliver(mut s, 1, .RepoAdded(graft.git.Repository { id: RUNE, path: "/moved/rune", name: "rune", default_branch: "next" }))
+    let r = s.store.repositories[1].clone()
+    assert r.path == "/moved/rune" && r.default_branch == "next" && r.alias == .Some("Runes") && r.fork_behavior == .ForMyOwnPurposes
+    assert r.cached_branch == "dev" && r.cached_behind == 3 && r.last_fetched_epoch == .Some(1796130000) && r.origin_mirror_status == .Some("inbound")
+    assert s.effects[0] is .SaveStore && s.store.selected_repo_id == .Some("R44VC0RP/graft") && s.outbox.is_empty()
+
+    s.dialog = .AddLocalRepository
+    deliver(mut s, 1, .RepoAdded(graft.git.Repository { id: "new", path: "/new", default_branch: "main" }))
+    assert s.store.selected_repo_id == .Some("new") && s.dialog == .None && s.commits.is_empty()
+    assert s.outbox[0].cmd is .RefreshRepo { repo_path, .. } && repo_path == "/new"
+}
+
+test "a discovered account loads what was missing" {
+    let s = live_state()
+    let account = s.store.accounts[0].clone()
+    s.store.accounts.clear()
+    deliver(mut s, 1, .AccountDiscovered(account.clone()))
+    assert s.store.accounts.len() == 1 && s.effects[0] is .SaveStore && s.outbox.is_empty()
+    s.pull_requests.clear()
+    deliver(mut s, 1, .AccountDiscovered(graft.git.GitAccount { name: "Renamed", ..account }))
+    assert s.store.accounts.len() == 1 && s.store.accounts[0].name == "Renamed"
+    assert s.outbox.len() == 2 && s.outbox[0].cmd is .FetchPullRequests { .. }
+    deliver(mut s, 1, .AccountDiscovered(graft.git.GitAccount { id: "o", endpoint: "https://origin.cursor.com", forge: .Origin }))
+    assert s.store.accounts.len() == 2 && s.outbox.is_empty()
+}
+
+test "remote repositories replace those of their account only" {
+    let s = live_state()
+    deliver(mut s, 1, .RemoteReposLoaded([graft.git.RemoteRepoInfo { full_name: "a/b", account_id: "1" }, graft.git.RemoteRepoInfo { full_name: "x/y", account_id: "signed-out" }]))
+    assert s.remote_repos.len() == 3 && s.remote_repos[2].full_name == "a/b" && s.remote_repos[0].account_id == "origin:user_demo"
+    deliver(mut s, 1, .RemoteReposLoaded([]))
+    assert s.remote_repos.len() == 3
+}
+
+test "pull requests and their checks" {
+    let s = live_state()
+    let sha = s.pull_requests[0].head_sha.clone()
+    let run = graft.git.CheckRun { status: .Success }
+    let bad = graft.git.CheckRun { status: .Failure }
+    let waiting = graft.git.CheckRun { status: .Pending }
+    deliver(mut s, 1, .CheckRunsLoaded { sha: sha.clone(), runs: [run.clone(), move bad, waiting.clone()] })
+    assert s.pull_requests[0].ci_status == .Some(.Failure) && s.pull_requests[0].checks.len() == 3 && s.pull_requests[1].checks.is_empty()
+    deliver(mut s, 1, .CheckRunsLoaded { sha: sha.clone(), runs: [move run, move waiting] })
+    assert s.pull_requests[0].ci_status == .Some(.Pending)
+    deliver(mut s, 1, .CheckRunsLoaded { sha, runs: [] })
+    assert s.pull_requests[0].ci_status is .None
+    deliver(mut s, 1, .PullRequestCreated(graft.git.PullRequest { number: 41, title: "Changed" }))
+    assert s.pull_requests.len() == 2 && s.pull_requests[1].title == "Changed"
+    deliver(mut s, 1, .PullRequestCreated(graft.git.PullRequest { number: 43 }))
+    assert s.pull_requests.len() == 3 && s.pull_requests[0].number == 43
+    deliver(mut s, 1, .PullRequestsLoaded([]))
+    assert s.pull_requests.is_empty()
+}
+
+test "a changed mirror state is saved" {
+    let s = live_state()
+    deliver(mut s, 1, .OriginRepoMetaLoaded { repo_id: CHECKOUT, mirror_status: .Some("no-mirror") })
+    assert s.effects.is_empty()
+    deliver(mut s, 1, .OriginRepoMetaLoaded { repo_id: CHECKOUT, mirror_status: .Some("inbound") })
+    assert s.store.repositories[2].is_origin_inbound_mirror() && s.effects.len() == 1
+    deliver(mut s, 1, .OriginRepoMetaLoaded { repo_id: "gone", mirror_status: .None })
+    assert s.effects.is_empty()
+}
+
+test "stash files open the first one when that stash is shown" {
+    let s = live_state()
+    let files = s.status.files.slice(1, 3)
+    s.pending_stash_files_seq = 2
+    deliver(mut s, 2, .StashFilesLoaded { stash_ref: "stash@{0}", files: files.clone() })
+    assert s.status.stashes[0].files.len() == 2 && s.pending_stash_files_seq == 0 && s.outbox.is_empty() && s.active_stash_file is .None
+    s.viewing_stash = true
+    deliver(mut s, 3, .StashFilesLoaded { stash_ref: "stash@{1}", files: files.clone() })
+    assert s.active_stash_file is .None
+    deliver(mut s, 4, .StashFilesLoaded { stash_ref: "stash@{0}", files: files.clone() })
+    assert s.active_stash_file == .Some(files[0].path.clone()) && s.pending_stash_diff_seq == s.outbox[0].seq
+    assert s.outbox[0].cmd is .LoadStashFileDiff { stash_ref, file, .. } && stash_ref == "stash@{0}" && file.path == files[0].path
+}
+
+test "dialog contents land only in the dialog that asked" {
+    let s = live_state()
+    let commit = graft.git.Commit { sha: "a" }
+    s.dialog = .FileHistory { path: "b.rs" }
+    deliver(mut s, 1, .FileHistoryLoaded { path: "a.rs", commits: [commit.clone()] })
+    assert s.file_history_commits.is_empty()
+    deliver(mut s, 1, .FileHistoryLoaded { path: "b.rs", commits: [commit.clone()] })
+    assert s.file_history_commits.len() == 1
+    s.conflict_preview_path = .Some("a.rs")
+    s.conflict_preview_loading = true
+    deliver(mut s, 1, .ConflictPreviewLoaded { path: "a.rs", preview: "<<<<" })
+    assert !s.conflict_preview_loading && s.conflict_preview_text.is_empty()
+    s.dialog = .MergeConflicts
+    deliver(mut s, 1, .ConflictPreviewLoaded { path: "b.rs", preview: "<<<<" })
+    assert s.conflict_preview_text.is_empty()
+    deliver(mut s, 1, .ConflictPreviewLoaded { path: "a.rs", preview: "<<<<" })
+    assert s.conflict_preview_text == "<<<<"
+    deliver(mut s, 1, .ReflogLoaded([]))
+    assert s.reflog_entries.is_empty()
+    deliver(mut s, 1, .RemotesLoaded([]))
+    assert s.remotes.is_empty()
+}
+
+test "command log entries go on top, numbered, 200 at most" {
+    let s = live_state()
+    let entry = graft.git.GitCommandLog { command: "git one" }
+    deliver(mut s, 1, .CommandLogsLoaded([entry.clone(), graft.git.GitCommandLog { command: "git two" }]))
+    assert s.command_logs.len() == 5 && s.command_logs[0].command == "git two" && s.command_logs[0].id == 5
+    assert s.command_logs[1].command == "git one" && s.command_logs[1].id == 4 && s.command_logs[2].id == 3
+    for _ in 0u64..210 { deliver(mut s, 1, .CommandLogsLoaded([entry.clone()])) }
+    assert s.command_logs.len() == 200 && s.command_logs[0].id == 215 && s.command_logs[199].id == 16
+    s.command_logs.clear()
+    deliver(mut s, 1, .CommandLogsLoaded([entry]))
+    assert s.command_logs[0].id == 1
+}
+
+test "models load or say why not" {
+    let s = live_state()
+    s.request_opencode_models()
+    assert s.loading_opencode_models
+    deliver(mut s, 1, .OpenCodeModelsFailed("no service"))
+    assert !s.loading_opencode_models && s.opencode_models_error == .Some("no service")
+    s.loading_opencode_models = true
+    deliver(mut s, 1, .OpenCodeModelsLoaded([graft.git.OpenCodeModelInfo {}]))
+    assert !s.loading_opencode_models && s.opencode_models_error is .None && s.opencode_models.len() == 1
+}
+
+test "a generated message does not overwrite newer typing" {
+    let s = live_state()
+    let msg = graft.git.GeneratedCommitMessage { summary: "Generated", description: "Why" }
+    s.trigger_generate_commit_message()
+    deliver(mut s, s.pending_commit_msg_seq, .CommitMessageGenerated(msg.clone()))
+    assert s.commit_summary.value == "Generated" && s.commit_description.text == "Why" && !s.generating_commit_message && s.commit_msg_snapshot is .None
+    s.trigger_generate_commit_message()
+    s.commit_summary.set("Typed")
+    deliver(mut s, s.pending_commit_msg_seq, .CommitMessageGenerated(msg.clone()))
+    assert s.commit_summary.value == "Typed" && !s.generating_commit_message && s.pending_commit_msg_seq == 0
+    s.trigger_generate_commit_message()
+    deliver(mut s, s.pending_commit_msg_seq, .CommitMessageFailed("no model"))
+    assert !s.generating_commit_message && s.commit_error == .Some("no model") && toasted(s, "no model", true)
+}
+
+test "toasts expire four seconds after they appear" {
+    let s = live_state()
+    s.clock_secs = 100.0
+    s.push_toast("one", false)
+    s.clock_secs = 102.0
+    s.push_toast("two", false)
+    s.clock_secs = 103.9
+    s.tick()
+    assert s.toasts.len() == 2
+    s.clock_secs = 104.0
+    s.tick()
+    assert s.toasts.len() == 1 && s.toasts[0].message == "two"
+}
+
+test "the periodic fetch keeps its interval" {
+    let s = live_state()
+    s.last_auto_fetch_secs = 1000.0
+    s.clock_secs = 1299.0
+    s.tick()
+    assert s.outbox.is_empty()
+    s.clock_secs = 1300.0
+    s.tick()
+    assert s.outbox.len() == 1 && s.outbox[0].cmd is .Fetch { repo_path } && repo_path == GRAFT && s.progress is .None
+    s.tick()
+    assert s.outbox.len() == 1
+    s.clock_secs = 50.0
+    s.tick()
+    assert s.outbox.len() == 1 && s.last_auto_fetch_secs == 50.0
+}
+
+test "the periodic fetch stays off when it can't or shouldn't run" {
+    let base = live_state()
+    base.clock_secs = 9000.0
+    base.tick()
+    assert base.outbox.len() == 1
+    for case in 0u64..7 {
+        let s = live_state()
+        s.clock_secs = 9000.0
+        match case {
+            0 => s.store.prefs.background_fetch_enabled = false
+            1 => s.store.prefs.background_fetch_interval_secs = 0
+            2 => s.fixture_mode = true
+            3 => busy(mut s)
+            4 => s.worker_up = false
+            5 => s.store.repositories[0].missing = true
+            _ => s.store.selected_repo_id = .Some(SANDBOX.clone())
+        }
+        s.tick()
+        assert s.outbox.is_empty() && s.last_auto_fetch_secs == 0.0
+    }
+}

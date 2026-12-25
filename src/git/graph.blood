@@ -1,0 +1,77 @@
+/// The lanes drawn beside the history list.
+namespace graft.git
+
+struct Lane {
+    sha: str
+    color: u64
+}
+
+fn find_lane(lanes: Vec<Option<Lane>>, sha: str) -> Option<u64> {
+    lanes.find_index { slot => if slot is .Some(l) { l.sha == sha } else { false } }
+}
+
+/// Puts a lane into the leftmost free slot and returns that slot.
+fn place(mut lanes: Vec<Option<Lane>>, sha: str, color: u64) -> u64 {
+    let lane = Lane { sha: sha.clone(), color }
+    let hole = lanes.find_index { slot => slot is .None }
+    if hole is .Some(free) {
+        lanes[free] = .Some(move lane)
+        return free
+    }
+    lanes.push(.Some(move lane))
+    lanes.len() - 1
+}
+
+/// One row per commit, newest first: its lane, and the lines entering and leaving it.
+pub fn compute_commit_graph(commits: Vec<Commit>) -> Vec<CommitGraphRow> {
+    let lanes: Vec<Option<Lane>> = []
+    let next_color: u64 = 0
+    let rows: Vec<CommitGraphRow> = []
+    for commit in commits {
+        let incoming: Vec<(u64, u64)> = []
+        for i in 0..lanes.len() { if lanes[i] is .Some(l) { incoming.push((i, l.color)) } }
+        let incoming_len = lanes.len()
+        let lane: u64 = 0
+        let color = next_color
+        if find_lane(lanes, commit.sha) is .Some(at) {
+            lane = at
+            if lanes[at] is .Some(l) { color = l.color }
+        } else {
+            next_color += 1
+            lane = place(mut lanes, commit.sha, color)
+        }
+
+        let outgoing: Vec<(u64, u64, u64)> = []
+        for i in 0..lanes.len() {
+            let ends: Option<u64> = if lanes[i] is .Some(l) { if l.sha == commit.sha { .Some(l.color) } else { .None } } else { .None }
+            if ends is .Some(c) {
+                lanes[i] = .None
+                if i != lane { outgoing.push((i, lane, c)) }
+            }
+        }
+        for p in 0..commit.parent_shas.len() {
+            let parent = commit.parent_shas[p].clone()
+            if find_lane(lanes, parent) is .Some(at) {
+                let c = if p == 0 { color } else if lanes[at] is .Some(l) { l.color } else { color }
+                outgoing.push((lane, at, c))
+            } else if p == 0 {
+                lanes[lane] = .Some(Lane { sha: parent, color })
+                outgoing.push((lane, lane, color))
+            } else {
+                let c = next_color
+                next_color += 1
+                outgoing.push((lane, place(mut lanes, parent, c), c))
+            }
+        }
+        let leaving: Set<u64> = []
+        for o in outgoing { let _ = leaving.insert(o.0) }
+        for i in incoming {
+            if i.0 != lane && !leaving.contains(i.0) { outgoing.push((i.0, i.0, i.1)) }
+        }
+
+        while !lanes.is_empty() && lanes[lanes.len() - 1] is .None { let _ = lanes.pop() catch { std.NotFound { .. } => .None } }
+        let width = std.num.max(std.num.max(incoming_len, lanes.len()), lane + 1)
+        rows.push(CommitGraphRow { lane, color, width_lanes: width, incoming, outgoing, is_merge: commit.parent_shas.len() > 1 })
+    }
+    rows
+}

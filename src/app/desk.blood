@@ -1,0 +1,141 @@
+/// Joins the window's state to the worker, the file watcher and the host.
+namespace graft
+
+/// The window's state with what only the main loop needs.
+pub struct Desk {
+    pub s: AppState = AppState {}
+    queue: Scheduler = Scheduler {}
+    watched: Option<WatchRoots> = .None
+    burst: Burst = Burst {}
+    /// The menu bar as last set.
+    menu: str = ""
+}
+
+/// Room for the file watcher's changed paths; more than this counts as "anything may have changed".
+const CHANGED_MAX: u64 = 262144
+
+fn send_to(local: std.sync.Channel<BgRequest>, net: std.sync.Channel<BgRequest>, lane: Lane, move req: BgRequest) {
+    // A closed channel means the app is quitting.
+    let _ = if lane == .Local { local.send(move req) } else { net.send(move req) }
+}
+
+/// Hand the queued requests to the worker threads.
+pub fn Desk.dispatch(mut d: Desk, local: std.sync.Channel<BgRequest>, net: std.sync.Channel<BgRequest>) {
+    let queued = std.mem.replace(mut d.s.outbox, [])
+    for req in move queued {
+        let target: Option<str> = if mutated_repo(req.cmd) is .Some(path) { .Some(d.s.write_key(path)) } else { .None }
+        let ready = d.queue.submit(move req, target)
+        if move ready is .Some((lane, now)) { send_to(local, net, lane, move now) }
+    }
+}
+
+/// Put everything the worker has sent into effect.
+pub fn Desk.take_notes(mut d: Desk, notes: std.sync.Channel<LaneNote>, local: std.sync.Channel<BgRequest>, net: std.sync.Channel<BgRequest>) needs { Native } {
+    while notes.try_recv() is .Ok(note) {
+        match move note {
+            .Reply(reply) => d.s.apply_reply(move reply)
+            .Watch(roots) => {
+                d.burst = Burst {}
+                d.watched = if Native.watch_start(roots.spec()) == 1 { .Some(move roots) } else { .None }
+            }
+            .Done(seq) => {
+                let ready = d.queue.finished(seq)
+                for (lane, req) in move ready { send_to(local, net, lane, move req) }
+            }
+        }
+    }
+}
+
+/// Collect changed files, and refresh the repository once they have settled.
+pub fn Desk.check_files(mut d: Desk, now_ns: u64) needs { Native } {
+    let .Some(roots) = d.watched else { return }
+    let buf: Vec<u8> = Vec.filled(CHANGED_MAX, 0)
+    let lost: i32 = 0
+    let n = Native.watch_take(mut buf, mut lost)
+    let paths = std.text.from_utf8_lossy(buf[0..n]).split("\0")
+    if lost != 0 || paths.any({ p => !p.is_empty() && !roots.ignores(p) }) { d.burst.note(now_ns) }
+    if d.burst.settle(now_ns) { d.s.apply_reply(BgReply { generation: 0, seq: 0, event: .FsChanged { repo_path: roots.repo.raw.clone() } }) }
+}
+
+/// Whether something on screen or in hand changes with time alone.
+pub fn Desk.is_timing(d: Desk) -> bool { d.burst.is_open() || !d.s.toasts.is_empty() }
+
+/// Show the menu bar for the state as it is now.
+pub fn Desk.sync_menu(mut d: Desk) needs { Native } {
+    let spec = menu_spec(d.s)
+    if spec == d.menu { return }
+    if Native.menu_set(std.bytes.of_str(spec)) == 1 { d.menu = move spec }
+}
+
+/// Do the host work the state asks for; true when that changed the state.
+pub fn Desk.run_effects(mut d: Desk, window: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let detect = std.mem.replace(mut d.s.settings_ui.detect_apps, false)
+    if detect {
+        d.s.editors = graft.git.detect_external_editors()
+        d.s.shells = graft.git.detect_external_shells()
+    }
+    let queued = std.mem.replace(mut d.s.effects, [])
+    let changed = detect
+    for e in move queued { if run_effect(mut d.s, move e, window) { changed = true } }
+    changed
+}
+
+fn run_effect(mut s: AppState, move e: Effect, window: u64) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    match move e {
+        .Copy(text) => {
+            if ui.engine.host_clipboard_write(window, text) { return false }
+            s.push_toast("Couldn't copy to the clipboard", true)
+        }
+        .Paste(id) => {
+            let .Some(text) = ui.engine.host_clipboard_read(window) else { return false }
+            s.apply_area(id, .Paste(text.clone()))
+        }
+        .OpenUrl(url) => {
+            if !is_web_url(url) { return false }
+            let r = try ui.desktop.open_url(url.trim())
+            if r is .Ok(_) { return false }
+            s.push_toast("Couldn't open $url", true)
+        }
+        .OpenInEditor { editor, shell, target } => {
+            let r = try graft.git.open_in_editor_with_shell(editor, shell, target)
+            let .Err(why) = r else { return false }
+            s.push_toast("Couldn't open ${editor.name}: ${why.message()}", true)
+        }
+        .OpenInShell { shell, target } => {
+            let r = try graft.git.open_in_shell(shell, target)
+            let .Err(why) = r else { return false }
+            s.push_toast("Couldn't open ${shell.name}: ${why.message()}", true)
+        }
+        .Reveal(path) => {
+            let r = try graft.git.reveal_in_file_manager(path)
+            let .Err(why) = r else { return false }
+            s.push_toast("Reveal failed: ${why.message()}", true)
+        }
+        .SaveStore => {
+            let r = try graft.git.save_store(s.store)
+            let .Err(why) = r else { return false }
+            s.push_toast("Couldn't save preferences: ${why.message()}", true)
+        }
+        .ChooseFolder { field, start } => {
+            let from: Option<str> = if start.starts_with("/") { .Some(start.clone()) } else { .None }
+            let picked = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choose"), directory: from, can_choose_files: false, can_choose_directories: true })
+            match move picked {
+                .Ok(.Some(paths)) => if !paths.is_empty() { s.set_field(field, paths[0]) }
+                .Ok(.None) => return false
+                .Err(_) => s.push_toast("Couldn't open folder picker", true)
+            }
+        }
+        .FreeFolder { field, path } => {
+            if !(std.sys.Fs.exists(path) ?? false) { return false }
+            s.set_field(field, graft.git.resolve_clone_destination(std.path.parent(path) ?? "/", graft.git.base_name(path)))
+        }
+    }
+    true
+}
+
+/// Only web addresses are handed to the system; anything else could start another app.
+fn is_web_url(url: str) -> bool {
+    let u = url.trim()
+    for i in 0..u.len() { if u.byte(i) < 0x20 || u.byte(i) == 0x7f { return false } }
+    u.starts_with("https://") || u.starts_with("http://")
+}

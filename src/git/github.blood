@@ -1,0 +1,385 @@
+/// GitHub.com and GitHub Enterprise over their REST API. An account on Origin is passed on to
+/// `origin.blood`, so callers use these functions for either forge.
+namespace graft.git
+
+const GITHUB_TIMEOUT_MS: u64 = 15000
+const GH_TIMEOUT: u64 = 5
+/// How many of the newest pull requests get their checks with the list; the rest load when opened.
+const EAGER_CHECKS: u64 = 5
+
+/// What a forge call may use: helper programs, their environment, files and HTTP.
+pub bundle Forge = { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, Http }
+
+/// The account `gh` is signed in to, if it is installed and its token works.
+pub fn discover_gh_cli_account(mut g: Session) -> Option<GitAccount> needs { Forge } {
+    let .Some(token) = gh_auth_token() else { return .None }
+    (try authenticate_token(mut g, "https://api.github.com", token, false)).ok()
+}
+
+/// The account `token` belongs to at `endpoint` (such as `https://api.github.com`).
+pub fn authenticate_token(mut g: Session, endpoint: str, token: str, is_enterprise: bool) -> GitAccount needs { Forge } fails { Error } {
+    let secret = token.trim()
+    if secret.is_empty() { fail .InvalidInput("authentication token must not be empty") }
+    if is_origin_endpoint(endpoint) { return authenticate_origin_token(mut g, endpoint, secret)? }
+    if secret.starts_with("oit_") { return authenticate_origin_token(mut g, DEFAULT_ORIGIN_ENDPOINT, secret)? }
+    let root = trim_end_slashes(endpoint)
+    let user: UserJson = parse_json(call_github(secret, "$root/user", .None)?)?
+    GitAccount {
+        id: "${user.id}"
+        login: user.login.clone()
+        name: user.name ?? ""
+        email: filled(user.email) ?? "${user.login}@users.noreply.github.com"
+        endpoint: root
+        avatar_url: user.avatar_url.clone()
+        token: secret
+        is_enterprise
+        forge: .GitHub
+    }
+}
+
+/// The repositories `account` can reach, its own and its organizations', newest first.
+pub fn list_user_repos(mut g: Session, account: GitAccount) -> Vec<RemoteRepoInfo> needs { Forge } fails { Error } {
+    if account.is_origin() { return list_origin_repos(mut g, account)? }
+    let url = api_url(account, "/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member")
+    let repos: Vec<RepoJson> = parse_json(call_github(account.token, url, .None)?)?
+    let out: Vec<RemoteRepoInfo> = []
+    for repo in repos {
+        out.push(RemoteRepoInfo {
+            full_name: repo.full_name.clone()
+            owner: repo.owner.login.clone()
+            name: repo.name.clone()
+            description: repo.description.clone()
+            clone_url: repo.clone_url.clone()
+            ssh_url: repo.ssh_url.clone()
+            html_url: repo.html_url.clone()
+            is_private: repo.private
+            is_fork: repo.fork
+            default_branch: (repo.default_branch ?? "").clone()
+            updated_at: repo.updated_at.clone()
+            is_enterprise: account.is_enterprise
+            account_id: account.id.clone()
+            forge: .GitHub
+        })
+    }
+    out
+}
+
+/// The open pull requests of `owner/repo`, most recently updated first, the newest with their checks.
+pub fn list_pull_requests(mut g: Session, account: GitAccount, owner: str, repo: str) -> Vec<PullRequest> needs { Forge } fails { Error } {
+    if account.is_origin() { return list_origin_pull_requests(mut g, account, owner, repo)? }
+    let url = api_url(account, "${repo_path(owner, repo)?}/pulls?state=open&per_page=50&sort=updated&direction=desc")
+    let found: Vec<PullRequestJson> = parse_json(call_github(account.token, url, .None)?)?
+    let pulls = found.map { pull => read_pull_request(pull) }
+    for i in 0..std.num.min(pulls.len(), EAGER_CHECKS) {
+        // Without its checks a pull request only loses its badge.
+        if (try fetch_check_runs(account, owner, repo, pulls[i].head_sha)) is .Ok(checks) {
+            pulls[i].ci_status = rollup_status(checks)
+            pulls[i].checks = checks.clone()
+        }
+    }
+    pulls
+}
+
+pub fn create_pull_request(mut g: Session, account: GitAccount, owner: str, repo: str, opts: CreatePrOptions) -> PullRequest needs { Forge } fails { Error } {
+    if account.is_origin() { return create_origin_pull_request(mut g, account, owner, repo, opts)? }
+    let url = api_url(account, "${repo_path(owner, repo)?}/pulls")
+    let body = std.json.encode(NewPullRequestJson {
+        title: opts.title.clone()
+        body: opts.body.clone()
+        head: opts.head.clone()
+        base: opts.base.clone()
+        draft: opts.draft
+    })
+    let created: PullRequestJson = parse_json(call_github(account.token, url, .Some(body))?)?
+    read_pull_request(created)
+}
+
+/// The checks that ran on commit `commit_sha`.
+pub fn list_check_runs(mut g: Session, account: GitAccount, owner: str, repo: str, commit_sha: str) -> Vec<CheckRun> needs { Forge } fails { Error } {
+    if account.is_origin() { return list_origin_check_runs(mut g, account, owner, repo, commit_sha)? }
+    fetch_check_runs(account, owner, repo, commit_sha)?
+}
+
+/// Runs a GitHub Actions workflow again: every job, or only the failed ones.
+pub fn rerun_workflow(account: GitAccount, owner: str, repo: str, workflow_run_id: u64, failed_only: bool) needs { Http } fails { Error } {
+    if account.is_origin() { fail .InvalidInput("workflow reruns are not supported on Origin; use check-run rerequest") }
+    let action = if failed_only { "rerun-failed-jobs" } else { "rerun" }
+    let url = api_url(account, "${repo_path(owner, repo)?}/actions/runs/$workflow_run_id/$action")
+    let _ = call_github(account.token, url, .Some("{}"))?
+}
+
+/// Creates a repository on the account's forge, points `origin` at it and pushes the current branch.
+/// Returns its web address.
+pub fn publish_repository(mut g: Session, account: GitAccount, repo_path: str, opts: PublishRepoOptions) -> str needs { Forge } fails { Error } {
+    if account.is_origin() { return publish_origin_repository(mut g, account, repo_path, opts)? }
+    let url = if opts.org is .Some(org) { api_url(account, "/orgs/${encode_path_segment(org)?}/repos") } else { api_url(account, "/user/repos") }
+    let body = std.json.encode(NewRepoJson { name: opts.name.clone(), description: opts.description.clone(), private: opts.private })
+    let created: CreatedRepoJson = parse_json(call_github(account.token, url, .Some(body))?)?
+
+    let made = "repository was created at ${created.html_url} but"
+    let head = run_git(mut g, repo_path, ["symbolic-ref", "--short", "HEAD"], DEFAULT_TIMEOUT) catch { e => fail half_published("$made failed to detect current branch", e) }
+    let branch = head.text().trim()
+    if branch.is_empty() { fail .InvalidInput("$made cannot publish without a checked-out branch") }
+    set_origin_url(mut g, repo_path, created.clone_url) catch { e => fail half_published("$made setting origin remote failed", e) }
+    let token: Option<str> = if account.token.is_empty() { .None } else { .Some(account.token.clone()) }
+    push_with_token(mut g, repo_path, "origin", branch, true, false, token) catch { e => fail half_published("$made initial push failed", e) }
+    created.html_url
+}
+
+fn half_published(what: str, e: Error) -> Error { .GitHubApi { status: 0, message: "$what: ${e.message()}" } }
+
+/// Open issues for `#` and collaborators for `@` in the commit message field.
+pub fn fetch_autocomplete_items(mut g: Session, account: GitAccount, owner: str, repo: str) -> Vec<AutocompleteItem> needs { Forge } fails { Error } {
+    if account.is_origin() { return fetch_origin_autocomplete_items(mut g, account, owner, repo)? }
+    let root = repo_path(owner, repo)?
+    let issues: Vec<IssueJson> = parse_json(call_github(account.token, api_url(account, "$root/issues?state=open&per_page=40"), .None)?)?
+    let people = try fetch_collaborators(account, root)
+    // Listing collaborators takes push access; without it there are still the issues.
+    if people is .Err(e) && !(e is .GitHubApi { status: 403, .. }) { fail e.clone() }
+    let items: Vec<AutocompleteItem> = []
+    for issue in issues {
+        items.push(AutocompleteItem {
+            key: "#${issue.number}"
+            label: "#${issue.number} ${issue.title}"
+            subtitle: if issue.user is .Some(user) { "@${user.login}" } else { "" }
+            insert_text: "#${issue.number}"
+            is_issue: true
+        })
+    }
+    if people is .Ok(users) {
+        for user in users { items.push(AutocompleteItem { key: "@${user.login}", label: user.login.clone(), insert_text: "@${user.login}" }) }
+    }
+    items
+}
+
+fn fetch_collaborators(account: GitAccount, root: str) -> Vec<LoginJson> needs { Http } fails { Error } {
+    parse_json(call_github(account.token, api_url(account, "$root/collaborators?per_page=40"), .None)?)?
+}
+
+fn fetch_check_runs(account: GitAccount, owner: str, repo: str, commit_sha: str) -> Vec<CheckRun> needs { Http } fails { Error } {
+    let url = api_url(account, "${repo_path(owner, repo)?}/commits/${encode_path_segment(commit_sha)?}/check-runs?per_page=50")
+    let found: CheckRunsJson = parse_json(call_github(account.token, url, .None)?)?
+    found.check_runs.map { run => read_check_run(run) }
+}
+
+fn repo_path(owner: str, repo: str) -> str fails { Error } { "/repos/${encode_path_segment(owner)?}/${encode_path_segment(repo)?}" }
+
+fn api_url(account: GitAccount, path: str) -> str { "${trim_end_slashes(account.endpoint)}$path" }
+
+/// GETs `url`, or POSTs `json` to it, and returns the body of a successful answer.
+fn call_github(token: str, url: str, json: Option<str>) -> str needs { Http } fails { Error } {
+    let request = HttpRequest {
+        url: url.clone()
+        headers: ["Authorization: Bearer $token", "Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"]
+        json: json.clone()
+        timeout_ms: GITHUB_TIMEOUT_MS
+    }
+    let answer = Http.send(request) catch { HttpError { message } => fail .GitHubApi { status: 0, message: "${request.method()} $url: $message" } }
+    if answer.ok() { return answer.body }
+    let message = json_text(answer.body, "message") ?? take_chars(answer.body.trim(), 400)
+    if message.is_empty() { message = "${request.method()} $url failed" }
+    fail .GitHubApi { status: answer.status, message }
+}
+
+/// The text at `key` of a JSON object, unless it is blank.
+fn json_text(body: str, key: str) -> Option<str> {
+    let value: std.json.Value = std.json.decode(body) catch { std.json.Bad { .. } => return .None }
+    let .Some(found) = value.get_view(key) else { return .None }
+    filled_trimmed(found.as_str())
+}
+
+/// `text` unless it is missing or blank.
+fn filled(text: Option<str>) -> Option<str> { if text is .Some(found) && !found.trim().is_empty() { .Some(found.clone()) } else { .None } }
+
+fn filled_trimmed(text: Option<str>) -> Option<str> { if filled(text) is .Some(found) { .Some(found.trim()) } else { .None } }
+
+fn parse_json<T: std.Json>(text: str) -> T fails { Error } { std.json.decode<T>(text) catch { e => fail .Json(e.format()) } }
+
+/// What `gh auth token` prints.
+fn gh_auth_token() -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    let others: Vec<str> = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+    if std.sys.home_dir() is .Some(home) {
+        for dir in [".local/bin", ".opencode/bin", ".cargo/bin", ".bun/bin"] { others.push("$home/$dir/gh") }
+    }
+    let .Some(gh) = find_program("gh", others) else { return .None }
+    let cmd = std.sys.Command { args: ["auth", "token"], timeout_ns: GH_TIMEOUT * SECOND_NS, ..std.sys.command(gh) }
+    let .Ok(output) = try run_tool(cmd, .None) else { return .None }
+    if output.exit_code != 0 { return .None }
+    let token = std.text.from_utf8_slice(output.stdout) catch { std.Malformed { .. } => return .None }
+    filled_trimmed(.Some(token))
+}
+
+@derive(std.Json)
+struct UserJson {
+    id: u64
+    login: str
+    name: Option<str>
+    email: Option<str>
+    avatar_url: Option<str>
+}
+
+@derive(std.Json)
+struct LoginJson { login: str }
+
+@derive(std.Json)
+struct RepoJson {
+    full_name: str
+    owner: LoginJson
+    name: str
+    description: Option<str>
+    clone_url: str
+    ssh_url: str
+    html_url: str
+    private: bool = false
+    fork: bool = false
+    default_branch: Option<str>
+    updated_at: str
+}
+
+@derive(std.Json)
+struct PullRequestJson {
+    number: u64
+    title: str
+    body: Option<str>
+    user: Option<LoginJson>
+    head: PullRefJson
+    base: PullRefJson
+    draft: bool = false
+    html_url: str
+    updated_at: str
+}
+
+@derive(std.Json)
+struct PullRefJson {
+    @std.Json(rename: "ref")
+    name: str
+    sha: str = ""
+    repo: Option<CloneUrlJson>
+}
+
+@derive(std.Json)
+struct CloneUrlJson { clone_url: str }
+
+@derive(std.Json)
+struct CheckRunsJson { check_runs: Vec<CheckRunJson> = [] }
+
+@derive(std.Json)
+struct CheckRunJson {
+    id: u64
+    name: str
+    status: str = ""
+    conclusion: Option<str>
+    details_url: Option<str>
+    started_at: Option<str>
+    completed_at: Option<str>
+    app: Option<AppJson>
+}
+
+@derive(std.Json)
+struct AppJson { name: str }
+
+@derive(std.Json)
+struct IssueJson {
+    number: u64
+    title: str
+    user: Option<LoginJson>
+}
+
+@derive(std.Json)
+struct NewRepoJson {
+    name: str
+    description: str
+    private: bool
+}
+
+@derive(std.Json)
+struct CreatedRepoJson {
+    clone_url: str
+    html_url: str
+}
+
+@derive(std.Json)
+struct NewPullRequestJson {
+    title: str
+    body: str
+    head: str
+    base: str
+    draft: bool
+}
+
+fn read_pull_request(pull: PullRequestJson) -> PullRequest {
+    PullRequest {
+        number: pull.number
+        title: pull.title.clone()
+        body: (pull.body ?? "").clone()
+        author_login: if pull.user is .Some(user) { user.login.clone() } else { "" }
+        head_ref: pull.head.name.clone()
+        head_sha: pull.head.sha.clone()
+        head_repo_clone_url: if pull.head.repo is .Some(repo) { .Some(repo.clone_url.clone()) } else { .None }
+        base_ref: pull.base.name.clone()
+        draft: pull.draft
+        html_url: pull.html_url.clone()
+        updated_at: pull.updated_at.clone()
+    }
+}
+
+fn read_check_run(run: CheckRunJson) -> CheckRun {
+    CheckRun {
+        id: run.id
+        name: run.name.clone()
+        app_name: if run.app is .Some(app) { app.name.clone() } else { "" }
+        status: check_status(run.status, run.conclusion ?? "")
+        conclusion: run.conclusion.clone()
+        details_url: run.details_url.clone()
+        duration_secs: seconds_between(run.started_at, run.completed_at)
+        workflow_run_id: if run.details_url is .Some(url) { workflow_run_id(url) } else { .None }
+    }
+}
+
+fn check_status(status: str, conclusion: str) -> CheckStatus {
+    match conclusion {
+        "success" => .Success
+        "failure" | "timed_out" | "startup_failure" | "action_required" => .Failure
+        "cancelled" => .Cancelled
+        "skipped" => .Skipped
+        "neutral" | "stale" => .Neutral
+        _ => if status == "completed" { .Neutral } else { .Pending }
+    }
+}
+
+/// Whole seconds from one RFC 3339 time to a later one.
+fn seconds_between(started_at: Option<str>, completed_at: Option<str>) -> Option<u64> {
+    let .Some(from) = started_at else { return .None }
+    let .Some(to) = completed_at else { return .None }
+    let start = (std.time.parse_rfc3339(from) catch { std.Malformed { .. } => return .None }).ns / 1000000000
+    let end = (std.time.parse_rfc3339(to) catch { std.Malformed { .. } => return .None }).ns / 1000000000
+    if end < start { .None } else { .Some((end - start).to_u64()) }
+}
+
+/// The Actions run in a details address such as `https://github.com/o/r/actions/runs/12/job/34`.
+fn workflow_run_id(details_url: str) -> Option<u64> {
+    let parts = details_url.split_once("/actions/runs/") catch { std.NotFound { .. } => return .None }
+    let id = std.num.parse_u64(parts.after.split("/")[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(id)
+}
+
+/// The most severe status among `checks`, for a pull request's badge.
+pub fn rollup_status(checks: Vec<CheckRun>) -> Option<CheckStatus> {
+    let worst: Option<CheckStatus> = .None
+    for check in checks {
+        if worst is .Some(w) && severity(w) >= severity(check.status) { continue }
+        worst = .Some(check.status)
+    }
+    worst
+}
+
+fn severity(status: CheckStatus) -> u64 {
+    match status {
+        .Success => 0
+        .Skipped => 1
+        .Neutral => 2
+        .Cancelled => 3
+        .Pending => 4
+        .Failure => 5
+    }
+}

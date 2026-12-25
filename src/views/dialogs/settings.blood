@@ -1,0 +1,335 @@
+/// Preferences and Repository Settings: their messages, the Preferences frame and its plain tabs.
+namespace graft.dialogs.settings
+
+/// A preference that is a single checkbox.
+@derive(Copy, Eq)
+pub enum Switch {
+    ConfirmDiscard
+    ConfirmDiscardPermanently
+    ConfirmForcePush
+    ConfirmBranchDelete
+    ConfirmRepoRemoval
+    ConfirmUndo
+    ConfirmStashOverwrite
+    BackgroundFetch
+    DiffCheckmarks
+    AbsoluteDates
+    HideWhitespaceChanges
+    HideWhitespaceHistory
+}
+
+pub enum Msg {
+    ShowTab(graft.SettingsTab)
+    ImportGitHub
+    ImportOrigin
+    LoginOrigin
+    SignIn
+    SignOut(str)
+    RefreshApps
+    PickEditor(str)
+    PickShell(str)
+    SaveGit
+    PickModel(str)
+    RefreshModels
+    ScrollModels(f32)
+    PickTheme(graft.git.ThemePreference)
+    Toggle(Switch)
+    About
+    ShowRepoTab(graft.RepoSettingsTab)
+    AddRemote
+    RemoveRemote(str)
+    SetFork(graft.git.ForkBehavior)
+    SaveRepo
+}
+
+/// State only this view uses.
+@derive(Copy)
+pub struct Local {
+    pub model_scroll: f32 = 0.0
+    /// Set by Refresh in Integrations; the main loop looks for editors and shells, then clears it.
+    pub detect_apps: bool = false
+}
+
+const PREFS_W: f32 = 640.0
+const PREFS_NAV_W: f32 = 170.0
+const PREFS_PAD: f32 = 20.0
+
+pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    match s.dialog {
+        .Preferences { tab } => preferences(s, t, mut v, tab)
+        .RepositorySettings { tab, draft_fork_behavior } => repository(s, t, mut v, tab, draft_fork_behavior)
+        _ => ()
+    }
+}
+
+pub fn update(mut s: graft.AppState, move m: Msg, mut _cmds: ui.Cmds<graft.Msg>) {
+    match move m {
+        .ShowTab(tab) => show_tab(mut s, tab)
+        .ImportGitHub => { s.send_bg(.DiscoverGitHubAccount); s.push_toast("Looking for a GitHub CLI login…", false) }
+        .ImportOrigin => { s.send_bg(.DiscoverOriginAccount); s.push_toast("Looking for an Origin CLI login…", false) }
+        .LoginOrigin => { s.send_bg(.LoginOriginBrowser { hostname: .None }); s.push_toast("Opening Origin sign-in in browser…", false) }
+        .SignIn => sign_in(mut s)
+        .SignOut(id) => {
+            s.store.accounts.retain { a => a.id != id }
+            s.remote_repos.retain { r => r.account_id != id }
+            s.save_prefs()
+        }
+        .RefreshApps => s.settings_ui.detect_apps = true
+        .PickEditor(id) => { s.store.prefs.selected_editor_id = move id; s.save_prefs() }
+        .PickShell(id) => { s.store.prefs.selected_shell_id = move id; s.save_prefs() }
+        .SaveGit => save_git(mut s)
+        .PickModel(spec) => { s.store.prefs.opencode_model = move spec; s.save_prefs() }
+        .RefreshModels => s.request_opencode_models()
+        .ScrollModels(y) => s.settings_ui.model_scroll = y
+        .PickTheme(theme) => { s.store.prefs.theme = theme; s.save_prefs() }
+        .Toggle(which) => { toggle(mut s.store.prefs, which); s.save_prefs() }
+        .About => { s.dismiss_dialog(); s.dialog = .About }
+        .ShowRepoTab(tab) => if s.dialog is .RepositorySettings { draft_fork_behavior, .. } { s.dialog = .RepositorySettings { tab, draft_fork_behavior } }
+        .SetFork(draft_fork_behavior) => if s.dialog is .RepositorySettings { tab, .. } { s.dialog = .RepositorySettings { tab, draft_fork_behavior } }
+        .AddRemote => add_remote(mut s)
+        .RemoveRemote(name) => remove_remote(mut s, name)
+        .SaveRepo => save_repository(mut s)
+    }
+}
+
+fn show_tab(mut s: graft.AppState, target: graft.SettingsTab) {
+    let .Preferences { tab } = s.dialog else { return }
+    if tab == target { return }
+    if tab == .Accounts || target == .Accounts {
+        forget_token(mut s)
+        s.modal_field_3.set("")
+    }
+    if target == .Git {
+        s.modal_field_1.set(s.store.prefs.git_user_name)
+        s.modal_field_2.set(s.store.prefs.git_user_email)
+        s.modal_field_3.set(s.store.prefs.default_branch_name)
+        s.remote_url_input.set(s.store.prefs.clone_base_dir)
+    } else if target == .Ai {
+        s.model_filter.set("")
+        s.settings_ui.model_scroll = 0.0
+        if s.opencode_models.is_empty() && !s.loading_opencode_models { s.request_opencode_models() }
+    }
+    s.dialog = .Preferences { tab: target }
+}
+
+fn switch_on(p: graft.git.AppPrefs, which: Switch) -> bool {
+    match which {
+        .ConfirmDiscard => p.confirm_discard_changes
+        .ConfirmDiscardPermanently => p.confirm_discard_changes_permanently
+        .ConfirmForcePush => p.confirm_force_push
+        .ConfirmBranchDelete => p.confirm_branch_delete
+        .ConfirmRepoRemoval => p.confirm_repo_removal
+        .ConfirmUndo => p.confirm_undo_commit
+        .ConfirmStashOverwrite => p.confirm_stash_overwrite
+        .BackgroundFetch => p.background_fetch_enabled
+        .DiffCheckmarks => p.show_diff_checkmarks
+        .AbsoluteDates => p.prefer_absolute_dates
+        .HideWhitespaceChanges => p.hide_whitespace_changes
+        .HideWhitespaceHistory => p.hide_whitespace_history
+    }
+}
+
+fn toggle(mut p: graft.git.AppPrefs, which: Switch) {
+    let on = !switch_on(p, which)
+    match which {
+        .ConfirmDiscard => p.confirm_discard_changes = on
+        .ConfirmDiscardPermanently => p.confirm_discard_changes_permanently = on
+        .ConfirmForcePush => p.confirm_force_push = on
+        .ConfirmBranchDelete => p.confirm_branch_delete = on
+        .ConfirmRepoRemoval => p.confirm_repo_removal = on
+        .ConfirmUndo => p.confirm_undo_commit = on
+        .ConfirmStashOverwrite => p.confirm_stash_overwrite = on
+        .BackgroundFetch => p.background_fetch_enabled = on
+        .DiffCheckmarks => p.show_diff_checkmarks = on
+        .AbsoluteDates => p.prefer_absolute_dates = on
+        .HideWhitespaceChanges => p.hide_whitespace_changes = on
+        .HideWhitespaceHistory => p.hide_whitespace_history = on
+    }
+}
+
+/// The name of a tab, which also keys its scroll position.
+fn tab_name(tab: graft.SettingsTab) -> str {
+    match tab {
+        .Accounts => "Accounts"
+        .Integrations => "Integrations"
+        .Git => "Git"
+        .Ai => "AI"
+        .Appearance => "Appearance"
+        .Prompts => "Prompts"
+        .Advanced => "Advanced"
+    }
+}
+
+fn preferences(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, tab: graft.SettingsTab) {
+    let body_h = std.num.min(420.0, graft.shell.dialog_max_h(v) - graft.shell.DIALOG_HEADER_H - graft.shell.DIALOG_FOOTER_H)
+    let w = graft.shell.dialog_w(v, PREFS_W) - PREFS_NAV_W - PREFS_PAD * 2.0
+    graft.shell.modal(mut v, t, "Preferences", PREFS_W) { mut v =>
+        graft.shell.dialog_header(mut v, t, "Preferences")
+        v.row("prefs", ui.Box { h: graft.kit.pt(body_h) }) { mut v =>
+            v.scroll("nav", ui.Box { w: graft.kit.pt(PREFS_NAV_W - 1.0), h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, right: 9.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+                nav(mut v, t, tab, .Accounts, graft.icons.PEOPLE)
+                nav(mut v, t, tab, .Integrations, graft.icons.CODE)
+                nav(mut v, t, tab, .Git, graft.icons.GIT_COMMIT)
+                nav(mut v, t, tab, .Ai, graft.icons.SPARKLE)
+                nav(mut v, t, tab, .Appearance, graft.icons.EYE)
+                nav(mut v, t, tab, .Prompts, graft.icons.PROMPT)
+                nav(mut v, t, tab, .Advanced, graft.icons.GEAR)
+            }
+            graft.kit.v_line(mut v, "nav-line", t.border)
+            v.scroll("content-${tab_name(tab)}", ui.Box { h: .Fill, pad: ui.Insets.all(PREFS_PAD) }) { mut v =>
+                match tab {
+                    .Accounts => accounts_tab(s, t, mut v, w)
+                    .Integrations => integrations_tab(s, t, mut v)
+                    .Git => git_tab(s, t, mut v)
+                    .Ai => ai_tab(s, t, mut v, w)
+                    .Appearance => appearance_tab(s, t, mut v, w)
+                    .Prompts => prompts_tab(s, t, mut v)
+                    .Advanced => advanced_tab(s, t, mut v)
+                }
+            }
+        }
+        graft.shell.dialog_footer(mut v, t) { mut v =>
+            graft.kit.link(mut v, t, "about", "About Graft", graft.theme.ui_medium(), .Settings(.About))
+            graft.kit.grow(mut v, "gap")
+            graft.kit.button(mut v, t, "done", "Done", .Secondary, true, .CloseDialog)
+        }
+    }
+}
+
+fn nav(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, current: graft.SettingsTab, target: graft.SettingsTab, glyph: str) {
+    let name = tab_name(target)
+    graft.shell.nav_item(mut v, t, name, name, glyph, current == target, .Settings(.ShowTab(target)))
+}
+
+fn heading(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, label: str) {
+    graft.kit.line(mut v, "heading-$label", label, graft.theme.ui_semibold(), t.text)
+}
+
+/// A complaint about the field above it; nothing for an empty one.
+pub fn problem(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, text: str) {
+    if !text.is_empty() { graft.kit.para(mut v, key, text, graft.theme.sm(), t.danger) }
+}
+
+/// Items of known widths laid out left to right in rows at most `room` wide.
+pub fn flow(mut v: ui.View<graft.Msg>, key: str, room: f32, gap: f32, widths: [f32], item: |mut ui.View<graft.Msg>, u64| -> ()) {
+    v.col(key, ui.Box { h: .Hug, gap }) { mut v =>
+        let from: u64 = 0
+        while from < widths.len() {
+            let to = from + 1
+            let used = widths[from]
+            while to < widths.len() && used + gap + widths[to] <= room {
+                used += gap + widths[to]
+                to += 1
+            }
+            v.row_ix(from, ui.Box { h: .Hug, gap, align: .Center }) { mut v => for i in from..to { item(mut v, i) } }
+            from = to
+        }
+    }
+}
+
+fn integrations_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let editor = if s.selected_editor() is .Some(e) { e.id.clone() } else { "" }
+    let shell = if s.selected_shell() is .Some(x) { x.id.clone() } else { "" }
+    v.col("integrations", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("header", ui.Box { h: .Hug, align: .Center }) { mut v =>
+            heading(mut v, t, "External editor")
+            graft.kit.button(mut v, t, "refresh", "Refresh", .Secondary, true, .Settings(.RefreshApps))
+        }
+        if s.editors.is_empty() { graft.kit.hint(mut v, t, "no-editors", "No editors found.") }
+        for e in s.editors {
+            let note = if e.bundle_id is .None && e.command != "open" { "CLI (${e.command})" } else { "" }
+            graft.kit.radio_row(mut v, t, "editor-${e.id}", e.name, note, e.id == editor, .Settings(.PickEditor(e.id.clone())))
+        }
+        graft.kit.divider(mut v, t, "between")
+        heading(mut v, t, "Shell")
+        if s.shells.is_empty() { graft.kit.hint(mut v, t, "no-shells", "No shells found.") }
+        for x in s.shells { graft.kit.radio_row(mut v, t, "shell-${x.id}", x.name, "", x.id == shell, .Settings(.PickShell(x.id.clone()))) }
+    }
+}
+
+fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+
+/// What is wrong with each field of the Git tab, empty where nothing is.
+struct GitProblems {
+    name: str
+    email: str
+    branch: str
+    clone_dir: str
+}
+
+fn ref_problem(name: str) -> str { if (try graft.git.validate_ref_name(name)) is .Err(e) { e.message() } else { "" } }
+
+fn git_problems(s: graft.AppState) -> GitProblems {
+    let branch = s.modal_field_3.value.trim()
+    GitProblems {
+        name: if has_line_break(s.modal_field_1.value.trim()) { "Name cannot contain line breaks." } else { "" }
+        email: if has_line_break(s.modal_field_2.value.trim()) { "Email cannot contain line breaks." } else { "" }
+        branch: if branch.is_empty() { "Default branch cannot be empty." } else { ref_problem(branch) }
+        clone_dir: if s.remote_url_input.value.trim().is_empty() { "Clone directory cannot be empty." } else { "" }
+    }
+}
+
+fn GitProblems.none(p: GitProblems) -> bool { p.name.is_empty() && p.email.is_empty() && p.branch.is_empty() && p.clone_dir.is_empty() }
+
+fn save_git(mut s: graft.AppState) {
+    if !git_problems(s).none() { return }
+    s.store.prefs.git_user_name = s.modal_field_1.value.trim()
+    s.store.prefs.git_user_email = s.modal_field_2.value.trim()
+    s.store.prefs.default_branch_name = s.modal_field_3.value.trim()
+    s.store.prefs.clone_base_dir = s.remote_url_input.value.trim()
+    s.save_prefs()
+    s.push_toast("Saved Git settings", false)
+}
+
+fn git_field(mut v: ui.View<graft.Msg>, t: graft.theme.Theme, key: str, label: str, placeholder: str, f: ui.TextField, id: graft.FieldId, wrong: str) {
+    graft.kit.form_field(mut v, t, key, label) { mut v =>
+        graft.kit.input_with(mut v, t, "field", placeholder, f, id, .Some(.Settings(.SaveGit))) { mut _v => {} }
+    }
+    problem(mut v, t, "$key-problem", wrong)
+}
+
+fn git_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    let wrong = git_problems(s)
+    v.col("git", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+        heading(mut v, t, "Git")
+        git_field(mut v, t, "name", "Name", "(unset)", s.modal_field_1, .Modal1, wrong.name)
+        git_field(mut v, t, "email", "Email", "(unset)", s.modal_field_2, .Modal2, wrong.email)
+        git_field(mut v, t, "branch", "Default branch", "main", s.modal_field_3, .Modal3, wrong.branch)
+        git_field(mut v, t, "clone-dir", "Clone directory", "/path/to/repos", s.remote_url_input, .RemoteUrl, wrong.clone_dir)
+        v.row("save-row", ui.Box { h: .Hug, justify: .End }) { mut v =>
+            graft.kit.button(mut v, t, "save", "Save Git Settings", .Primary, wrong.none(), .Settings(.SaveGit))
+        }
+    }
+}
+
+fn switches(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>, title: str, items: [(Switch, str)]) {
+    v.col("switches", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        heading(mut v, t, title)
+        for i in 0..items.len() {
+            let (which, label) = items[i]
+            graft.kit.checkbox_row(mut v, t, "switch-$i", label, switch_on(s.store.prefs, which), .Settings(.Toggle(which)))
+        }
+    }
+}
+
+fn prompts_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    switches(s, t, mut v, "Prompts", [
+        (.ConfirmDiscard, "Show confirmation when discarding changes"),
+        (.ConfirmDiscardPermanently, "Show confirmation when discarding changes permanently"),
+        (.ConfirmForcePush, "Show confirmation when force pushing"),
+        (.ConfirmBranchDelete, "Show confirmation when deleting a branch"),
+        (.ConfirmRepoRemoval, "Show confirmation when removing a repository"),
+        (.ConfirmUndo, "Show confirmation when undoing a commit"),
+        (.ConfirmStashOverwrite, "Show confirmation when overwriting a stash"),
+        (.BackgroundFetch, "Fetch changes in the background"),
+    ])
+}
+
+fn advanced_tab(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) {
+    switches(s, t, mut v, "Advanced", [
+        (.DiffCheckmarks, "Show diff check marks"),
+        (.AbsoluteDates, "Prefer absolute dates"),
+        (.HideWhitespaceChanges, "Hide whitespace changes in diffs"),
+        (.HideWhitespaceHistory, "Hide whitespace changes in history"),
+    ])
+}

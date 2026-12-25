@@ -1,0 +1,430 @@
+/// Graft's colours: OpenCode's tokens laid out along GitHub Desktop's surfaces.
+namespace graft.theme
+
+pub struct Theme {
+    pub dark: bool
+    pub bg: ui.Color
+    pub box_bg: ui.Color
+    pub box_alt_bg: ui.Color
+    pub box_hover_bg: ui.Color
+    pub box_selected_bg: ui.Color
+    pub box_selected_active_bg: ui.Color
+    pub raised_bg: ui.Color
+    pub hover_overlay: ui.Color
+    pub border: ui.Color
+    pub border_muted: ui.Color
+    pub border_contrast: ui.Color
+    pub focus: ui.Color
+    pub overlay_scrim: ui.Color
+    pub foldout_scrim: ui.Color
+    pub text: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub text_on_accent: ui.Color
+    pub link: ui.Color
+    pub toolbar_bg: ui.Color
+    pub toolbar_border: ui.Color
+    pub toolbar_hover_bg: ui.Color
+    pub toolbar_active_bg: ui.Color
+    pub toolbar_active_text: ui.Color
+    pub toolbar_text: ui.Color
+    pub toolbar_secondary: ui.Color
+    pub toolbar_badge_bg: ui.Color
+    pub tab_bg: ui.Color
+    pub tab_hover_bg: ui.Color
+    pub tab_active_bar: ui.Color
+    pub tab_count_bg: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub secondary_btn_bg: ui.Color
+    pub secondary_btn_hover_bg: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub danger_border: ui.Color
+    pub warning: ui.Color
+    pub warning_bg: ui.Color
+    pub warning_border: ui.Color
+    pub success: ui.Color
+    pub success_bg: ui.Color
+    pub success_border: ui.Color
+    pub status_new: ui.Color
+    pub status_modified: ui.Color
+    pub status_deleted: ui.Color
+    pub status_renamed: ui.Color
+    pub status_conflicted: ui.Color
+    pub diff_bg: ui.Color
+    pub diff_gutter_bg: ui.Color
+    pub diff_border: ui.Color
+    pub diff_line_num: ui.Color
+    pub diff_add_bg: ui.Color
+    pub diff_add_gutter_bg: ui.Color
+    pub diff_add_word_bg: ui.Color
+    pub diff_add_text: ui.Color
+    pub diff_del_bg: ui.Color
+    pub diff_del_gutter_bg: ui.Color
+    pub diff_del_word_bg: ui.Color
+    pub diff_del_text: ui.Color
+    pub diff_hunk_bg: ui.Color
+    pub diff_hunk_gutter_bg: ui.Color
+    pub diff_hunk_text: ui.Color
+    pub diff_selected_bar: ui.Color
+    pub diff_unselected_bar: ui.Color
+    pub diff_empty_bg: ui.Color
+    pub syn_keyword: ui.Color
+    pub syn_string: ui.Color
+    pub syn_comment: ui.Color
+    pub syn_type: ui.Color
+    pub syn_function: ui.Color
+    pub syn_property: ui.Color
+    pub syn_number: ui.Color
+    pub syn_variable: ui.Color
+    pub syn_punctuation: ui.Color
+    pub syn_operator: ui.Color
+    pub syn_regex: ui.Color
+    pub badge_bg: ui.Color
+    pub badge_text: ui.Color
+    pub co_author_bg: ui.Color
+    pub co_author_border: ui.Color
+    pub suggested_bg: ui.Color
+    pub graph0: ui.Color
+    pub graph1: ui.Color
+    pub graph2: ui.Color
+    pub graph3: ui.Color
+    pub graph4: ui.Color
+    pub graph5: ui.Color
+    pub layer_01: ui.Color
+    pub layer_02: ui.Color
+}
+
+fn make_dark() -> Theme {
+    Theme {
+        dark: true
+        bg: hex(0x161616)
+        box_bg: hex(0x121212)
+        box_alt_bg: hex(0x1c1c1c)
+        box_hover_bg: hex(0x484848)
+        box_selected_bg: hex(0x2e2e2e)
+        box_selected_active_bg: hex(0x3b5cf6)
+        raised_bg: hex(0x242424)
+        hover_overlay: hexa(0xffffff, 0.0588)
+        border: hexa(0xffffff, 0.1020)
+        border_muted: hexa(0xffffff, 0.0784)
+        border_contrast: hexa(0xffffff, 0.2000)
+        focus: hex(0xa2bcff)
+        overlay_scrim: hexa(0x000000, 0.6000)
+        foldout_scrim: hexa(0x000000, 0.3200)
+        text: hex(0xfafafa)
+        text_secondary: hex(0xaeaeae)
+        text_muted: hex(0x9e9e9e)
+        text_on_accent: hex(0xffffff)
+        link: hex(0xa2bcff)
+        toolbar_bg: hex(0x080808)
+        toolbar_border: hexa(0xffffff, 0.1020)
+        toolbar_hover_bg: hex(0x464646)
+        toolbar_active_bg: hex(0x161616)
+        toolbar_active_text: hex(0xfafafa)
+        toolbar_text: hex(0xfafafa)
+        toolbar_secondary: hex(0xaeaeae)
+        toolbar_badge_bg: hex(0x2e2e2e)
+        tab_bg: hex(0x121212)
+        tab_hover_bg: hex(0x484848)
+        tab_active_bar: hex(0x3b5cf6)
+        tab_count_bg: hex(0x2e2e2e)
+        accent: hex(0x3b5cf6)
+        accent_hover: hex(0x3655e5)
+        secondary_btn_bg: hex(0x4e4e4e)
+        secondary_btn_hover_bg: hex(0x656565)
+        danger: hex(0xf17471)
+        danger_bg: hex(0x461516)
+        danger_border: hex(0x97252b)
+        warning: hex(0xf2cf76)
+        warning_bg: hex(0x4b4025)
+        warning_border: hex(0xac8833)
+        success: hex(0x6bd586)
+        success_bg: hex(0x14361d)
+        success_border: hex(0x1d783c)
+        status_new: hex(0x6bd586)
+        status_modified: hex(0xf2cf76)
+        status_deleted: hex(0xf17471)
+        status_renamed: hex(0x7698fd)
+        status_conflicted: hex(0xfc533a)
+        diff_bg: hex(0x161616)
+        diff_gutter_bg: hex(0x161616)
+        diff_border: hexa(0xffffff, 0.1020)
+        diff_line_num: hex(0x808080)
+        diff_add_bg: hex(0x091b09)
+        diff_add_gutter_bg: hex(0x012502)
+        diff_add_word_bg: hex(0x357444)
+        diff_add_text: hex(0x6bd586)
+        diff_del_bg: hex(0x2b0b09)
+        diff_del_gutter_bg: hex(0x3d0501)
+        diff_del_word_bg: hex(0x883a38)
+        diff_del_text: hex(0xf17471)
+        diff_hunk_bg: hex(0x151820)
+        diff_hunk_gutter_bg: hex(0x181d2a)
+        diff_hunk_text: hex(0xaeaeae)
+        diff_selected_bar: hex(0x3b5cf6)
+        diff_unselected_bar: hex(0x3a3a3a)
+        diff_empty_bg: hex(0x1a1a1a)
+        syn_keyword: hex(0xf799c6)
+        syn_string: hex(0x96e3a6)
+        syn_comment: hex(0xaeaeae)
+        syn_type: hex(0x9e99f7)
+        syn_function: hex(0xffc1a4)
+        syn_property: hex(0xfacffe)
+        syn_number: hex(0x93e9f6)
+        syn_variable: hex(0xededed)
+        syn_punctuation: hex(0x707070)
+        syn_operator: hex(0x707070)
+        syn_regex: hex(0xa0a0a0)
+        badge_bg: hex(0x2e2e2e)
+        badge_text: hex(0xfafafa)
+        co_author_bg: hex(0x021945)
+        co_author_border: hex(0x2c47c8)
+        suggested_bg: hex(0x0f1731)
+        graph0: hex(0x034cff)
+        graph1: hex(0xc8ffc4)
+        graph2: hex(0xedb2f1)
+        graph3: hex(0xffd6d0)
+        graph4: hex(0xffb224)
+        graph5: hex(0x0091ff)
+        layer_01: hex(0x242424)
+        layer_02: hex(0x2e2e2e)
+    }
+}
+
+fn make_light() -> Theme {
+    Theme {
+        dark: false
+        bg: hex(0xffffff)
+        box_bg: hex(0xffffff)
+        box_alt_bg: hex(0xf6f8fa)
+        box_hover_bg: hex(0xf6f8fa)
+        box_selected_bg: hex(0xeaeef2)
+        box_selected_active_bg: hex(0x0969da)
+        raised_bg: hex(0xffffff)
+        hover_overlay: hexa(0x000000, 0.0500)
+        border: hex(0xd0d7de)
+        border_muted: hex(0xe1e4e8)
+        border_contrast: hex(0x8c959f)
+        focus: hex(0x0969da)
+        overlay_scrim: hexa(0x000000, 0.4000)
+        foldout_scrim: hexa(0x000000, 0.1600)
+        text: hex(0x1f2328)
+        text_secondary: hex(0x57606a)
+        text_muted: hex(0x57606a)
+        text_on_accent: hex(0xffffff)
+        link: hex(0x0550ae)
+        toolbar_bg: hex(0x24292f)
+        toolbar_border: hex(0x161b22)
+        toolbar_hover_bg: hex(0x32383f)
+        toolbar_active_bg: hex(0xffffff)
+        toolbar_active_text: hex(0x1f2328)
+        toolbar_text: hex(0xffffff)
+        toolbar_secondary: hex(0x9ca3af)
+        toolbar_badge_bg: hex(0x3b434b)
+        tab_bg: hex(0xffffff)
+        tab_hover_bg: hex(0xf6f8fa)
+        tab_active_bar: hex(0x0969da)
+        tab_count_bg: hex(0xeaeef2)
+        accent: hex(0x0969da)
+        accent_hover: hex(0x0860ca)
+        secondary_btn_bg: hex(0xf6f8fa)
+        secondary_btn_hover_bg: hex(0xf0f2f5)
+        danger: hex(0xb82d35)
+        danger_bg: hex(0xfceceb)
+        danger_border: hex(0xf2bbb7)
+        warning: hex(0x7d5300)
+        warning_bg: hex(0xfefaec)
+        warning_border: hex(0xf7e5b5)
+        success: hex(0x116329)
+        success_bg: hex(0xe7f9ea)
+        success_border: hex(0xb8e9c1)
+        status_new: hex(0x116329)
+        status_modified: hex(0x7d5300)
+        status_deleted: hex(0xb82d35)
+        status_renamed: hex(0x3250df)
+        status_conflicted: hex(0xcf222e)
+        diff_bg: hex(0xffffff)
+        diff_gutter_bg: hex(0xffffff)
+        diff_border: hex(0xd0d7de)
+        diff_line_num: hex(0x57606a)
+        diff_add_bg: hex(0xe3ffe1)
+        diff_add_gutter_bg: hex(0xd9ffd6)
+        diff_add_word_bg: hex(0xb0f5ab)
+        diff_add_text: hex(0x116329)
+        diff_del_bg: hex(0xfef1ee)
+        diff_del_gutter_bg: hex(0xfee0da)
+        diff_del_word_bg: hex(0xfec2b6)
+        diff_del_text: hex(0xb82d35)
+        diff_hunk_bg: hex(0xf4f6f9)
+        diff_hunk_gutter_bg: hex(0xebeef4)
+        diff_hunk_text: hex(0x5c5c5c)
+        diff_selected_bar: hex(0x0969da)
+        diff_unselected_bar: hex(0xdbdbdb)
+        diff_empty_bg: hex(0xf7f7f7)
+        syn_keyword: hex(0xc83d8b)
+        syn_string: hex(0x198b43)
+        syn_comment: hex(0x5c5c5c)
+        syn_type: hex(0x5230c2)
+        syn_function: hex(0xd16427)
+        syn_property: hex(0x8c1896)
+        syn_number: hex(0x007b80)
+        syn_variable: hex(0x171717)
+        syn_punctuation: hex(0x6f6f6f)
+        syn_operator: hex(0x6f6f6f)
+        syn_regex: hex(0x6f6f6f)
+        badge_bg: hex(0xeaeef2)
+        badge_text: hex(0x161616)
+        co_author_bg: hex(0xecf1fe)
+        co_author_border: hex(0xc3d4fd)
+        suggested_bg: hex(0xf3f6fe)
+        graph0: hex(0x034cff)
+        graph1: hex(0x9ff29a)
+        graph2: hex(0xa753ae)
+        graph3: hex(0xaf7871)
+        graph4: hex(0xffb224)
+        graph5: hex(0x0091ff)
+        layer_01: hex(0xfafafa)
+        layer_02: hex(0xf2f2f2)
+    }
+}
+
+fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+fn hexa(rgb: u32, a: f32) -> ui.Color {
+    wash(ui.Color.from_rgb(rgb, 1.0), a, ui.Color.from_rgb(if rgb == 0 { 0xffffff } else { 0x161616 }, 1.0))
+}
+
+/// `c` with the alpha that, blended in linear light over `base`, looks like an sRGB blend at `a`.
+pub fn wash(c: ui.Color, a: f32, base: ui.Color) -> ui.Color {
+    let want = ui.Color.mix_srgb(base, c, a)
+    let dr = c.r - base.r
+    let dg = c.g - base.g
+    let db = c.b - base.b
+    let ar = std.f32.abs(dr)
+    let ag = std.f32.abs(dg)
+    let ab = std.f32.abs(db)
+    let alpha = if ar >= ag && ar >= ab && ar > 0.0 {
+        (want.r - base.r) / dr
+    } else if ag >= ab && ag > 0.0 {
+        (want.g - base.g) / dg
+    } else if ab > 0.0 {
+        (want.b - base.b) / db
+    } else {
+        a
+    }
+    c.with_alpha(std.num.clamp(alpha, 0.0, 1.0))
+}
+
+/// `wash` over the window's own background: how every translucent colour in a view is made.
+pub fn Theme.wash(t: Theme, c: ui.Color, a: f32) -> ui.Color { wash(c, a, t.bg) }
+
+pub fn Theme.for_mode(dark: bool) -> Theme { if dark { make_dark() } else { make_light() } }
+
+/// The strip above the toolbar that holds the window's own buttons, as `0xRRGGBB`.
+pub fn title_bar_rgb(dark: bool) -> u32 { if dark { 0x080808 } else { 0x2b3137 } }
+
+pub const TOOLBAR_H: f32 = 50.0
+pub const TAB_BAR_H: f32 = 29.0
+/// The gap the sidebar's resize handle leaves left of the content.
+pub const CONTENT_INSET: f32 = 4.0
+pub const FILE_ROW_H: f32 = 29.0
+pub const COMMIT_ROW_H: f32 = 58.0
+pub const DIFF_LINE_H: f32 = 20.0
+pub const SIDEBAR_MIN_W: f32 = 200.0
+pub const SIDEBAR_MAX_W: f32 = 520.0
+pub const COMMIT_FILES_MIN_W: f32 = 180.0
+pub const COMMIT_FILES_MAX_W: f32 = 460.0
+pub const CONTROL_H: f32 = 26.0
+pub const RADIUS: f32 = 6.0
+pub const RADIUS_SM: f32 = 4.0
+/// Width of one monospaced character at the diff's size.
+pub const MONO_ADVANCE: f32 = 7.2
+
+/// Font slots, filled at start-up from `assets/fonts`.
+pub const FACE_REGULAR: u8 = 16
+pub const FACE_MEDIUM: u8 = 17
+pub const FACE_SEMIBOLD: u8 = 18
+pub const FACE_MONO: u8 = 19
+pub const FACE_ICONS: u8 = 20
+
+pub fn face(face: u8, size: f32, line: f32) -> ui.Font {
+    ui.Font { face, size_pt: size, explicit_face: true, line_height: line }
+}
+
+/// Body text, and the same size in heavier weights.
+pub fn ui_font() -> ui.Font { face(FACE_REGULAR, 12.0, 16.0) }
+pub fn ui_medium() -> ui.Font { face(FACE_MEDIUM, 12.0, 16.0) }
+pub fn ui_semibold() -> ui.Font { face(FACE_SEMIBOLD, 12.0, 16.0) }
+/// Secondary text.
+pub fn sm() -> ui.Font { face(FACE_REGULAR, 11.0, 15.0) }
+pub fn sm_medium() -> ui.Font { face(FACE_MEDIUM, 11.0, 15.0) }
+pub fn sm_semibold() -> ui.Font { face(FACE_SEMIBOLD, 11.0, 15.0) }
+/// Badges and section labels.
+pub fn xs() -> ui.Font { face(FACE_SEMIBOLD, 10.0, 13.0) }
+/// Dialog titles, empty states and the large numerals.
+pub fn md() -> ui.Font { face(FACE_SEMIBOLD, 14.0, 19.0) }
+pub fn lg() -> ui.Font { face(FACE_SEMIBOLD, 18.0, 24.0) }
+pub fn xl() -> ui.Font { face(FACE_REGULAR, 28.0, 34.0) }
+/// Diff text, its line numbers and small code.
+pub fn diff() -> ui.Font { face(FACE_MONO, 12.0, 20.0) }
+pub fn diff_num() -> ui.Font { face(FACE_MONO, 11.0, 20.0) }
+pub fn mono_sm() -> ui.Font { face(FACE_MONO, 11.0, 15.0) }
+
+/// The colour of commit graph lane `index`.
+pub fn Theme.lane(t: Theme, index: u64) -> ui.Color {
+    match index % 6 {
+        0 => t.graph0
+        1 => t.graph1
+        2 => t.graph2
+        3 => t.graph3
+        4 => t.graph4
+        _ => t.graph5
+    }
+}
+
+pub fn Theme.status_color(t: Theme, k: graft.git.FileStatusKind) -> ui.Color {
+    match k {
+        .New => t.status_new
+        .Untracked => t.status_new
+        .Modified => t.status_modified
+        .Deleted => t.status_deleted
+        .Renamed => t.status_renamed
+        .Copied => t.status_renamed
+        .Conflicted => t.status_conflicted
+    }
+}
+
+pub fn status_icon(k: graft.git.FileStatusKind) -> str {
+    match k {
+        .New => graft.icons.DIFF_ADDED
+        .Untracked => graft.icons.DIFF_ADDED
+        .Modified => graft.icons.DIFF_MODIFIED
+        .Deleted => graft.icons.DIFF_REMOVED
+        .Renamed => graft.icons.DIFF_RENAMED
+        .Copied => graft.icons.DIFF_RENAMED
+        .Conflicted => graft.icons.ALERT
+    }
+}
+
+pub fn Theme.check_color(t: Theme, k: graft.git.CheckStatus) -> ui.Color {
+    match k {
+        .Success => t.success
+        .Failure => t.danger
+        .Pending => t.warning
+        _ => t.text_secondary
+    }
+}
+
+pub fn check_icon(k: graft.git.CheckStatus) -> str {
+    match k {
+        .Success => graft.icons.CHECK
+        .Failure => graft.icons.X
+        .Pending => graft.icons.DOT_FILL
+        _ => graft.icons.CLOCK
+    }
+}
+
+/// `a` moved a fraction `f` of the way to `b`.
+pub fn mix(a: ui.Color, b: ui.Color, f: f32) -> ui.Color { ui.Color.mix_srgb(a, b, f) }

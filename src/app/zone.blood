@@ -1,0 +1,60 @@
+/// The local time zone as a table, so views can turn any past time into local time without the clock.
+namespace graft
+
+const MONTH_SECS: i64 = 2592000
+/// 1980, before any commit worth showing to the minute.
+const ZONE_START: i64 = 315532800
+
+/// From `since` on, clocks were `offset` seconds east of UTC.
+@derive(Copy, Eq, Show)
+pub struct ZoneShift {
+    since: i64
+    offset: i64
+}
+
+/// The zone's shifts, oldest first; empty means UTC.
+pub struct ZoneTable {
+    shifts: Vec<ZoneShift> = []
+}
+
+pub fn ZoneTable.fixed(offset: i64) -> ZoneTable { ZoneTable { shifts: [ZoneShift { since: ZONE_START, offset }] } }
+
+/// Seconds east of UTC at `epoch`.
+pub fn ZoneTable.offset_at(z: ZoneTable, epoch: i64) -> i64 {
+    let offset: i64 = 0
+    for i in 0..z.shifts.len() {
+        if i > 0 && z.shifts[i].since > epoch { break }
+        offset = z.shifts[i].offset
+    }
+    offset
+}
+
+fn offset_now(epoch: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.zone_offset(std.time.Timestamp { ns: epoch * 1000000000 }) ?? 0 }
+
+/// Read the system's zone up to a year after `now`.
+pub fn ZoneTable.read(now: i64) -> ZoneTable needs { std.sys.Clock } {
+    let z = ZoneTable.fixed(offset_now(ZONE_START))
+    let at = ZONE_START
+    let offset = offset_now(at)
+    while at < now + 12 * MONTH_SECS {
+        let next = at + MONTH_SECS
+        let after = offset_now(next)
+        if after != offset {
+            let low = at
+            let high = next
+            while high - low > 1 {
+                let mid = low + (high - low) / 2
+                if offset_now(mid) == offset { low = mid } else { high = mid }
+            }
+            z.shifts.push(ZoneShift { since: high, offset: after })
+            offset = after
+        }
+        at = next
+    }
+    z
+}
+
+/// `epoch` as "2 hours ago" or, when `absolute`, in full.
+pub fn AppState.time_text(s: AppState, epoch: i64, absolute: bool) -> str {
+    graft.git.format_timestamp(epoch, absolute, s.clock_secs.to_i64(), s.zone.offset_at(epoch))
+}

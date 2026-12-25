@@ -1,0 +1,486 @@
+namespace graft.diff_view
+
+const PANE_W: f32 = 900.0
+const PANE_H: f32 = 600.0
+const FILE: str = "apps/desktop/src/diff_view.rs"
+
+priv fn demo() -> graft.AppState {
+    let s = graft.AppState {}
+    s.load_demo_fixture(true)
+    prepare(mut s)
+    s
+}
+
+/// The demo with a worker to send to, a repository that is there and nothing under way.
+priv fn live() -> graft.AppState {
+    let s = demo()
+    s.fixture_mode = false
+    s.worker_up = true
+    s.progress = .None
+    s.effects.clear()
+    for r in mut s.store.repositories { r.missing = false }
+    s
+}
+
+priv fn send(mut s: graft.AppState, move m: Msg) {
+    let cmds = ui.Cmds.new<graft.Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+priv fn line(kind: graft.git.DiffLineKind, text: str, flat: u64) -> graft.git.DiffLine {
+    graft.git.DiffLine {
+        kind
+        old_line: if kind == .Added { .None } else { .Some(flat.to_u32() + 1) }
+        new_line: if kind == .Removed { .None } else { .Some(flat.to_u32() + 1) }
+        text: text.clone()
+        flat_index: flat
+    }
+}
+
+/// A hunk whose lines are written as in a patch: " same", "-old", "+new".
+priv fn hunk(lines: [str], first: u64) -> graft.git.DiffHunk {
+    let out: Vec<graft.git.DiffLine> = []
+    for i in 0..lines.len() {
+        let kind: graft.git.DiffLineKind = match lines[i].byte(0) { '-' => .Removed, '+' => .Added, _ => .Context }
+        out.push(line(kind, lines[i][1..lines[i].len()].clone(), first + i))
+    }
+    graft.git.DiffHunk { header: "@@ -1 +1 @@", lines: move out }
+}
+
+priv fn text_diff(move hunks: Vec<graft.git.DiffHunk>) -> graft.git.FileDiffData {
+    let n: u64 = 0
+    for h in hunks { n += h.lines.len() }
+    graft.git.FileDiffData { path: FILE, kind: .Text { hunks: move hunks, max_line_number: 1, is_eof_newline_changed: false, total_lines: n } }
+}
+
+/// Shows `d` as the diff of the selected working tree file.
+priv fn show(mut s: graft.AppState, move d: graft.git.FileDiffData) {
+    s.active_change_path = .Some(d.path.clone())
+    s.active_diff = .Some(move d)
+    s.diff_revision += 1
+    if s.change_index(FILE) is .Some(i) { s.status.files[i].selection = .All }
+    prepare(mut s)
+}
+
+priv fn picked_lines(s: graft.AppState) -> str {
+    let .Some(i) = s.change_index(FILE) else { return "?" }
+    match s.status.files[i].selection {
+        .All => "all"
+        .None => "none"
+        .Partial(lines) => {
+            let out: Vec<str> = []
+            for n in lines { out.push("$n") }
+            std.text.join(out, " ")
+        }
+    }
+}
+
+priv fn select(mut s: graft.AppState, move selection: graft.git.LineSelection) {
+    if s.change_index(FILE) is .Some(i) { s.status.files[i].selection = move selection }
+}
+
+priv fn rows_text(l: Layout) -> str {
+    let out: Vec<str> = []
+    for r in l.rows {
+        let old = if r.old == NO_LINE { "." } else { "${r.old}" }
+        let new = if r.new == NO_LINE { "." } else { "${r.new}" }
+        out.push(if r.is_header() { "@" } else { "$old:$new" })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn copied(s: graft.AppState) -> str {
+    let i = s.effects.len()
+    while i > 0 {
+        i -= 1
+        if s.effects[i] is .Copy(text) { return text.clone() }
+    }
+    ""
+}
+
+// A pane in a window without a screen.
+
+priv fn paint(s: graft.AppState, mut v: ui.View<graft.Msg>) {
+    v.col("root", ui.Box { w: .Fixed { pt: PANE_W }, h: .Fixed { pt: PANE_H } }) { mut v => changes_pane(s, graft.theme.Theme.for_mode(true), mut v, PANE_W, PANE_H) }
+}
+
+priv fn on(mut s: graft.AppState, move msg: graft.Msg, move cmds: ui.Cmds<graft.Msg>) -> ui.Cmds<graft.Msg> {
+    graft.update(mut s, move msg, mut cmds)
+    prepare(mut s)
+    cmds
+}
+
+priv fn open(s: graft.AppState) -> ui.Scene<graft.Msg> {
+    let w = ui.Scene.open<graft.Msg>(4096, PANE_W, PANE_H)
+    w.prefer(.Instant)
+    show_frame(mut w, s)
+    w
+}
+
+priv fn show_frame(mut w: ui.Scene<graft.Msg>, s: graft.AppState) {
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, paint)
+}
+
+priv fn feed(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, event: ui.Input) {
+    w.input_with(mut s, event, paint, on)
+    show_frame(mut w, s)
+}
+
+priv fn parts() -> ui.Id { ui.key("root").child("file-diff").child("parts") }
+
+/// The top of row `i` of the diff, in window coordinates.
+priv fn row_y(i: u64) -> f32 { HEADER_H + i.to_f32() * ROW_H }
+
+priv fn click(mut w: ui.Scene<graft.Msg>, mut s: graft.AppState, x: f32, y: f32) {
+    feed(mut w, mut s, .Down { x, y })
+    feed(mut w, mut s, .Up { x, y })
+}
+
+test "a unified layout has a row per line under each hunk header" {
+    let d = text_diff([hunk([" a", "-b", "+c"], 0), hunk(["+wide one"], 3)])
+    let l = Layout.of(d, Stamp {}, false)
+    assert rows_text(l) == "@ 0:0 1:1 2:2 @ 0:0"
+    assert l.columns == 8
+    assert l.hunks.len() == 2 && l.hunks[1].row == 4
+    assert l.hunks[0].first == 1 && l.hunks[0].last == 2 && l.hunks[0].changed == 2
+}
+
+test "a split layout pairs removed lines with the added ones after them" {
+    let d = text_diff([hunk([" a", "-b", "-c", "+d", " e", "+f", "-g", "+h", "+i"], 0)])
+    assert rows_text(Layout.of(d, Stamp {}, true)) == "@ 0:0 1:3 2:. 4:4 .:5 6:7 .:8"
+}
+
+test "the cached rows follow the diff, the layout switch and the search" {
+    let s = demo()
+    assert s.diff_ui.layout.rows.len() == 14
+    send(mut s, .SetMode(.Split))
+    assert s.diff_ui.layout.split && s.diff_ui.layout.rows.len() == 11
+    s.diff_search_open = true
+    s.diff_search.set("line")
+    prepare(mut s)
+    assert s.diff_ui.found.rows.len() > 0
+    send(mut s, .CloseFind)
+    assert s.diff_ui.found.rows.is_empty()
+    show(mut s, text_diff([hunk(["+only"], 0)]))
+    assert s.diff_ui.layout.rows.len() == 2
+}
+
+test "the hunk box is checked, mixed or empty with its lines" {
+    let d = text_diff([hunk([" a", "-b", "+c"], 0), hunk(["+d"], 3)])
+    let l = Layout.of(d, Stamp {}, false)
+    assert l.hunks[0].check(.All) == .On && l.hunks[0].check(.None) == .Off
+    assert l.hunks[0].check(.Partial([1, 3])) == .Mixed && l.hunks[0].check(.Partial([1, 2])) == .On && l.hunks[0].check(.Partial([3])) == .Off
+}
+
+test "toggling a hunk fills it before it empties it" {
+    let s = demo()
+    show(mut s, text_diff([hunk([" a", "-b", "+c"], 0), hunk(["+d"], 3)]))
+    select(mut s, .Partial([1]))
+    send(mut s, .ToggleHunk(0))
+    assert picked_lines(s) == "1 2"
+    send(mut s, .ToggleHunk(1))
+    assert picked_lines(s) == "all"
+    send(mut s, .ToggleHunk(0))
+    assert picked_lines(s) == "3"
+}
+
+test "dragging down the gutter gives every line passed the first one's new state" {
+    let s = demo()
+    show(mut s, text_diff([hunk(["-a", "-b", " c", "+d", "+e"], 0)]))
+    send(mut s, .GutterDown(0))
+    assert picked_lines(s) == "1 3 4"
+    send(mut s, .GutterTo { from: 1, to: 4, side: .Old })
+    assert picked_lines(s) == "4"
+    send(mut s, .GutterTo { from: 1, to: 2, side: .Old })
+    assert picked_lines(s) == "3 4"
+    send(mut s, .GutterUp)
+    assert s.drag is .None && picked_lines(s) == "3 4"
+    send(mut s, .GutterTo { from: 1, to: 5, side: .Old })
+    assert picked_lines(s) == "3 4"
+}
+
+test "a cancelled gutter drag puts the selection back" {
+    let s = demo()
+    show(mut s, text_diff([hunk(["-a", "-b", "+c"], 0)]))
+    send(mut s, .GutterDown(2))
+    send(mut s, .GutterTo { from: 3, to: 1, side: .Old })
+    assert picked_lines(s) == "none"
+    send(mut s, .GutterCancel)
+    assert picked_lines(s) == "all" && s.drag is .None
+}
+
+test "a drag ends when another diff arrives under it" {
+    let s = demo()
+    show(mut s, text_diff([hunk(["-a", "+b"], 0)]))
+    send(mut s, .GutterDown(0))
+    show(mut s, text_diff([hunk(["-a", "+b", "+c"], 0)]))
+    send(mut s, .GutterTo { from: 1, to: 3, side: .Old })
+    assert picked_lines(s) == "all" && s.drag is .None
+}
+
+test "lines cannot be picked in a stash, in history or without whitespace" {
+    let s = demo()
+    assert selectable(s, .Changes) && !selectable(s, .Stash) && !selectable(s, .History)
+    s.store.prefs.hide_whitespace_changes = true
+    assert !selectable(s, .Changes)
+}
+
+test "jumping between hunks wraps round" {
+    let s = demo()
+    show(mut s, text_diff([hunk(["+a", "+b"], 0), hunk(["+c"], 2), hunk(["+d"], 3)]))
+    jump_hunk(mut s, true)
+    assert s.diff_ui.y == 0.0
+    jump_hunk(mut s, true)
+    assert s.diff_ui.y == 60.0
+    jump_hunk(mut s, true)
+    jump_hunk(mut s, true)
+    assert s.diff_ui.y == 0.0
+    jump_hunk(mut s, false)
+    assert s.diff_ui.y == 100.0
+}
+
+test "stepping through matches wraps round and scrolls to them" {
+    let s = demo()
+    let lines: Vec<str> = []
+    for i in 0..60 { lines.push(if i % 20 == 5 { "+needle NEEDLE" } else { " hay" }) }
+    show(mut s, text_diff([hunk(lines, 0)]))
+    s.diff_search_open = true
+    s.diff_search.set("needle")
+    prepare(mut s)
+    assert s.diff_ui.found.rows == [6, 6, 26, 26, 46, 46]
+    send(mut s, .StepMatch { down: false })
+    assert s.diff_search_match_index == 5 && s.diff_ui.y == 46.0 * ROW_H - 120.0
+    send(mut s, .StepMatch { down: true })
+    assert s.diff_search_match_index == 0 && s.diff_ui.y == 0.0
+    s.diff_search.set("hay")
+    send(mut s, .StepMatch { down: true })
+    assert s.diff_search_match_index == 1
+}
+
+test "each diff starts at its top" {
+    let s = demo()
+    send(mut s, .Scroll { x: 0.0, y: 40.0 })
+    assert scroll_of(s, .Changes, FILE).1 == 40.0
+    assert scroll_of(s, .Changes, "other").1 == 0.0 && scroll_of(s, .Stash, FILE).1 == 0.0
+}
+
+test "code is copied without line numbers or signs" {
+    let s = demo()
+    show(mut s, text_diff([hunk([" one two", "-three", "+four"], 0)]))
+    send(mut s, .PickFrom { at: Caret { row: 3, byte: 2 }, side: .Old, clicks: 1 })
+    send(mut s, .PickTo(Caret { row: 1, byte: 4 }))
+    send(mut s, .PickDone)
+    send(mut s, .PickTo(Caret { row: 1, byte: 0 }))
+    send(mut s, .CopyPicked)
+    assert copied(s) == "two\nthree\nfo"
+    send(mut s, .PickFrom { at: Caret { row: 1, byte: 1 }, side: .Old, clicks: 2 })
+    send(mut s, .CopyPicked)
+    assert copied(s) == "one"
+    send(mut s, .PickFrom { at: Caret { row: 1, byte: 1 }, side: .Old, clicks: 3 })
+    send(mut s, .CopyPicked)
+    assert copied(s) == "one two"
+}
+
+test "a hunk is copied as patch text" {
+    let s = demo()
+    show(mut s, text_diff([hunk([" a", "-b", "+c"], 0)]))
+    send(mut s, .CopyHunk(0))
+    assert copied(s) == "@@ -1 +1 @@\n a\n-b\n+c"
+}
+
+test "discarding a hunk asks first, unless that is off" {
+    let s = live()
+    show(mut s, text_diff([hunk([" a", "-b", "+c"], 0), hunk(["+d"], 3)]))
+    s.store.prefs.confirm_discard_changes = true
+    send(mut s, .DiscardHunk(0))
+    assert s.dialog is .DiscardSelectedLines { path, line_count } && path == FILE && line_count == 2
+    assert s.pending_discard_selection is .Some((_, selection)) && selection == .Partial([1, 2])
+    s.dialog = .None
+    s.store.prefs.confirm_discard_changes = false
+    s.outbox.clear()
+    send(mut s, .DiscardHunk(1))
+    assert s.dialog == .None && s.outbox.len() == 1
+    assert s.outbox[0].cmd is .DiscardSelectedLines { selection, .. } && selection == .Partial([3])
+}
+
+test "context grows for the shown file and can be reset" {
+    let s = live()
+    let before = s.context_lines_for(FILE)
+    s.outbox.clear()
+    send(mut s, .ExpandHunks)
+    assert s.context_lines_for(FILE) == before + EXPAND_LINES
+    send(mut s, .ExpandFile)
+    assert s.context_lines_for(FILE) == WHOLE_FILE
+    assert s.outbox.len() == 2 && s.outbox[1].cmd is .LoadWorkingDiff { context_lines, force_large, .. } && context_lines == WHOLE_FILE && force_large
+    send(mut s, .ResetContext)
+    assert s.context_lines_for(FILE) == before
+}
+
+test "hiding whitespace is remembered apart for changes and history" {
+    let s = live()
+    s.outbox.clear()
+    send(mut s, .ToggleWhitespace)
+    assert s.store.prefs.hide_whitespace_changes && !s.store.prefs.hide_whitespace_history
+    assert s.outbox.len() == 1 && s.outbox[0].cmd is .LoadWorkingDiff { hide_whitespace, .. } && hide_whitespace
+    s.active_tab = .History
+    send(mut s, .ToggleWhitespace)
+    assert s.store.prefs.hide_whitespace_history
+}
+
+test "the line menu offers discarding only on a changed line with lines picked" {
+    let s = demo()
+    let changed = line(.Added, "x", 0)
+    assert line_menu(s, FILE, .None).len() == 3
+    let items = line_menu(s, FILE, .Some(changed))
+    assert items.len() == 4 && items[0] is .Action { label, .. } && label == "Copy Line"
+    assert items[3] is .Action { enabled, .. } && enabled
+    select(mut s, .None)
+    assert line_menu(s, FILE, .Some(changed))[3] is .Action { enabled, .. } && !enabled
+}
+
+test "stashes are looked at, restored and discarded" {
+    let s = live()
+    s.viewing_stash = true
+    s.stash_in_flight = false
+    send(mut s, .ShowStash(1))
+    assert s.active_stash_index == 1 && viewed_stash(s) is .Some(e) && e.branch_name == "main"
+    s.outbox.clear()
+    send(mut s, .RestoreStash { drop_after: true })
+    assert s.stash_in_flight && s.outbox.len() == 1 && s.outbox[0].cmd is .RestoreStash { drop_after, .. } && drop_after
+    send(mut s, .DiscardStash)
+    assert s.outbox.len() == 1 && s.dialog == .None
+    s.stash_in_flight = false
+    s.store.prefs.confirm_stash_overwrite = true
+    send(mut s, .DiscardStash)
+    assert s.dialog is .ConfirmDiscardStash { branch, .. } && branch == "main"
+}
+
+test "pressing a gutter flips its line once, and dragging takes in more" {
+    let s = demo()
+    show(mut s, text_diff([hunk([" a", "-b", "-c", "+d"], 0)]))
+    let w = open(s)
+    click(mut w, mut s, 12.0, row_y(2) + 10.0)
+    assert picked_lines(s) == "2 3" && s.drag is .None
+    click(mut w, mut s, 12.0, row_y(2) + 10.0)
+    assert picked_lines(s) == "all"
+    click(mut w, mut s, 12.0, row_y(1) + 10.0)
+    assert picked_lines(s) == "all"
+    feed(mut w, mut s, .Down { x: 12.0, y: row_y(2) + 10.0 })
+    feed(mut w, mut s, .Move { x: 60.0, y: row_y(4) + 2.0 })
+    assert picked_lines(s) == "none" && !(s.drag is .None)
+    feed(mut w, mut s, .Cancel)
+    assert picked_lines(s) == "all" && s.drag is .None
+}
+
+test "the hunk row toggles its lines from its box and its header" {
+    let s = demo()
+    show(mut s, text_diff([hunk([" a", "-b", "+c"], 0)]))
+    let w = open(s)
+    click(mut w, mut s, 12.0, row_y(0) + 10.0)
+    assert picked_lines(s) == "none"
+    click(mut w, mut s, 300.0, row_y(0) + 10.0)
+    assert picked_lines(s) == "all"
+}
+
+test "dragging over code selects it and scrolling moves the rows" {
+    let s = demo()
+    let lines: Vec<str> = []
+    for i in 0..100 { lines.push(" line number $i") }
+    show(mut s, text_diff([hunk(lines, 0)]))
+    let w = open(s)
+    let left = SELECTION_W + 2.0 * NUMBER_W + 1.0 + SIGN_W
+    feed(mut w, mut s, .Down { x: left + 0.5, y: row_y(1) + 5.0 })
+    feed(mut w, mut s, .Move { x: left + 4.0 * graft.theme.MONO_ADVANCE, y: row_y(2) + 5.0 })
+    feed(mut w, mut s, .Up { x: left, y: row_y(2) + 5.0 })
+    assert picked_text(s) == "line number 0\nline" && !s.diff_ui.picking
+    feed(mut w, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } })
+    assert copied(s) == "line number 0\nline"
+    feed(mut w, mut s, .Wheel { x: 400.0, y: 300.0, dy: 50.0 })
+    assert s.diff_ui.y == 50.0
+    feed(mut w, mut s, .Wheel { x: 400.0, y: 300.0, dy: 9000.0 })
+    assert s.diff_ui.y == 101.0 * ROW_H - (PANE_H - HEADER_H)
+}
+
+test "a right press opens the line's menu where it landed" {
+    let s = demo()
+    let .Some(d) = shown_diff(s, .Changes) else { assert false; return }
+    let k = look_of(s, s.diff_ui.layout, .Changes, d.path, PANE_W, PANE_H - HEADER_H)
+    let press = ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 300.0, y: 70.0, rect: ui.Rect { x: 10.0, y: 32.0, w: PANE_W, h: 500.0 }, mods: ui.Mods {}, time_ns: 0 }
+    let reply = body_input(s, d, s.diff_ui.layout, k, move press)
+    assert reply is .Send(.OpenMenu(menu)) && menu.x == 310.0 && menu.y == 102.0 && menu.items.len() == 4
+}
+
+test "the find button opens the bar with its field focused, and Enter steps" {
+    let s = demo()
+    let w = open(s)
+    let .Some(find) = w.rect_of(parts().child("header").child("find")) else { assert false; return }
+    click(mut w, mut s, find.x + 10.0, find.y + 10.0)
+    assert s.diff_search_open && w.focused() == search_id(parts())
+    feed(mut w, mut s, .Commit { text: "line" })
+    assert s.diff_search.value == "line" && s.diff_ui.found.rows.len() > 2
+    feed(mut w, mut s, .Key { key: .Enter })
+    assert s.diff_search_match_index == 1
+    feed(mut w, mut s, .Key { key: .Enter, mods: ui.Mods { shift: true } })
+    assert s.diff_search_match_index == 0
+}
+
+test "the options close on a press outside" {
+    let s = demo()
+    let w = open(s)
+    let .Some(gear) = w.rect_of(parts().child("header").child("options")) else { assert false; return }
+    click(mut w, mut s, gear.x + 10.0, gear.y + 10.0)
+    assert s.diff_options_open
+    click(mut w, mut s, 200.0, 500.0)
+    assert !s.diff_options_open && picked_text(s) == ""
+}
+
+test "the window's keys still work after a press in the code" {
+    let s = demo()
+    show(mut s, text_diff([hunk(["+a", "+b"], 0), hunk(["+c"], 2)]))
+    let w = ui.Scene.open<graft.Msg>(4096, 1280.0, 820.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, graft.draw)
+    w.input_with(mut s, .Down { x: 1000.0, y: 112.0 }, graft.draw, on)
+    w.input_with(mut s, .Up { x: 1000.0, y: 112.0 }, graft.draw, on)
+    assert s.diff_ui.picked.is_some()
+    w.input_with(mut s, .Key { key: .Char { ch: ']' } }, graft.draw, on)
+    assert s.diff_ui.jumped == .Some(0)
+    w.input_with(mut s, .Key { key: .Char { ch: '/' } }, graft.draw, on)
+    assert s.diff_search_open
+    w.input_with(mut s, .Key { key: .Escape }, graft.draw, on)
+    assert !s.diff_search_open
+}
+
+test "every kind of diff draws in both layouts" {
+    let kinds: Vec<graft.git.FileDiffKind> = [
+        .Empty
+        .Binary { old_size: .Some(10), new_size: .Some(2048) }
+        .Submodule(graft.git.SubmoduleDiff {})
+        .LargeText { byte_len: 9_000_000 }
+        .Image { previous: .Some(graft.git.ImageBlob { width: 4, height: 4 }), current: .None }
+    ]
+    for kind in kinds {
+        let s = demo()
+        show(mut s, graft.git.FileDiffData { path: FILE, kind: kind.clone() })
+        let w = open(s)
+        assert w.node_count() > 10
+        for mode in [graft.git.ImageDiffMode.Swipe, .OnionSkin, .Difference] {
+            send(mut s, .ImageMode(mode))
+            assert open(s).node_count() > 10
+        }
+    }
+}
+
+test "a huge diff draws only the rows in view" {
+    let s = demo()
+    let lines: Vec<str> = []
+    for i in 0..60_000 { lines.push(if i % 3 == 0 { "+    let value_$i = compute(\"text\", $i); // note" } else { "     context_$i(a, b)" }) }
+    show(mut s, text_diff([hunk(lines, 0)]))
+    for mode in [graft.git.DiffLayoutMode.Unified, .Split] {
+        send(mut s, .SetMode(mode))
+        send(mut s, .Scroll { x: 0.0, y: 400_000.0 })
+        assert open(s).node_count() < 700
+    }
+}
