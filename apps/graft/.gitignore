@@ -1,7 +1,0 @@
-/target
-.DS_Store
-*.png
-# rune.recipes' stills of the live instance (recipes/graft.toml, [web]).
-!/docs/still-*.png
-*.mov
-*.log

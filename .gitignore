@@ -1,11 +1,12 @@
-target/
-dist/
-node_modules/
-.wrangler/
+/target/
+/dist/
 .DS_Store
+*.png
+!/docs/still-*.png
+*.mov
+*.log
 *.p12
 *.p8
 *.mobileprovision
 .env
 .env.*
-.dev.vars

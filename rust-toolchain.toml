@@ -1,0 +1,4 @@
+[toolchain]
+# The toolchain Rune pins; older ones can't read its manifests.
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

@@ -1,6 +1,5 @@
 name: Check
 
-# Every app compiles on every push. Releases are release.yml's job.
 on:
   push:
     branches: [main]
@@ -14,33 +13,19 @@ permissions:
   contents: read
 
 jobs:
-  app:
-    name: ${{ matrix.app }}
+  native:
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [howl, clip, graft, glam, ronin]
-    defaults:
-      run:
-        working-directory: apps/${{ matrix.app }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # rust-toolchain.toml picks the version.
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/${{ matrix.app }}
-      - run: cargo check --locked --workspace
+      - run: cargo test --locked
 
-  worker:
+  web:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: worker
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci
-      - run: npx tsc --noEmit
+      - run: rustup toolchain install && rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --lib --target wasm32-unknown-unknown

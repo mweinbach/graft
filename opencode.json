@@ -17,8 +17,7 @@
   "watcher": {
     "ignore": [
       "**/target/**",
-      "**/node_modules/**",
-      "site/dist/**"
+      "dist/**"
     ]
   },
   "formatter": {
@@ -40,9 +39,7 @@
       "git restore*": "ask",
       "git branch -D*": "ask",
       "git stash drop*": "ask",
-      "git stash clear*": "ask",
-      "release/ship.sh*": "ask",
-      "release/publish.sh*": "ask"
+      "git stash clear*": "ask"
     }
   }
 }

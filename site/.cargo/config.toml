@@ -1,3 +1,0 @@
-# The catalog the page compiles in: build.sh writes it (catalog.py) before it builds.
-[env]
-RUNE_RECIPES_CATALOG = { value = "target/catalog.json", relative = true }

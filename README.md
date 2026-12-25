@@ -1,57 +1,54 @@
-# rune.recipes
+# Graft
 
-Apps made with [Rune](https://github.com/anomalyco/rune), in one repo: their source, the site that
-lists them at [rune.recipes](https://rune.recipes), and the pipeline that signs, notarizes and
-publishes them.
+A native, GPU-rendered Git client built in Rust with [Rune](https://github.com/anomalyco/rune) (`4d2daae`, zero `[patch.crates-io]` overrides) for macOS, Windows, and Linux, plus an in-memory browser demo (`web/`).
 
-| App | What it is | Source |
-| --- | --- | --- |
-| Howl | A small full-quality audio recorder with a waveform editor | [`apps/howl`](apps/howl) |
-| Clip | A menu-bar screen recorder: record, trim, copy | [`apps/clip`](apps/clip) |
-| Graft | A Git client in the shape of GitHub Desktop | [`apps/graft`](apps/graft) |
-| Glam | Local control for amaran lights, with an agent CLI and MCP | [`apps/glam`](apps/glam) |
-| Ronin | Programmable DJI Ronin-SC control with a timeline editor and agent CLI | [`apps/ronin`](apps/ronin) |
+Mirrors GitHub Desktop's familiar 1:1 layout (50px toolbar, Changes/History sidebar, interactive partial-staging diff gutter, slide-down foldouts, 3-column History pane, worktrees, pull requests, and conflict resolution) using the OpenCode Rune theme (`Inter` + `IBM Plex Mono`, flat hairlines, and critically-damped springs), extended with faster keyboard-driven workflows and recovery tools.
+
+## Highlights
+
+- **Fast, native & concurrent:** Direct native GPU rendering via Rune (`rune-gpu`, `rune-window`, `rune-text`, `rune-a11y`), zero I/O on the UI thread at launch, separate local-git and network/GitHub worker lanes so fetches/clones never stall diffs, generation/sequence tagging to drop stale replies, and live OS dark/light theme sync (`cx.system_dark()`).
+- **Changes, file tree & partial staging:** `git status --porcelain=v2 -z`, collapsible compact **file tree view** with per-folder tri-state staging checkboxes, multi-select actions, interactive click/drag **line- and hunk-level partial staging** (`git apply --cached`) with index restore on commit failure, 50/72-char summary guideline, inline commit error banner, **multi-stash picker** with lazy file loading (`Apply` / `Restore` / `Discard` + untracked stash diffs), Co-Authors with collaborator suggestions, Amend, `#`/`@` autocomplete, read-only **AI commit message generation** via your local OpenCode service (sparkle button or `⌘⇧I`, model configurable in Preferences → AI, defaulting to `opencode/deepseek-v4.1-flash-ultra-fast#low`), and Undo Commit.
+- **Virtualized diff viewer:** Unified and 50/50 Split modes, 190-language syntax highlighting (`rune-kit`), word-level intra-line diff highlights, selectable/copyable code, **in-diff search** (`/`) with match counter and jump-to-match, next/prev hunk navigation (`]` / `[`), per-hunk **Copy** and **Discard**, per-file expandable context, Copy Path, hide whitespace, inline conflict resolution banner, Image Diff (2-Up, Swipe, Onion Skin, Difference), and binary/submodule/large-file guards.
+- **History, commit graph & rewriting:** Virtualized commit list with **multi-lane commit graph rail**, branch/HEAD/tag pills, **All branches** toggle (`⌘⇧B`), collapsible file tree in commit details, **File History** (`git log --follow`), full-history search, Compare to branch (Behind / Ahead), 3-column commit details, drag-to-squash / reorder / cherry-pick, **reword / fixup / drop**, revert, reset (soft/mixed/hard), detached checkout, and tags (with optional push to remote).
+- **Power-user navigation & recovery:** Global **Command Palette** (`⌘K`) with fuzzy search across actions, repositories, branches, worktrees, PRs, and stashes; keyboard-navigable foldouts; **Reflog & Recovery** dialog (`⌘L`) with one-click Checkout / Branch / Reset; and **Git Command Log** (`⌘⇧L`) recording redacted commands, exit codes, durations, and copyable stderr.
+- **Branches, Worktrees, Remotes, GitHub & Origin:** Safe-by-default branch delete with explicit force toggle, live merge & rebase conflict preview with branch filter, conflict resolver (inline preview, Open in Editor, Use Ours, Use Theirs, **Use Both**, **Mark Resolved**, Continue, Abort, plus stash conflicts), full Git Worktrees (list, create, switch, rename, lock/unlock, delete, prune), **multi-remote management** (list/add/remove), **Create Pull Request** dialog (`⌘R`, including drafts and Origin **stacked PRs**), Pull Requests & clickable CI Check Runs (with workflow re-run and Origin check-run re-request), `gh` CLI / PAT / GitHub Enterprise authentication, and first-class **Cursor Origin** support (`origin.cursor.com` + staging/test hosts via the `origin` CLI / `origin api`: auto-discovered or browser sign-in, Clone & Publish tabs, `cursor.com/codebase` links, inbound-mirror badges/sync, `origin push local`, `origin repo doctor`, and `origin stack` actions).
+- **Cross-platform:** macOS (native traffic lights + menu bar), Windows (custom caption buttons + Recycle Bin support), Linux (GNOME-style header controls + FreeDesktop Trash `.trashinfo` + cross-device fallback), and terminal-editor launching inside the configured shell.
 
 ## Layout
 
-- `recipes/<app>.toml`: one file per app. The site, the release pipeline and CI all read these.
-- `apps/<app>/`: each app's source, a Cargo project of its own.
-- `site/`: the rune.recipes site, a Rune app built for the browser with a plain HTML page under it.
-- `release/`: build, sign, notarize, package and publish: `release/ship.sh <app>` does all of it.
-- `.github/workflows/`: checks, releases and the site deploy.
+One Cargo package:
 
-## Adding an app
+- `src/`: the app. `main.rs` opens the window; `lib.rs`, `state.rs`, `worker.rs` and the view modules are the UI.
+- `src/git/`: the Git engine, which runs `git` as a subprocess and holds the GitHub, Origin and persistence code and their tests. It doesn't depend on the UI.
+- `src/demo.rs`, `src/web.rs`, `src/web_git.rs`: the in-memory demo repository and the browser build that runs on it.
+- `web/index.html`: the browser demo's page.
+- `scripts/`: packaging.
 
-1. Put its source in `apps/<name>/` (a Cargo project of its own, with its `Cargo.lock`).
-2. Add `recipes/<name>.toml`: name, slug, tagline, description, status, platforms and path, plus
-   a `[macos]` table to make it releasable. For most apps three keys are enough:
+## Building
 
-   ```toml
-   [macos]
-   bundle_id = "dev.vogel.<name>"
-   package = "<cargo package>"
-   version_manifest = "Cargo.toml"
-   ```
-
-   The header of `release/mac.sh` lists the rest (icon, entitlements, usage strings, a custom
-   bundle command).
-3. Add the name to the matrix in `.github/workflows/check.yml`, then push. CI compiles it and the
-   site lists it.
-
-## Releasing
+`rust-toolchain.toml` pins the Rust version Rune needs; rustup installs it on first use.
 
 ```sh
-release/ship.sh <name>          # stable: build, sign, notarize, publish, refresh rune.recipes
-release/ship.sh <name> dev      # the dev channel; the site is left alone
-RELEASE_DRY_RUN=1 release/ship.sh <name>   # check everything and print the plan
+cargo run --release                    # open Graft
+cargo run --release -- /path/to/repo   # open a specific repository
+cargo test
 ```
 
-`ship.sh` finds the notary key in `~/.config/rune.recipes/release.env` and the Cloudflare token in
-the `cf` CLI's default profile, and refuses to run against any account but the one pinned in
-`worker/wrangler.jsonc`. The same release runs in CI from the **Release** workflow (Actions, Run
-workflow, pick the app and channel), with the certificate and keys held in the `release`
-environment.
+Render headless verification snapshots:
 
-A published app is served from `https://rune.recipes/release/<name>/`: `desktop/<channel>.json`
-is the manifest apps poll for updates, and `desktop/<channel>/macos-arm64-dmg` always redirects to
-the current installer.
+```sh
+cargo run -- --scene changes-dark --size 1280x820 --scale 2 --settle --snap out.png
+```
+
+## Packaging
+
+```sh
+scripts/bundle-macos.sh   # dist/Graft.app and dist/Graft.dmg
+scripts/web.sh            # dist/web, the browser demo as static files
+```
+
+The macOS bundle is signed ad hoc unless `SIGN_IDENTITY` is set, and notarized when `NOTARY_PROFILE` is too.
+
+## License
+
+MIT
