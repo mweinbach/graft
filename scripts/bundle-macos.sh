@@ -15,7 +15,7 @@ if [[ -n $profile && $identity == - ]]; then
 fi
 
 version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
-bundle_id=dev.vogel.graft
+bundle_id=io.github.mweinbach.graft
 
 mkdir -p dist
 work=$(mktemp -d dist/.bundle.XXXXXX)
