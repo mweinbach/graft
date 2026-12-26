@@ -10,9 +10,13 @@ void graft_wake_signal(void);
 void graft_wake_drain(void);
 
 // Forwards right clicks in the window as `ui` pointer events on `host`, and signals the wake pipe
-// when the system switches between light and dark.
-void graft_attach_window(uint64_t host);
-void graft_title_bar(uint32_t rgb);
+// when the system switches between light and dark or the window enters or leaves full screen.
+// Also makes the toolbar, the top `toolbar_h` points, move the window like a title bar.
+void graft_attach_window(uint64_t host, double toolbar_h);
+// The part of the toolbar from `x0` to `x1` that holds no control, where a double click zooms.
+void graft_toolbar_blank(double x0, double x1);
+// Points the window's own buttons take from the toolbar's left, 0 in full screen.
+double graft_window_buttons_w(void);
 
 // Menu bar. `spec` is one record per line: "menu\tTitle", "item\tid\tTitle\tkey\tmods\tflags" or "line".
 // mods: 1 shift, 2 option, 4 control (command is always held). flags: 1 enabled, 2 checked.

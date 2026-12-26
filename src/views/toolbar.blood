@@ -17,7 +17,7 @@ pub fn draw(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>) 
     let style = graft.kit.fill(mut v, t.toolbar_bg)
     v.stack("toolbar", ui.Box { style, h: graft.kit.pt(graft.theme.TOOLBAR_H) }) { mut v =>
         v.col("edge", ui.Box { h: .Fill, justify: .End }) { mut v => graft.kit.h_line(mut v, "line", t.toolbar_border) }
-        v.row("bar", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: 8.0 } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: f.repo.x, right: 8.0 } }) { mut v =>
             repository(s, t, mut v, f.repo.w)
             if s.shows_worktrees() { worktree(s, t, mut v, f.worktree.w) }
             branch(s, t, mut v, f.branch.w)
@@ -78,7 +78,9 @@ fn repository(s: graft.AppState, t: graft.theme.Theme, mut v: ui.View<graft.Msg>
         glyph = repo_glyph(r)
     }
     framed(mut v, t, "repository", w, segment_style(t, active)) { mut v =>
-        dropdown_body(mut v, t, glyph, "Current Repository", name, active) { mut _v => {} }
+        // The window's own buttons can leave too little room for the whole label.
+        let whole = v.measure_text("Current Repository", graft.theme.sm()) <= w - 28.0 - SEGMENT_PAD * 4.0
+        dropdown_body(mut v, t, glyph, if whole { "Current Repository" } else { "Repository" }, name, active) { mut _v => {} }
     }
     v.on_click(.Toolbar(.Toggle(.Repositories)))
     v.describe(0, "Current Repository $name")

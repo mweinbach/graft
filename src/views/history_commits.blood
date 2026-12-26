@@ -347,7 +347,7 @@ priv fn any_merge(list: [graft.git.Commit], shas: Vec<str>) -> bool {
 
 /// The toolbar's branch button at its full width; commits dropped on it are cherry-picked.
 priv fn over_branch_button(s: graft.AppState, x: f32, y: f32) -> bool {
-    let left = std.num.max(s.sidebar_width, 120.0) + (if s.shows_worktrees() { 165.0 } else { 0.0 })
+    let left = std.num.max(s.sidebar_width, s.window_buttons_w + 120.0) + (if s.shows_worktrees() { 165.0 } else { 0.0 })
     x >= left && x <= left + 285.0 && y >= 0.0 && y <= graft.theme.TOOLBAR_H
 }
 

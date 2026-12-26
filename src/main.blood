@@ -16,7 +16,7 @@ fn load_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { std.sys.Env, std.s
 
 fn main_window(s: AppState) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 820.0 }, min: .Some(ui.app.Size { w: 900.0, h: 600.0 }) }
+        kind: .Standard { initial_size: ui.app.Size { w: 1280.0, h: 820.0 }, min: .Some(ui.app.Size { w: 900.0, h: 600.0 }), toolbar: .Unified {} }
         theme: if s.is_dark() { .Dark } else { .Light }
         capacity: 4096
     }
@@ -87,7 +87,6 @@ fn run_window(mut d: Desk) needs { graft.git.Forge, std.tasks.Tasks, Native, ui.
         d.dispatch(local, net)
         let wake = Native.wake_fd()
         let attached = false
-        let painted: Option<u32> = .None
         while r.next(mut d, { d, mut sh =>
             sh.window_with(ui.app.MAIN, "Graft", main_window(d.s))
             sh.fd(wake, .Wake)
@@ -109,11 +108,15 @@ fn run_window(mut d: Desk) needs { graft.git.Forge, std.tasks.Tasks, Native, ui.
             d.dispatch(local, net)
         }) {
             let window = r.window_handle(ui.app.MAIN)
-            if !attached { Native.attach_window(window); attached = true }
-            let strip = graft.theme.title_bar_rgb(d.s.is_dark())
-            if painted != .Some(strip) { Native.title_bar(strip); painted = .Some(strip) }
+            if !attached { Native.attach_window(window, graft.theme.TOOLBAR_H.to_f64()); attached = true }
             d.sync_menu()
             let changed = d.run_effects(window)
+            let buttons_w = Native.window_buttons_w().to_f32()
+            if r.window(ui.app.MAIN) is .Some(info) {
+                let blank = graft.toolbar.blank(graft.toolbar.frames(d.s, info.w), info.w)
+                Native.toolbar_blank(blank.x.to_f64(), blank.end().to_f64())
+            }
+            if buttons_w != d.s.window_buttons_w { d.s.window_buttons_w = buttons_w; changed = true }
             r.with_window(ui.app.MAIN, { mut sh => if graft.diff_view.sync_images(mut d.s, mut sh) { changed = true } })
             if changed { r.invalidate(ui.app.MAIN) }
         }

@@ -322,10 +322,8 @@ pub fn Theme.wash(t: Theme, c: ui.Color, a: f32) -> ui.Color { wash(c, a, t.bg) 
 
 pub fn Theme.for_mode(dark: bool) -> Theme { if dark { make_dark() } else { make_light() } }
 
-/// The strip above the toolbar that holds the window's own buttons, as `0xRRGGBB`.
-pub fn title_bar_rgb(dark: bool) -> u32 { if dark { 0x080808 } else { 0x2b3137 } }
-
-pub const TOOLBAR_H: f32 = 50.0
+/// As tall as the unified title bar it lies under, so the window's own buttons sit in its middle.
+pub const TOOLBAR_H: f32 = 52.0
 pub const TAB_BAR_H: f32 = 29.0
 /// The gap the sidebar's resize handle leaves left of the content.
 pub const CONTENT_INSET: f32 = 4.0

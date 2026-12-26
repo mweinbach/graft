@@ -70,13 +70,15 @@ fn shrink(items: [Flex; 4], room: f32) -> [f32; 4] {
     out
 }
 
+fn actions_w(compact: bool) -> f32 { if compact { COMPACT_ACTIONS_W } else { ACTIONS_W } }
+
 fn snap(x: f32) -> f32 { std.f32.floor(x * 2.0 + 0.5) / 2.0 }
 
-/// The segments of a `window_w`-point window, the repository one as wide as the sidebar.
-pub fn frames_for(sidebar_w: f32, worktrees: bool, window_w: f32) -> Frames {
+/// The segments of a `window_w`-point window from `lead` on, the repository one ending with the sidebar.
+pub fn frames_for(sidebar_w: f32, worktrees: bool, window_w: f32, lead: f32 = 0.0) -> Frames {
     let compact = window_w < COMPACT_BELOW
-    let repo_w = std.num.max(sidebar_w, REPO_MIN_W)
-    let repo_gives = compact || repo_w + 720.0 > window_w
+    let repo_w = std.num.max(sidebar_w - lead, REPO_MIN_W)
+    let repo_gives = compact || lead + repo_w + 720.0 > window_w
     let worktree_w: f32 = if worktrees { WORKTREE_W } else { 0.0 }
     let inner = SEGMENT_PAD * 2.0
     let w = shrink([
@@ -84,15 +86,21 @@ pub fn frames_for(sidebar_w: f32, worktrees: bool, window_w: f32) -> Frames {
         Flex { w: worktree_w, weight: std.num.max(worktree_w - inner, 0.0), min: 104.0 },
         Flex { w: BRANCH_W, weight: BRANCH_W - inner, min: 132.0 },
         Flex { w: SYNC_W, weight: SYNC_W, min: 112.0 },
-    ], window_w - ARROW_W - (if compact { COMPACT_ACTIONS_W } else { ACTIONS_W }))
-    let a = snap(w[0])
-    let b = snap(w[0] + w[1])
-    let c = snap(w[0] + w[1] + w[2])
-    let d = snap(w[0] + w[1] + w[2] + w[3])
-    Frames { compact, repo: Span { x: 0.0, w: a }, worktree: Span { x: a, w: b - a }, branch: Span { x: b, w: c - b }, sync: Span { x: c, w: d - c }, arrow: Span { x: d, w: ARROW_W } }
+    ], window_w - lead - ARROW_W - actions_w(compact))
+    let a = snap(lead + w[0])
+    let b = snap(lead + w[0] + w[1])
+    let c = snap(lead + w[0] + w[1] + w[2])
+    let d = snap(lead + w[0] + w[1] + w[2] + w[3])
+    Frames { compact, repo: Span { x: lead, w: a - lead }, worktree: Span { x: a, w: b - a }, branch: Span { x: b, w: c - b }, sync: Span { x: c, w: d - c }, arrow: Span { x: d, w: ARROW_W } }
 }
 
-pub fn frames(s: graft.AppState, window_w: f32) -> Frames { frames_for(s.sidebar_width, s.shows_worktrees(), window_w) }
+pub fn frames(s: graft.AppState, window_w: f32) -> Frames { frames_for(s.sidebar_width, s.shows_worktrees(), window_w, s.window_buttons_w) }
+
+/// The bare toolbar between the segments and the quick actions.
+pub fn blank(f: Frames, window_w: f32) -> Span {
+    let x = f.arrow.end()
+    Span { x, w: std.num.max(window_w - actions_w(f.compact) - x, 0.0) }
+}
 
 /// The segment `foldout` hangs from.
 pub fn segment(f: Frames, foldout: graft.Foldout) -> Span {

@@ -28,6 +28,17 @@ test "nothing shrinks below its minimum or past the quick actions" {
     }
 }
 
+test "the window's own buttons push the repository segment in, not the sidebar's edge out" {
+    let f = frames_for(260.0, true, 1280.0, 80.0)
+    assert f.repo == Span { x: 80.0, w: 180.0 } && ends(f) == [260.0, 425.0, 710.0, 945.0, 979.0]
+    assert blank(f, 1280.0) == Span { x: 979.0, w: 39.0 }
+    for i in 0..33 {
+        let narrow = frames_for(200.0 + i.to_f32() * 10.0, true, 900.0, 80.0)
+        assert narrow.repo.x == 80.0 && narrow.arrow.end() <= 734.5 && blank(narrow, 900.0).w >= 0.0
+        assert narrow.worktree.w >= 104.0 && narrow.branch.w >= 132.0 && narrow.sync.w >= 112.0
+    }
+}
+
 test "the sync button does what the branch needs next" {
     let s = demo()
     assert SyncAction.current(s) == .Push
@@ -104,9 +115,11 @@ priv fn bar_id() -> ui.Id { ui.key("graft-root").child("shell").child("toolbar")
 
 test "segments are drawn where the frames say, at every width" {
     let s = demo()
-    for width in [900.0f32, 1280.0] {
+    for (width, buttons) in [(900.0f32, 0.0f32), (1280.0, 0.0), (900.0, 80.0), (1280.0, 80.0)] {
+        s.window_buttons_w = buttons
         let w = open(s, width)
         let f = frames(s, width)
+        assert w.rect_of(bar_id().child("repository")) is .Some(r) && r.x == f.repo.x && r.w == f.repo.w
         assert w.rect_of(bar_id().child("worktree")) is .Some(a) && a.x == f.worktree.x && a.w == f.worktree.w
         assert w.rect_of(bar_id().child("branch")) is .Some(b) && b.x == f.branch.x && b.w == f.branch.w
         assert w.rect_of(bar_id().child("sync-menu")) is .Some(c) && c.x == f.arrow.x
@@ -129,7 +142,7 @@ test "the pull request badge opens the checks, the arrow its menu" {
     let s = demo()
     let w = open(s, 1280.0)
     click(mut w, mut s, 960.0, 25.0)
-    assert s.context_menu is .Some(menu) && menu.x == 779.0 && menu.y == 52.0
+    assert s.context_menu is .Some(menu) && menu.x == 779.0 && menu.y == 54.0
     input(mut w, mut s, .Key { key: .Escape })
     assert s.context_menu is .None
     let .Some(pill) = w.rect_of(bar_id().child("branch").child("content").child("pr")) else { assert false; return }
@@ -144,7 +157,7 @@ test "pushing queues one push and shows it running" {
     click(mut w, mut s, 760.0, 25.0)
     assert s.outbox.len() == 1 && s.outbox[0].cmd is .Push { set_upstream: false, force_with_lease: false, .. }
     assert s.progress is .Some(p) && p.title == "Pushing origin…"
-    assert w.rect_of(bar_id().child("sync").child("progress").child("done")) is .Some(r) && r.y == 48.0 && r.w == 117.5
+    assert w.rect_of(bar_id().child("sync").child("progress").child("done")) is .Some(r) && r.y == 50.0 && r.w == 117.5
     click(mut w, mut s, 760.0, 25.0)
     assert s.outbox.len() == 1
 }

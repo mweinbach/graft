@@ -426,6 +426,8 @@ pub struct AppState {
     pub clock_secs: f64 = 0.0
     pub zone: ZoneTable = ZoneTable {}
     pub last_auto_fetch_secs: f64 = 0.0
+    /// Points the window's own buttons take from the toolbar's left; 0 in full screen and off screen.
+    pub window_buttons_w: f32 = 0.0
     pub sidebar_width: f32 = 260.0
     pub commit_files_width: f32 = 240.0
     pub dragging_sidebar_resize: bool = false

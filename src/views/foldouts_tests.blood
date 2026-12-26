@@ -128,7 +128,7 @@ test "panels hang from their segments and stay inside the window" {
     let s = demo(.Branches)
     assert panel_at(s, 238.0, 1280.0, 792.0) == Panel { x: 424.0, w: 365.0, h: 359.0, list_h: 238.0 }
     assert panel_at(s, 238.0, 900.0, 600.0) == Panel { x: 317.5, w: 365.0, h: 359.0, list_h: 238.0 }
-    assert panel_at(s, 5000.0, 900.0, 600.0).h == 550.0
+    assert panel_at(s, 5000.0, 900.0, 600.0).h == 600.0 - graft.theme.TOOLBAR_H
     s.sidebar_width = 520.0
     assert panel_at(s, 100.0, 500.0, 600.0).x == 135.0
 }
@@ -200,7 +200,7 @@ test "add opens its menu under the button" {
     let w = window(s)
     click(mut w, mut s, 100.0, 25.0)
     click(mut w, mut s, 240.0, 73.0)
-    assert s.context_menu is .Some(menu) && menu.x == 50.0 && menu.y == 90.0 && menu.items.len() == 3
+    assert s.context_menu is .Some(menu) && menu.x == 50.0 && menu.y == 92.0 && menu.items.len() == 3
 }
 
 /// Labels joined by "|", "-" for a separator and "(…)" round what is disabled.

@@ -2,6 +2,7 @@
 #import <CoreServices/CoreServices.h>
 #include <fcntl.h>
 #include <math.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -50,39 +51,110 @@ static uint64_t ui_mods(NSEventModifierFlags f) {
          | ((f & NSEventModifierFlagOption) ? 4u : 0u) | ((f & NSEventModifierFlagControl) ? 8u : 0u);
 }
 
-void graft_attach_window(uint64_t host) {
-    g_host = host;
-    if (g_monitor) return;
-    [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"AppleInterfaceThemeChangedNotification" object:nil queue:nil
-                                                           usingBlock:^(NSNotification *n) { (void)n; graft_wake_signal(); }];
-    g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
-                                                      handler:^NSEvent *(NSEvent *e) {
-        NSView *view = e.window.contentView;
-        if (!view || !g_host) return e;
-        NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
-        if (!NSPointInRect(p, view.bounds)) return e;
-        double y = view.isFlipped ? p.y : view.bounds.size.height - p.y;
-        uint64_t kind = e.type == NSEventTypeRightMouseDown ? EV_DOWN : EV_UP;
-        blood_ui_post_event(g_host, kind, ui_mods(e.modifierFlags) | BUTTON_RIGHT, lround(p.x * 16.0), lround(y * 16.0));
+// ---- toolbar as title bar
+
+// `ui` runs the content under a clear unified title bar, so Graft's toolbar surrounds the window's own
+// buttons. AppKit would start a window drag at every press in that band, which can swallow the click.
+// Here `ui` gets the press alone, and one that travels becomes a window drag instead of a click.
+
+enum { DRAG_SLOP = 4, BUTTONS_GAP = 8 };
+static __weak NSWindow *g_window = nil;
+static __weak NSView *g_canvas = nil;
+static double g_toolbar_h = 0, g_blank_x0 = 0, g_blank_x1 = 0;
+static bool g_full_screen = false;
+static NSEvent *g_press = nil;
+
+static BOOL never(id self, SEL cmd) { (void)self; (void)cmd; return NO; }
+
+void graft_toolbar_blank(double x0, double x1) { g_blank_x0 = x0; g_blank_x1 = x1; }
+
+double graft_window_buttons_w(void) {
+    NSButton *zoom = [g_window standardWindowButton:NSWindowZoomButton];
+    if (g_full_screen || !zoom.superview) return 0;
+    return ceil(NSMaxX([zoom convertRect:zoom.bounds toView:nil])) + BUTTONS_GAP;
+}
+
+// What the user chose in System Settings for a double click on a title bar.
+static void title_bar_double_click(NSWindow *w) {
+    NSString *action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
+    if ([action isEqualToString:@"None"]) return;
+    if ([action isEqualToString:@"Minimize"]) [w performMiniaturize:nil];
+    else [w performZoom:nil];
+}
+
+static NSEvent *toolbar_mouse(NSEvent *e) {
+    NSWindow *w = g_window;
+    NSView *canvas = g_canvas;
+    if (!w || !canvas || e.window != w) return e;
+    NSPoint at = e.locationInWindow;
+    if (e.type == NSEventTypeLeftMouseDragged) {
+        if (!g_press) return e;
+        NSPoint from = g_press.locationInWindow;
+        if (hypot(at.x - from.x, at.y - from.y) < DRAG_SLOP) return nil;
+        NSEvent *press = g_press;
+        g_press = nil;
+        // A release outside the window ends the press without a click.
+        blood_ui_post_event(g_host, EV_UP, 0, -16, -16);
+        [w performWindowDragWithEvent:press];
         return nil;
+    }
+    g_press = nil;
+    if (e.type != NSEventTypeLeftMouseDown || g_full_screen || w.attachedSheet || NSApp.modalWindow) return e;
+    NSPoint p = [canvas convertPoint:at fromView:nil];
+    // The window's buttons and its resizable edge are not the canvas.
+    if (p.y >= g_toolbar_h || [w.contentView.superview hitTest:at] != canvas) return e;
+    bool blank = p.x < graft_window_buttons_w() || (p.x >= g_blank_x0 && p.x < g_blank_x1);
+    if (blank && e.clickCount == 2) { title_bar_double_click(w); return nil; }
+    g_press = e;
+    if (!w.isKeyWindow) [w makeKeyAndOrderFront:nil];
+    blood_ui_post_event(g_host, EV_DOWN, ui_mods(e.modifierFlags), lround(p.x * 16.0), lround(p.y * 16.0));
+    return nil;
+}
+
+static NSEvent *right_click(NSEvent *e) {
+    NSView *view = e.window.contentView;
+    if (!view || !g_host) return e;
+    NSPoint p = [view convertPoint:e.locationInWindow fromView:nil];
+    if (!NSPointInRect(p, view.bounds)) return e;
+    double y = view.isFlipped ? p.y : view.bounds.size.height - p.y;
+    uint64_t kind = e.type == NSEventTypeRightMouseDown ? EV_DOWN : EV_UP;
+    blood_ui_post_event(g_host, kind, ui_mods(e.modifierFlags) | BUTTON_RIGHT, lround(p.x * 16.0), lround(y * 16.0));
+    return nil;
+}
+
+static void on_full_screen(NSString *name, bool on) {
+    [NSNotificationCenter.defaultCenter addObserverForName:name object:g_window queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        g_full_screen = on;
+        graft_wake_signal();
     }];
 }
 
-// ---- title bar
-
-// `ui` runs a window's content under its title bar, where the traffic lights would cover the toolbar.
-// This gives the title bar its own strip above the content, painted `rgb`.
-void graft_title_bar(uint32_t rgb) {
-    NSColor *color = [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0
-                                          blue:(rgb & 255) / 255.0 alpha:1.0];
+void graft_attach_window(uint64_t host, double toolbar_h) {
+    g_host = host;
+    g_toolbar_h = toolbar_h;
+    if (g_monitor) return;
     for (NSWindow *w in NSApp.windows) {
-        if (!(w.styleMask & NSWindowStyleMaskTitled) || [w isKindOfClass:NSPanel.class]) continue;
-        w.backgroundColor = color;
-        if (!(w.styleMask & NSWindowStyleMaskFullSizeContentView)) continue;
-        NSResponder *first = w.firstResponder;
-        w.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
-        [w makeFirstResponder:first];
+        for (NSView *v in w.contentView.subviews) {
+            if (![v isKindOfClass:NSClassFromString(@"UiMetalView")]) continue;
+            g_window = w;
+            g_canvas = v;
+            // Otherwise the window server starts drags in the title bar band by itself.
+            class_addMethod(v.class, @selector(mouseDownCanMoveWindow), (IMP)never, "B@:");
+        }
     }
+    if (g_window) {
+        g_full_screen = (g_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        on_full_screen(NSWindowWillEnterFullScreenNotification, true);
+        on_full_screen(NSWindowDidExitFullScreenNotification, false);
+    }
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"AppleInterfaceThemeChangedNotification" object:nil queue:nil
+                                                           usingBlock:^(NSNotification *n) { (void)n; graft_wake_signal(); }];
+    NSEventMask left = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp;
+    g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:left | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
+                                                      handler:^NSEvent *(NSEvent *e) {
+        return (NSEventMaskFromType(e.type) & left) ? toolbar_mouse(e) : right_click(e);
+    }];
 }
 
 // ---- menu bar
